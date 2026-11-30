@@ -2,7 +2,7 @@
 
 Design `alice-read-guard` §4.2 (ค) sets the budget for the time the guard adds to a call: p50 ≤ 2 ms and p99 ≤ 10 ms
 with a cache, p99 ≤ 25 ms without one. It applies to `recall` (10 results), `context` and the briefing. A1 has no
-cache, and every number below meets the stricter budget.
+cache. The numbers below were measured on a heavily loaded machine; see the notes under the table.
 
 ## How it was measured
 
@@ -19,33 +19,56 @@ ALICE_GATE_BENCH_CALLS=1000 cargo test --release -p alice-daemon --test read_gua
 - Each kind gets 1,000 measured calls after 30 warm-up calls. The on and off calls alternate, and which one goes first
   alternates too, so machine load affects both sides the same way.
 - Calls: `recall_for` (10 results, two-word query, chat in `alpha`), `context_for` and `capture_briefing_for`
-  (`source=startup`). All of them carry a declared MCP audience, so the on side logs every row. 25,132 rows were
-  written, none failed and none were dropped.
+  (`source=startup`), and `events_for` with 500 events. All of them carry a declared MCP audience, so the on side
+  logs every row; none failed and none were dropped.
 
-**The machine was not idle.** Load average was 15 to 23 on 14 cores (other people's OrbStack, Xcode and Go test
-runs). `nice` was not used. The p99 figures carry that noise, and the off side shows it as much as the on side.
+**The machine was not idle.** The load average is given for every run (other projects' test runs). `nice` was not
+used. The p99 figures carry that noise, and the off side shows it as much as the on side.
 
-## Results (2026-11-30, branch read-guard-a1)
+## Results (2026-12-01, branch read-guard-a1 at adfc2bc)
 
-Three consecutive runs:
+The machine was far from idle: load average 60 to 190 on 14 cores (other projects' test runs), so even the off side is
+2 to 5 times slower than in the first runs. Three consecutive runs, `events(500)` included (a 500-row history, the
+largest JSON answer the log reads):
 
-| run | call | off p50 | on p50 | added p50 | off p99 | on p99 | added p99 |
+| run (load1) | call | off p50 | on p50 | added p50 | off p99 | on p99 | added p99 |
 |---|---|---|---|---|---|---|---|
-| 1 | recall(10) | 2.20 ms | 1.84 ms | −0.35 ms | 7.95 ms | 10.70 ms | +2.74 ms |
-| 1 | context | 0.43 ms | 0.49 ms | +0.06 ms | 3.28 ms | 3.45 ms | +0.17 ms |
-| 1 | briefing | 0.33 ms | 0.32 ms | −0.01 ms | 1.42 ms | 2.03 ms | +0.61 ms |
-| 2 | recall(10) | 2.89 ms | 2.20 ms | −0.69 ms | 9.72 ms | 8.87 ms | −0.86 ms |
-| 2 | context | 0.62 ms | 0.61 ms | −0.01 ms | 3.75 ms | 4.25 ms | +0.50 ms |
-| 2 | briefing | 0.40 ms | 0.38 ms | −0.02 ms | 2.28 ms | 1.72 ms | −0.56 ms |
-| 3 | recall(10) | 2.69 ms | 2.11 ms | −0.58 ms | 14.82 ms | 12.28 ms | −2.54 ms |
-| 3 | context | 0.59 ms | 0.60 ms | +0.01 ms | 4.40 ms | 3.74 ms | −0.66 ms |
-| 3 | briefing | 0.40 ms | 0.37 ms | −0.03 ms | 3.50 ms | 1.91 ms | −1.59 ms |
+| 1 (60–130) | recall(10) | 10.67 ms | 13.26 ms | +2.59 ms | 66.18 ms | 69.63 ms | +3.45 ms |
+| 1 | context | 2.49 ms | 2.75 ms | +0.27 ms | 28.23 ms | 30.36 ms | +2.13 ms |
+| 1 | briefing | 1.71 ms | 1.73 ms | +0.02 ms | 30.39 ms | 25.85 ms | −4.53 ms |
+| 1 | events(500) | 2.62 ms | 2.67 ms | +0.06 ms | 25.18 ms | 29.56 ms | +4.38 ms |
+| 2 (~164) | recall(10) | 5.29 ms | 7.40 ms | +2.11 ms | 33.42 ms | 40.53 ms | +7.12 ms |
+| 2 | context | 1.27 ms | 1.43 ms | +0.16 ms | 16.39 ms | 12.30 ms | −4.10 ms |
+| 2 | briefing | 1.05 ms | 1.07 ms | +0.01 ms | 11.60 ms | 13.43 ms | +1.83 ms |
+| 2 | events(500) | 1.69 ms | 2.01 ms | +0.32 ms | 13.57 ms | 13.88 ms | +0.31 ms |
+| 3 (~105) | recall(10) | 2.30 ms | 3.03 ms | +0.73 ms | 52.81 ms | 48.23 ms | −4.58 ms |
+| 3 | context | 0.48 ms | 0.53 ms | +0.05 ms | 18.82 ms | 28.73 ms | +9.91 ms |
+| 3 | briefing | 0.38 ms | 0.42 ms | +0.04 ms | 13.05 ms | 18.81 ms | +5.76 ms |
+| 3 | events(500) | 0.70 ms | 0.86 ms | +0.16 ms | 18.60 ms | 18.82 ms | +0.23 ms |
 
-Against the budget, the largest added values seen are p50 +0.06 ms (budget 2 ms) and p99 +2.74 ms (budget 10 ms).
+- **Recall** pays for the §2.9 fence: the unfenced list plus the fenced queries that fill its free places. That adds
+  about a third of the call's own time. It was +0.73 ms at p50 at the lowest load seen (budget 2 ms), and grows with
+  load (+2.11 and +2.59 ms when the call itself took 5 to 11 ms). An idle-machine run is still to be done.
+- **Context, briefing, events(500)**: at most +0.32 ms at p50. events(500) was +0.89 ms p50 and +10.3 ms p99 before
+  its items moved off the answer's path.
+- **p99** swings either way by up to ±10 ms on both sides at this load, and on no call is it worse in every run.
 
-With A1 on, recall is *faster* at p50: the fenced entity query sorts only the allowed projects' rows. Logging adds
-nothing measurable at p50. A read only appends to an in-memory buffer, and a separate thread hands the rows to the
-writer.
+### The comparator (`alice-readguard pair`, design §4.2, 2026-11-30/12-01)
+
+Release builds; the store is seeded with fe7ca19; 5 repeats; `compare --store` (main 72c140e). Every run passes a1
+(id order, hit@k), a2 (ordinary answers byte for byte, `get_memory` access counts included), a4 (allowed related a
+superset, cross-project entity rows 763–768 → 0), c2 (tokens) and e2.
+
+| run | sides | load1 (min–max) | c1 |
+|---|---|---|---|
+| a, a2nd | fe7ca19 → 2347880 | 160–291 | fail: first-call / cached p99 deltas of ±100 to 560 ms in both directions |
+| b | fe7ca19 → adfc2bc | 185–239 | **pass** (first p99 fast +18.3, precise −30.8 ms; cached p50 ≤ +0.89 ms) |
+| iso, iso2 | 2347880, log off → on | 169–217 | fail: same swings both ways (iso2: fast first p99 −274 ms) |
+| iso3 | adfc2bc, log off → on | 65–180 | fail on one value: precise cached p99 +36.7 ms. First-call p99 fast +8.5, precise +4.2 ms; cached p50 ≤ +0.24 ms |
+
+With the log on, the T-4 stall (first-call recall 387–612 ms against 7–8 ms with the log off) does not come back in
+any run. The remaining c1 failures are p99 values at a load average 5 to 15 times the core count. They go both ways,
+and T-4's fe7ca19-against-itself pair showed the same size (+18 to +38 ms cached p99).
 
 ## What changed after the first measurement
 
