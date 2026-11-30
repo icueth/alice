@@ -103,6 +103,10 @@ enum Cmd {
         /// itself): its cross-project entity rows are reported, not judged.
         #[arg(long)]
         no_fence: bool,
+        /// The seeded store both runs were made on: a chat in `global` is then judged per
+        /// related row by the result it comes from (design §2.9), not by the top-three projects.
+        #[arg(long)]
+        store: Option<PathBuf>,
     },
 }
 
@@ -252,7 +256,11 @@ fn main() -> Result<()> {
             std::fs::write(&out_after, serde_json::to_vec(&runs[1])?)?;
             println!("== before\n{}", compare::report(&c, &runs[0]));
             println!("== after\n{}", compare::report(&c, &runs[1]));
-            let rows = compare::compare(&c, &runs[0], &runs[1], &compare::Options::default())?;
+            let o = compare::Options {
+                graph: Some(compare::Graph::load(&store)?),
+                ..Default::default()
+            };
+            let rows = compare::compare(&c, &runs[0], &runs[1], &o)?;
             print!("{}", compare::render(&rows));
             eprintln!("wrote {} and {}", out_before.display(), out_after.display());
         }
@@ -267,11 +275,15 @@ fn main() -> Result<()> {
             json,
             credential_ref,
             no_fence,
+            store,
         } => {
             let (b, a) = (read_run(&before)?, read_run(&after)?);
             let c = corpus::generate(b.meta.manifest.seed);
             let mut o = compare::Options {
                 fence_expected: !no_fence,
+                graph: store
+                    .map(|s| compare::Graph::load(&absolute(&s)?))
+                    .transpose()?,
                 ..Default::default()
             };
             for r in credential_ref {

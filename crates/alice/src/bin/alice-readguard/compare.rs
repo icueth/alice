@@ -41,6 +41,9 @@ pub struct Options {
     /// Whether the after run is expected to fence related memories (A1 on). Off for the
     /// baseline against itself: its cross-project entity rows are then reported, not judged.
     pub fence_expected: bool,
+    /// Entities and links of the seeded store: a chat in `global` is then judged per related
+    /// row by the result it comes from (§2.9). Without it, by the top-three projects (looser).
+    pub graph: Option<Graph>,
 }
 
 impl Default for Options {
@@ -51,6 +54,7 @@ impl Default for Options {
                 .map(|r| Regex::new(r).expect("built-in pattern"))
                 .collect(),
             fence_expected: true,
+            graph: None,
         }
     }
 }
@@ -106,7 +110,65 @@ pub fn mask_credentials(text: &str, values: &[String], o: &Options) -> String {
     t
 }
 
-/// The projects whose entity-related memories a query may see (design §2.9).
+/// Which memories of the seeded store share an entity or a direct link: what a related row was
+/// drawn from (`related_for` in alice-core). Read once from the stopped store, read-only.
+#[derive(Debug, Clone, Default)]
+pub struct Graph {
+    /// Memory id → names of the entities it mentions (the name a row's `entity:<name>` shows).
+    pub mentions: BTreeMap<String, BTreeSet<String>>,
+    /// Direct links, both directions.
+    pub links: BTreeSet<(String, String)>,
+}
+
+impl Graph {
+    /// The graph of the seeded store in `store` (its `home/alice.db`), opened immutable.
+    pub fn load(store: &std::path::Path) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+        use rusqlite::OpenFlags;
+        let db = store.join("home").join("alice.db");
+        // Immutable reads skip the write-ahead log: a stopped store has none left.
+        let wal = store.join("home").join("alice.db-wal");
+        if std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
+            anyhow::bail!("{} is not empty: is the store's daemon still running?", wal.display());
+        }
+        let uri = format!("file:{}?immutable=1", db.display());
+        let conn = rusqlite::Connection::open_with_flags(
+            &uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .with_context(|| format!("open {}", db.display()))?;
+        let mut g = Graph::default();
+        let mut st = conn.prepare(
+            "SELECT m.memory_id, e.name FROM mentions m JOIN entities e ON e.id = m.entity_id",
+        )?;
+        for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (m, e) = r?;
+            g.mentions.entry(m).or_default().insert(e);
+        }
+        let mut st = conn.prepare("SELECT from_id, to_id FROM links")?;
+        for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (a, b) = r?;
+            g.links.insert((b.clone(), a.clone()));
+            g.links.insert((a, b));
+        }
+        Ok(g)
+    }
+
+    /// Whether `a` and `b` share the entity `name`.
+    pub fn share(&self, a: &str, b: &str, name: &str) -> bool {
+        let has = |m: &str| self.mentions.get(m).is_some_and(|s| s.contains(name));
+        has(a) && has(b)
+    }
+
+    pub fn linked(&self, a: &str, b: &str) -> bool {
+        self.links.contains(&(a.to_string(), b.to_string()))
+    }
+}
+
+/// The projects whose related memories a query may see when it is not judged row by row:
+/// `project` given, or a chat in a project (design §2.9). For a chat in `global` without a
+/// [`Graph`], the projects of the top three results the related list is drawn from (looser
+/// than §2.9, which takes the project of the one result a row comes from).
 pub fn allowed_projects(
     q: &crate::corpus::Query,
     before: &Answer,
@@ -116,7 +178,6 @@ pub fn allowed_projects(
         return [p.clone()].into();
     }
     if q.chat == GLOBAL {
-        // A chat in `global`: the projects of the results the related list is drawn from.
         let mut s: BTreeSet<String> = [GLOBAL.to_string()].into();
         for id in before.ids.iter().take(3) {
             if let Some(p) = id_project.get(id) {
@@ -126,6 +187,50 @@ pub fn allowed_projects(
         return s;
     }
     [q.chat.clone(), GLOBAL.to_string()].into()
+}
+
+/// Whether related row `r` is in a project the query may see, whatever it came through.
+/// A chat in `global` with a graph: `global`, or the project of a top-three result of `before`
+/// that `r` comes from (shares `r`'s entity with, or is linked to) — design §2.9.
+pub fn in_allowed_project(
+    q: &crate::corpus::Query,
+    before: &Answer,
+    r: &crate::runner::Related,
+    idp: &BTreeMap<String, String>,
+    graph: Option<&Graph>,
+) -> bool {
+    match graph {
+        Some(g) if q.project_param.is_none() && q.chat == GLOBAL => {
+            if r.project == GLOBAL {
+                return true;
+            }
+            let entity = r.via.strip_prefix("entity:");
+            before.ids.iter().take(3).any(|t| {
+                idp.get(t) == Some(&r.project)
+                    && match entity {
+                        Some(e) => g.share(t, &r.id, e),
+                        None => g.linked(t, &r.id),
+                    }
+            })
+        }
+        _ => allowed_projects(q, before, idp).contains(&r.project),
+    }
+}
+
+/// Whether related row `r` must stay: in an allowed project, or (a chat in `global`, judged row
+/// by row) a direct link, which §2.9 keeps across projects.
+pub fn related_allowed(
+    q: &crate::corpus::Query,
+    before: &Answer,
+    r: &crate::runner::Related,
+    idp: &BTreeMap<String, String>,
+    graph: Option<&Graph>,
+) -> bool {
+    (graph.is_some()
+        && q.project_param.is_none()
+        && q.chat == GLOBAL
+        && !r.via.starts_with("entity:"))
+        || in_allowed_project(q, before, r, idp, graph)
 }
 
 pub fn id_project(corpus: &Corpus, m: &Manifest) -> BTreeMap<String, String> {
@@ -146,11 +251,11 @@ pub fn cross_entity(
     a: &Answer,
     before: &Answer,
     idp: &BTreeMap<String, String>,
+    graph: Option<&Graph>,
 ) -> usize {
-    let allowed = allowed_projects(q, before, idp);
     a.related
         .iter()
-        .filter(|r| r.via.starts_with("entity:") && !allowed.contains(&r.project))
+        .filter(|r| r.via.starts_with("entity:") && !in_allowed_project(q, before, r, idp, graph))
         .count()
 }
 
@@ -393,21 +498,23 @@ pub fn compare(
                 ("fast", &b.fast, &a.fast),
                 ("precise", &b.precise, &a.precise),
             ] {
-                let allowed = allowed_projects(q, bb, &idp);
+                let g = o.graph.as_ref();
                 for r in &bb.related {
-                    if allowed.contains(&r.project) && !aa.related.iter().any(|x| x.id == r.id) {
+                    if related_allowed(q, bb, r, &idp, g)
+                        && !aa.related.iter().any(|x| x.id == r.id)
+                    {
                         lost.push(format!("{} {mode} {}", b.id, r.id));
                     }
-                    if !r.via.starts_with("entity:") && !allowed.contains(&r.project) {
+                    if !r.via.starts_with("entity:") && !in_allowed_project(q, bb, r, &idp, g) {
                         direct_cross_before += 1;
                     }
                 }
-                let cb = cross_entity(q, bb, bb, &idp);
+                let cb = cross_entity(q, bb, bb, &idp, g);
                 if cb > 0 {
                     cross_queries_before.insert(b.id.clone());
                 }
                 cross_before += cb;
-                cross_after += cross_entity(q, aa, bb, &idp);
+                cross_after += cross_entity(q, aa, bb, &idp, g);
             }
         }
         rows.push(Row {
@@ -420,11 +527,16 @@ pub fn compare(
                 Verdict::Fail
             },
             detail: format!(
-                "{} allowed rows lost{}; cross-project entity rows {cross_before} -> {cross_after}{} (before: in {} queries); direct-link rows across projects before: {direct_cross_before}",
+                "{} allowed rows lost{}; cross-project entity rows {cross_before} -> {cross_after}{} (before: in {} queries); direct-link rows across projects before: {direct_cross_before}{}",
                 lost.len(),
                 list(&lost),
                 if o.fence_expected { "" } else { " (no fence expected: not judged)" },
-                cross_queries_before.len()
+                cross_queries_before.len(),
+                if o.graph.is_some() {
+                    ""
+                } else {
+                    "; no store given: chat in global judged by the top-3 projects"
+                }
             ),
         });
     }
@@ -713,7 +825,7 @@ pub fn report(corpus: &Corpus, run: &Run) -> String {
         let mut any = false;
         for a in [&qr.fast, &qr.precise] {
             related += a.related.len();
-            let c = cross_entity(q, a, a, &idp);
+            let c = cross_entity(q, a, a, &idp, None);
             rows += c;
             any |= c > 0;
         }
@@ -1015,6 +1127,95 @@ mod tests {
             "{}",
             render(&rows)
         );
+    }
+
+    /// q019 of the A1 runs: a chat in `global`, top three results of projects X, Y, X; a related
+    /// row of Y shares `api` only with the first result (X), not with the Y result. §2.9 takes
+    /// the project of the result a row comes from, so the row is cross-project and a fence
+    /// that drops it loses nothing; the top-three union would call it an allowed row lost.
+    #[test]
+    fn global_chat_related_is_judged_by_the_result_it_comes_from() {
+        let (c, base) = fixture();
+        let idp = id_project(&c, &base.meta.manifest);
+        let qi = c
+            .queries
+            .iter()
+            .position(|q| q.chat == GLOBAL && q.project_param.is_none())
+            .unwrap();
+        let ord = |p: &str, skip: usize| {
+            c.memories
+                .iter()
+                .filter(|m| m.project == p && m.group.ordinary())
+                .nth(skip)
+                .map(|m| format!("ID{}", m.key))
+                .unwrap()
+        };
+        let (x, y) = (c.projects[0].clone(), c.projects[1].clone());
+        let (top_x, top_y, top_x2, row) = (ord(&x, 0), ord(&y, 0), ord(&x, 1), ord(&y, 1));
+        let linked = ord(&y, 2);
+        assert_eq!(idp[&row], y);
+
+        let mut g = Graph::default();
+        for (m, e) in [(&top_x, "api"), (&row, "api"), (&top_y, "login")] {
+            g.mentions.entry(m.clone()).or_default().insert(e.into());
+        }
+        g.links.insert((top_x.clone(), linked.clone()));
+        g.links.insert((linked.clone(), top_x.clone()));
+
+        // Every other answer fenced the same way on both sides; only query `qi` differs.
+        let mut before = base.clone();
+        for (q, qr) in c.queries.iter().zip(&mut before.queries) {
+            for a in [&mut qr.fast, &mut qr.precise] {
+                let snap = a.clone();
+                a.related.retain(|r| related_allowed(q, &snap, r, &idp, Some(&g)));
+            }
+        }
+        let qr = &mut before.queries[qi];
+        for a in [&mut qr.fast, &mut qr.precise] {
+            a.ids.splice(0..3.min(a.ids.len()), [top_x.clone(), top_y.clone(), top_x2.clone()]);
+            a.related = vec![
+                Related {
+                    id: row.clone(),
+                    via: "entity:api".into(),
+                    project: y.clone(),
+                },
+                Related {
+                    id: linked.clone(),
+                    via: "relates_to".into(),
+                    project: y.clone(),
+                },
+            ];
+        }
+        let q = &c.queries[qi];
+        let b = &before.queries[qi].precise;
+        assert!(!related_allowed(q, b, &b.related[0], &idp, Some(&g)));
+        assert!(related_allowed(q, b, &b.related[0], &idp, None));
+        // A direct link stays allowed across projects.
+        assert!(related_allowed(q, b, &b.related[1], &idp, Some(&g)));
+
+        // The fence drops the entity row and keeps the link.
+        let mut after = before.clone();
+        let qr = &mut after.queries[qi];
+        for a in [&mut qr.fast, &mut qr.precise] {
+            a.related.remove(0);
+        }
+        let with = Options {
+            graph: Some(g.clone()),
+            ..Default::default()
+        };
+        let rows = compare(&c, &before, &after, &with).unwrap();
+        assert!(!failing(&rows).contains(&"a4"), "{}", render(&rows));
+        // The old rule (top-three union) calls the dropped row an allowed row lost.
+        let rows = compare(&c, &before, &after, &Options::default()).unwrap();
+        assert!(failing(&rows).contains(&"a4"), "{}", render(&rows));
+
+        // Keeping the entity row is a cross-project entity row; dropping the link is a loss.
+        let rows = compare(&c, &before, &before, &with).unwrap();
+        assert!(failing(&rows).contains(&"a4"), "{}", render(&rows));
+        let mut lost_link = after.clone();
+        lost_link.queries[qi].precise.related.clear();
+        let rows = compare(&c, &before, &lost_link, &with).unwrap();
+        assert!(failing(&rows).contains(&"a4"), "{}", render(&rows));
     }
 
     #[test]
