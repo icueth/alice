@@ -235,6 +235,8 @@ alice history [target] [--actor a] [--limit n]       # what changed, by whom
 alice undo <event-id>                                 # reverse a change (its whole group)
 alice review [list [--type t] [--all] [--page n] [--limit n] | show <id> | resolve <id> <choice> | dismiss --type t [--provider p] --all [--yes]]
 alice stats                    # counts, review backlog, judge costs
+alice gate log [--session id] [--since date] [--client name] [--limit n]
+                               # what reads gave agents' chats: ids, projects, sizes, never content
 alice backup now | list       alice restore [backup] [--yes]
 alice maintenance status | run <job>
 alice config list | get <key> | set <key> <value> | unset <key> | edit
@@ -338,6 +340,8 @@ The rules belong to the project, not to one checkout: a worktree or a fresh clon
 **What redaction catches.** Before a memory, a transcript chunk, a history snapshot, a queued write or a request to Jev is stored or sent, Alice replaces secrets with `[REDACTED:<type>]`: private keys, JWTs, AWS, GitHub, GitLab, Slack, Stripe, SendGrid, Vault, Anthropic and OpenAI keys, passwords in URLs, `password=`/`token=`-style assignments and long high-entropy values after a key-like name, plus your own `custom_patterns`. With `redact_mode = "block"` the write is refused instead, and the error names the field and the detector (never the secret).
 
 **Local embedding or not.** The default is the local multilingual model. An HTTP provider (`ollama` on this machine or your network, `openai` for any OpenAI-compatible endpoint, `voyage`) receives text only for projects the cloud policy allows, with secrets redacted by the current rules even if you store raw text, and `ollama` on `localhost` counts as local. Details: [docs/benchmarks/m2-embedding.md](docs/benchmarks/m2-embedding.md).
+
+**Read guard.** Alice logs what each read gives an agent's chat: ids, projects, sizes, the path, and the client and session the caller declares. It never logs content or queries (`alice gate log`). `recall` lists memories related through a shared entity only from the current project and `global`. Switch these off with `gate.related = "all"`, `gate.log = false` and `gate.log_days` (default 30), preferably as `ALICE_GATE_*` environment variables if you may go back to an older version. The audience headers and variables a launcher can send, and every read path, are in [docs/read-guard.md](docs/read-guard.md).
 
 ## Judge, review and undo
 

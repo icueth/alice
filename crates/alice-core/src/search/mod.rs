@@ -2364,7 +2364,13 @@ mod tests {
     #[test]
     fn related_fence_all_is_the_unfenced_list() {
         let x = fence_fx();
-        let r = related_for(&x.f.c, &[x.hit.clone()], &RelatedFence::All, true).unwrap();
+        let r = related_for(
+            &x.f.c,
+            std::slice::from_ref(&x.hit),
+            &RelatedFence::All,
+            true,
+        )
+        .unwrap();
         assert_eq!(
             sorted(related_ids(&r)),
             sorted(vec![&x.same, &x.cross, &x.glob, &x.linked])
@@ -2389,20 +2395,20 @@ mod tests {
     fn related_fence_keeps_the_current_project_global_and_links() {
         let x = fence_fx();
         let fence = RelatedFence::for_recall(None, Some(&x.f.app.id));
-        let r = related_for(&x.f.c, &[x.hit.clone()], &fence, true).unwrap();
+        let r = related_for(&x.f.c, std::slice::from_ref(&x.hit), &fence, true).unwrap();
         assert_eq!(
             sorted(related_ids(&r)),
             sorted(vec![&x.same, &x.glob, &x.linked])
         );
         assert_eq!(r.dropped, vec![(x.cross.clone(), x.f.other.id.clone())]);
         // Without asking, the dropped ones are not computed.
-        let r = related_for(&x.f.c, &[x.hit.clone()], &fence, false).unwrap();
+        let r = related_for(&x.f.c, std::slice::from_ref(&x.hit), &fence, false).unwrap();
         assert!(r.dropped.is_empty());
         assert_eq!(r.refs.len(), 3);
         // A project never written to (no id): only `global` through an entity.
         let r = related_for(
             &x.f.c,
-            &[x.hit.clone()],
+            std::slice::from_ref(&x.hit),
             &RelatedFence::for_recall(None, None),
             false,
         )
@@ -2415,14 +2421,14 @@ mod tests {
     fn related_fence_from_global_allows_the_results_project() {
         let x = fence_fx();
         let fence = RelatedFence::for_recall(None, Some(GLOBAL_ID));
-        let r = related_for(&x.f.c, &[x.hit.clone()], &fence, true).unwrap();
+        let r = related_for(&x.f.c, std::slice::from_ref(&x.hit), &fence, true).unwrap();
         assert_eq!(
             sorted(related_ids(&r)),
             sorted(vec![&x.same, &x.glob, &x.linked])
         );
         assert_eq!(r.dropped.len(), 1);
         // A result in `other`: its own project's memories are near, `app`'s are not.
-        let r = related_for(&x.f.c, &[x.cross.clone()], &fence, true).unwrap();
+        let r = related_for(&x.f.c, std::slice::from_ref(&x.cross), &fence, true).unwrap();
         assert_eq!(sorted(related_ids(&r)), sorted(vec![&x.glob]));
         assert_eq!(
             sorted(r.dropped.iter().map(|d| d.0.as_str()).collect()),
@@ -2436,7 +2442,7 @@ mod tests {
     fn related_fence_with_an_explicit_project_allows_only_it() {
         let x = fence_fx();
         let fence = RelatedFence::for_recall(Some(&x.f.other.id), Some(&x.f.app.id));
-        let r = related_for(&x.f.c, &[x.hit.clone()], &fence, true).unwrap();
+        let r = related_for(&x.f.c, std::slice::from_ref(&x.hit), &fence, true).unwrap();
         assert_eq!(sorted(related_ids(&r)), sorted(vec![&x.cross, &x.linked]));
         assert_eq!(
             sorted(r.dropped.iter().map(|d| d.0.as_str()).collect()),
@@ -2466,9 +2472,15 @@ mod tests {
                 .execute("UPDATE memories SET importance = 5 WHERE id = ?1", [&id])
                 .unwrap();
         }
-        let all = related_for(&x.f.c, &[x.hit.clone()], &RelatedFence::All, false).unwrap();
+        let all = related_for(
+            &x.f.c,
+            std::slice::from_ref(&x.hit),
+            &RelatedFence::All,
+            false,
+        )
+        .unwrap();
         let fence = RelatedFence::for_recall(None, Some(&x.f.app.id));
-        let fenced = related_for(&x.f.c, &[x.hit.clone()], &fence, false).unwrap();
+        let fenced = related_for(&x.f.c, std::slice::from_ref(&x.hit), &fence, false).unwrap();
         let allowed = [x.f.app.id.as_str(), GLOBAL_ID];
         let in_allowed = |r: &Related| -> Vec<String> {
             r.refs

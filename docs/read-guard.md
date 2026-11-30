@@ -1,0 +1,132 @@
+# Read guard, step A1: the read log and the related fence
+
+What an agent's chat gets from Alice, and only that: which memory ids, from which project, how big, by which path, for
+which client and session. Step A1 of the read-guard design records it and closes one leak (memories of unrelated
+projects listed under `related:` because they share a common word). The answers themselves do not change. The only
+change is that `related:` lines through a shared entity of another project are left out.
+
+Later steps (A2, A3: the gate's modes, labels, held placeholders) build on this log. They are not part of A1.
+
+## The related fence
+
+`recall` lists up to five memories one hop from its top results: through a **link** (supersedes, contradicts,
+relates_to …) or through a **shared entity** (`entity:<name>`). Links are made on purpose and are always listed. A
+shared entity can be any common word, so from A1 on an entity brings memories only from these projects:
+
+| The recall | Projects an entity may bring related memories from |
+|---|---|
+| in a project (from its working directory or project hint, the same project recall boosts) | that project and `global` |
+| in `global` (no project) | `global` and the project of the result the memory is related to |
+| with `project` named by the caller | that project only |
+| in a project that has never been written to | `global` |
+
+The filter is part of the query, before its limit of five. A recall therefore lists at least the same-project and `global`
+memories it listed before, and often more, because other projects no longer take up the five places.
+
+Team-store results are merged into the personal daemon's answer. The team store sends no related memories, so the
+fence and the log both apply in the personal daemon after the merge. When the team store answers a personal daemon,
+it logs that read on its own side as an HTTP read (P13).
+
+## Settings
+
+| Key | Default | Meaning |
+|---|---|---|
+| `gate.related` | `"fenced"` | `"all"` lists related memories from every project, as before A1. |
+| `gate.log` | `true` | Keep the read log. `false` records nothing. |
+| `gate.log_days` | `30` | Log rows older than this are deleted by the events prune maintenance job (at least 1). |
+
+The defaults need no configuration. Changing any of them to the looser side (`all`, `false`, fewer days) counts as
+weakening a protection: a `config.toml` edit applies after three identical reads, and `alice config set` applies at
+once.
+
+**Rolling back: prefer environment variables.** An older Alice rejects a `config.toml` that contains a section it does
+not know. It keeps running on its last valid settings (or the defaults), and `alice doctor` shows FAIL. So if you might
+go back to an older binary, switch A1 off with `ALICE_GATE_RELATED=all` and `ALICE_GATE_LOG=false` in the daemon's
+environment. An older binary only warns about unknown `ALICE_*` variables. If you have set `gate.*` with `alice config
+set`, run `alice config unset gate.related` (and the other keys) before you downgrade.
+
+Never put `[gate]` in a repository's `.alice.toml`. That file accepts only `[privacy]`, and older versions refuse the
+whole file when it has any other section.
+
+## The log
+
+The `gate_log` table has one row for each item a read released or left out: `at`, `channel`, `client`, `cli`,
+`provider`, `session`, `pane`, `path`, `chat_project`, `item_id`, `item_project`, `outcome` (`full` or `dropped`),
+`category` (always empty in A1) and `bytes`. It never holds content, titles or query text. A read that released no item
+(no results, counts, a project list) gets one row with the answer's size.
+
+```
+alice gate log [--session <id>] [--since YYYY-MM-DD|RFC3339] [--client <name>] [--limit n] [--json]
+```
+
+This prints the newest rows first (200 by default, 5,000 at most). It is backed by `GET /api/v1/gate/log` with the
+same parameters.
+
+**Off the answer's path.** A read only appends its rows to an in-memory buffer of at most 10,000 rows. A thread of its
+own hands them to the writer in batches (every 0.5 s, or at 256 rows), each batch in its own savepoint. If a log write
+fails (a missing table, a full disk) or the buffer is full, the answer is still identical and on time. The rows are
+counted, and `alice doctor` shows a `read log` warning with the count and the last error.
+
+**Paths.** `path` holds the content code of the design. `channel` says how the read left the daemon, which covers the
+design's channel-only codes:
+
+| path | What | Where |
+|---|---|---|
+| P1 | `context` | MCP `context`, `POST /api/v1/context`, `alice context`, resource `memory://context` |
+| P2 | session-start briefing | `GET /api/v1/capture/briefing` (`alice hook session-start`, the tenant `hook.sh`) |
+| P3 / P4 | `recall`: a memory / a raw chunk | MCP `recall`, `POST /api/v1/recall`, `alice recall` |
+| P5 | `recall`: a related memory (`full` or `dropped`) | the same |
+| P6 | `get_memory` | MCP `get_memory`, `POST /api/v1/get`, `alice get`, resource `memory://m/<id>` |
+| P7 | `query_facts` | MCP `query_facts`, `POST /api/v1/facts/query`, `alice facts` |
+| P8 | the answer of `update_memory` | MCP `update_memory`, `POST /api/v1/update`, `alice update` |
+| P9 | admin reads | `review_list`, `stats`, `GET /api/v1/reviews[/{id}]`, `/api/v1/stats`, `/api/v1/projects` |
+| P10 | `mempalace_*` | the compat tools, `POST /api/v1/compat/call` |
+| P11 / P12 / P13 | history (`/api/v1/events`, `/events/stream`, `alice history`) | the channel's code: `resource`, `cli`, `http` |
+
+| channel | Meaning |
+|---|---|
+| `mcp` | an MCP tool (`/mcp`, or `alice mcp` on stdio) |
+| `resource` | an MCP resource (P11) |
+| `cli` | the `alice` CLI (P12) |
+| `hook` | an agent hook's briefing |
+| `http` | the HTTP API called directly (P13); the default when a request declares no channel |
+
+The complete map of tools, resources and routes is `MCP_TOOLS`, `MCP_RESOURCES` and `HTTP_ROUTES` in
+`crates/alice-daemon/src/gate.rs`. Tests fail when a registered tool, resource or route is missing from it. Writes
+(`remember`, `assert_fact`, merges, ingest …) and status routes are mapped to "no stored content" and are not logged.
+
+## Declaring the audience (for launchers such as Alula)
+
+A read can say who it is for. The daemon records these values and never trusts them: they are labels, not
+authentication. All of them are optional.
+
+| Field | HTTP / MCP-over-HTTP header | Environment (stdio `alice mcp`, `alice hook`, the CLI) |
+|---|---|---|
+| channel | `X-Alice-Channel`: `mcp`, `resource`, `cli`, `hook`, `http` | set by the program |
+| client | `X-Alice-Client` (over MCP, the client's own `clientInfo.name` wins) | set by the program (`alice-cli`, `alice-hook`, the MCP client's name) |
+| CLI | `X-Alice-Cli` (e.g. `claude`, `codex`) | `ALICE_AUDIENCE_CLI` |
+| provider | `X-Alice-Provider` (a profile name such as `default`) | `ALICE_AUDIENCE_PROVIDER` |
+| session | `X-Alice-Session` | `ALICE_AUDIENCE_SESSION` |
+| pane | `X-Alice-Pane` | `ALICE_AUDIENCE_PANE` |
+
+A value is a short name: 1 to 64 characters from `A-Z a-z 0-9 . _ : # % + -`. A value with anything else (a URL, an
+e-mail address, spaces), or one that the secret detector recognizes as a credential, is not recorded. Never send base
+URLs, API keys or personal data in these fields. A caller cannot declare the `internal` channel: Alice's own reads
+(the briefing's inner context, the team link, tests) are the only reads that go unlogged. The `ALICE_AUDIENCE_*`
+variables are not settings: `alice config` and `alice doctor` ignore them.
+
+## Upgrading and going back
+
+The table is added without a schema version (`store/sql/additive_gate_log.sql`, `ADDITIVE` in `migrations.rs`). It is
+created if missing every time the database is opened, and the schema stays at v8. A numbered migration would have made
+every older binary open the database read-only ("schema vN is newer than this build").
+
+Checked with the fe7ca19 binary on a database created and logged by this one: the older binary read and wrote memories,
+`alice doctor` reported no database problem, `integrity_check` was `ok`, and it left `gate_log` alone. After that, the
+new binary went on logging into the same table. Backups made by the new binary contain the table. An older binary that
+restores such a backup simply ignores it.
+
+## Cost
+
+See [benchmarks/read-guard-a1.md](benchmarks/read-guard-a1.md) for the added latency of recall, context and the
+briefing (release build, p50/p99).

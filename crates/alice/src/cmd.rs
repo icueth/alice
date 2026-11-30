@@ -928,21 +928,37 @@ fn print<T: serde::Serialize>(json: bool, value: &T, text: impl FnOnce() -> Stri
     }
 }
 
-/// `alice gate log` as text: one line per row, newest first.
+/// `alice gate log` as text: one line per row, newest first, in aligned columns.
 fn gate_log_text(rows: &[alice_daemon::gate::GateRow]) -> String {
     if rows.is_empty() {
         return "No reads recorded.\n".into();
     }
     let dash = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
-    let mut out = String::from(
-        "at                        path  channel   client          cli      provider  session  pane  chat project → item (project)  outcome  bytes\n",
-    );
+    let mut table: Vec<Vec<String>> = vec![
+        [
+            "at",
+            "path",
+            "channel",
+            "client",
+            "cli",
+            "provider",
+            "session",
+            "pane",
+            "chat",
+            "item",
+            "item project",
+            "outcome",
+            "bytes",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
+    ];
     for r in rows {
-        out.push_str(&format!(
-            "{:<25} {:<5} {:<9} {:<15} {:<8} {:<9} {} {} {} → {} ({}) {} {}\n",
-            r.at,
-            r.path,
-            r.channel,
+        table.push(vec![
+            r.at.clone(),
+            r.path.clone(),
+            r.channel.clone(),
             dash(&r.client),
             dash(&r.cli),
             dash(&r.provider),
@@ -951,9 +967,28 @@ fn gate_log_text(rows: &[alice_daemon::gate::GateRow]) -> String {
             dash(&r.chat_project),
             dash(&r.item_id),
             dash(&r.item_project),
-            r.outcome,
-            r.bytes
-        ));
+            r.outcome.clone(),
+            r.bytes.to_string(),
+        ]);
+    }
+    let widths: Vec<usize> = (0..table[0].len())
+        .map(|c| {
+            table
+                .iter()
+                .map(|row| row[c].chars().count())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let mut out = String::new();
+    for row in &table {
+        let cells: Vec<String> = row
+            .iter()
+            .zip(&widths)
+            .map(|(v, w)| format!("{v:<w$}"))
+            .collect();
+        out.push_str(cells.join("  ").trim_end());
+        out.push('\n');
     }
     out
 }
