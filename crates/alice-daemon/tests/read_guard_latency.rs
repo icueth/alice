@@ -129,7 +129,7 @@ async fn added_latency_of_the_fence_and_the_log() {
     };
     let cwd = |d: &tempfile::TempDir| Some(d.path().join("alpha").to_string_lossy().into_owned());
     type Kind = &'static str;
-    let kinds: [Kind; 3] = ["recall(10)", "context", "briefing"];
+    let kinds: [Kind; 4] = ["recall(10)", "context", "briefing", "events(500)"];
     let mut t: std::collections::BTreeMap<(Kind, bool), Vec<Duration>> = Default::default();
     let warmup = 30;
     let mut related_on = 0usize;
@@ -178,6 +178,20 @@ async fn added_latency_of_the_fence_and_the_log() {
                         )
                         .await
                         .unwrap();
+                    }
+                    "events(500)" => {
+                        // The largest answer `record_json` counts on the answer's path.
+                        let ev = svc
+                            .events_for(
+                                EventsRequest {
+                                    limit: Some(500),
+                                    ..Default::default()
+                                },
+                                &aud,
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(ev.len(), 500);
                     }
                     _ => {
                         svc.capture_briefing_for(
