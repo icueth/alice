@@ -49,7 +49,7 @@ pub fn migrate(conn: &mut Connection, db_path: &Path) -> Result<usize> {
         .filter(|(v, _)| !applied.contains(v))
         .collect();
     if todo.is_empty() {
-        additive(conn)?;
+        additive(conn);
         return Ok(0);
     }
     if !applied.is_empty() {
@@ -70,13 +70,16 @@ pub fn migrate(conn: &mut Connection, db_path: &Path) -> Result<usize> {
         )?;
         tx.commit()?;
     }
-    additive(conn)?;
+    additive(conn);
     Ok(todo.len())
 }
 
-fn additive(conn: &Connection) -> Result<()> {
+/// The additive tables never stop a database from opening (on a full disk, say): what needs
+/// one finds it missing and says so (the read log: `alice doctor`). The next open tries again.
+fn additive(conn: &Connection) {
     for sql in ADDITIVE {
-        conn.execute_batch(sql)?;
+        if let Err(e) = conn.execute_batch(sql) {
+            tracing::warn!(error = %e, "an additive table could not be made; it is tried again at the next open");
+        }
     }
-    Ok(())
 }

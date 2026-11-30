@@ -33,7 +33,7 @@ use alice_core::error::Result;
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 pub const CHANNEL_HEADER: &str = "x-alice-channel";
@@ -291,6 +291,40 @@ pub fn declared(v: &str) -> Option<String> {
     Some(v.to_string())
 }
 
+/// A client's name as recorded: an MCP client names itself freely (`Visual Studio Code`), so
+/// a space or another character outside a [`declared`] name becomes `-` or `_`, and the name
+/// is cut to 64 characters. A URL, an e-mail address or a credential is still not recorded.
+///
+/// ```
+/// use alice_daemon::gate::client_name;
+/// assert_eq!(client_name("Visual Studio Code"), Some("Visual-Studio-Code".to_string()));
+/// assert_eq!(client_name("claude-code"), Some("claude-code".to_string()));
+/// assert_eq!(client_name("Cursor (Pro)"), Some("Cursor-_Pro_".to_string()));
+/// assert_eq!(client_name("https://agent.example"), None);
+/// assert_eq!(client_name("me@example.com"), None);
+/// assert_eq!(client_name("   "), None);
+/// ```
+pub fn client_name(v: &str) -> Option<String> {
+    let v = v.trim();
+    if v.contains("://") || v.contains('@') {
+        return None;
+    }
+    let mapped: String = v
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._:#%+-".contains(c) {
+                c
+            } else if c.is_whitespace() {
+                '-'
+            } else {
+                '_'
+            }
+        })
+        .take(MAX_DECLARED_CHARS)
+        .collect();
+    declared(&mapped)
+}
+
 impl Audience {
     /// Alice's own reads: never logged.
     pub fn internal() -> Self {
@@ -316,7 +350,10 @@ impl Audience {
                 .and_then(|v| v.to_str().ok())
                 .and_then(Channel::parse)
                 .unwrap_or(Channel::Http),
-            client: get(CLIENT_HEADER),
+            client: h
+                .get(CLIENT_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(client_name),
             cli: get(CLI_HEADER),
             provider: get(PROVIDER_HEADER),
             session: get(SESSION_HEADER),
@@ -334,7 +371,7 @@ impl Audience {
         let get = |k: &str| var(k).as_deref().and_then(declared);
         Self {
             channel,
-            client: declared(client),
+            client: client_name(client),
             cli: get(CLI_ENV),
             provider: get(PROVIDER_ENV),
             session: get(SESSION_ENV),
@@ -350,7 +387,7 @@ impl Audience {
 
     /// The client's own name (MCP `clientInfo.name`) wins over a declared one.
     pub fn with_client(mut self, name: Option<&str>) -> Self {
-        if let Some(n) = name.and_then(declared) {
+        if let Some(n) = name.and_then(client_name) {
             self.client = Some(n);
         }
         self
@@ -480,7 +517,17 @@ pub struct GateLogStatus {
     /// Rows left out because the buffer was full.
     pub dropped: u64,
     pub last_error: Option<String>,
+    /// Rows left out while the disk had less than [`MIN_FREE_BYTES`] free.
+    pub paused_rows: u64,
+    /// The log is paused now: the disk has less than [`MIN_FREE_BYTES`] free.
+    pub paused: bool,
+    /// Why the log is off for this run of the daemon (its table could not be made).
+    pub off: Option<String>,
 }
+
+/// Below this much free disk the log records nothing (and says so in `alice doctor`): the
+/// memories' own writes come first. It resumes by itself once there is more.
+pub const MIN_FREE_BYTES: u64 = 1_000_000_000;
 
 #[derive(Default)]
 struct Shared {
@@ -491,18 +538,13 @@ struct Shared {
     failed: AtomicU64,
     dropped: AtomicU64,
     last_error: Mutex<Option<String>>,
-    /// Rows still being worked out after their answer went (see [`GateLog::pending`]).
-    pending: AtomicUsize,
+    paused: AtomicBool,
+    paused_rows: AtomicU64,
+    off: Mutex<Option<String>>,
 }
 
-/// Rows a read will record after its answer has gone; [`GateLog::flush`] waits for them.
-pub struct Pending(Arc<Shared>);
-
-impl Drop for Pending {
-    fn drop(&mut self) {
-        self.0.pending.fetch_sub(1, Ordering::AcqRel);
-    }
-}
+/// The free disk space where the database is, in bytes (`None`: unknown, never pauses).
+pub type FreeSpace = Box<dyn Fn() -> Option<u64> + Send>;
 
 /// The read log's buffer and its writer thread.
 #[derive(Clone)]
@@ -511,20 +553,36 @@ pub struct GateLog {
 }
 
 impl GateLog {
-    /// The log, with the thread that hands its rows to `writer`.
-    pub fn start(writer: WriterHandle) -> Result<(Self, std::thread::JoinHandle<()>)> {
+    /// The log, with the thread that hands its rows to `writer`; `free` says how much disk is
+    /// left (checked before each hand-over).
+    pub fn start(
+        writer: WriterHandle,
+        free: FreeSpace,
+    ) -> Result<(Self, std::thread::JoinHandle<()>)> {
         let shared = Arc::new(Shared::default());
         let s = shared.clone();
         let thread = std::thread::Builder::new()
             .name("alice-gate-log".into())
-            .spawn(move || run(&s, &writer))?;
+            .spawn(move || run(&s, &writer, &free))?;
         Ok((Self { shared }, thread))
+    }
+
+    /// Turns the log off for this run of the daemon, saying why (`alice doctor`).
+    pub fn turn_off(&self, why: String) {
+        tracing::warn!(%why, "the read log is off");
+        *self.shared.off.lock() = Some(why);
     }
 
     /// Records what a read released, for `aud` asking from `chat_project`. Never blocks on the
     /// writer and never fails.
     pub fn record(&self, aud: &Audience, chat_project: Option<&str>, items: Vec<Item>) {
-        if !aud.logged() || items.is_empty() {
+        if !aud.logged() || items.is_empty() || self.shared.off.lock().is_some() {
+            return;
+        }
+        if self.shared.paused.load(Ordering::Relaxed) {
+            self.shared
+                .paused_rows
+                .fetch_add(items.len() as u64, Ordering::Relaxed);
             return;
         }
         let at = alice_core::ids::now_rfc3339();
@@ -570,23 +628,21 @@ impl GateLog {
             failed: self.shared.failed.load(Ordering::Relaxed),
             dropped: self.shared.dropped.load(Ordering::Relaxed),
             last_error: self.shared.last_error.lock().clone(),
+            paused_rows: self.shared.paused_rows.load(Ordering::Relaxed),
+            paused: self.shared.paused.load(Ordering::Relaxed),
+            off: self.shared.off.lock().clone(),
         }
     }
 
-    /// Marks rows a read will record later, off its answer's path; held until they are.
-    pub fn pending(&self) -> Pending {
-        self.shared.pending.fetch_add(1, Ordering::AcqRel);
-        Pending(self.shared.clone())
-    }
-
-    /// Hands what waits to the writer now (`alice gate log`, tests), after the rows still
-    /// being worked out (at most 2 s for them).
+    /// Hands the rows recorded so far to the writer now (`alice gate log`, tests).
     pub fn flush(&self, writer: &WriterHandle) {
-        let until = std::time::Instant::now() + Duration::from_secs(2);
-        while self.shared.pending.load(Ordering::Acquire) > 0 && std::time::Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(1));
-        }
         flush(&self.shared, writer);
+    }
+
+    /// [`flush`](Self::flush), saying how many writes it took (tests).
+    #[cfg(test)]
+    fn flush_counted(&self, writer: &WriterHandle) -> usize {
+        flush(&self.shared, writer)
     }
 
     /// Ends the thread after a last flush.
@@ -596,7 +652,7 @@ impl GateLog {
     }
 }
 
-fn run(s: &Shared, writer: &WriterHandle) {
+fn run(s: &Shared, writer: &WriterHandle, free: &FreeSpace) {
     loop {
         {
             let mut buf = s.buf.lock();
@@ -604,30 +660,61 @@ fn run(s: &Shared, writer: &WriterHandle) {
                 s.wake.wait_for(&mut buf, FLUSH_EVERY);
             }
         }
-        flush(s, writer);
-        if s.stop.load(Ordering::Relaxed) {
+        let low = free().is_some_and(|f| f < MIN_FREE_BYTES);
+        if low != s.paused.swap(low, Ordering::Relaxed) {
+            if low {
+                tracing::warn!(
+                    "the read log is paused: less than {MIN_FREE_BYTES} bytes of disk are free"
+                );
+            } else {
+                tracing::info!("the read log resumes: the disk has room again");
+            }
+        }
+        if low {
+            // What waits is left out too: the memories' own writes need the room.
+            let n = std::mem::take(&mut *s.buf.lock()).len() as u64;
+            s.paused_rows.fetch_add(n, Ordering::Relaxed);
+        } else {
             flush(s, writer);
+        }
+        if s.stop.load(Ordering::Relaxed) {
+            if !low {
+                flush(s, writer);
+            }
             return;
         }
     }
 }
 
-fn flush(s: &Shared, writer: &WriterHandle) {
-    let rows = std::mem::take(&mut *s.buf.lock());
-    if rows.is_empty() {
-        return;
-    }
-    let n = rows.len() as u64;
-    match writer.submit_blocking(WriteOp::GateLog(rows)) {
-        Ok(_) => {
-            s.written.fetch_add(n, Ordering::Relaxed);
+/// Hands the waiting rows to the writer, [`BATCH_ROWS`] per write, so that no write of the log
+/// holds the writer longer than a small batch. Only the rows waiting when it starts.
+fn flush(s: &Shared, writer: &WriterHandle) -> usize {
+    let mut writes = 0;
+    let mut left = s.buf.lock().len();
+    while left > 0 {
+        let rows: Vec<GateRow> = {
+            let mut buf = s.buf.lock();
+            let n = BATCH_ROWS.min(buf.len()).min(left);
+            buf.drain(..n).collect()
+        };
+        if rows.is_empty() {
+            break;
         }
-        Err(e) => {
-            s.failed.fetch_add(n, Ordering::Relaxed);
-            tracing::warn!(error = %e, rows = n, "the read log could not be written");
-            *s.last_error.lock() = Some(e.to_string());
+        left -= rows.len();
+        writes += 1;
+        let n = rows.len() as u64;
+        match writer.submit_blocking(WriteOp::GateLog(rows)) {
+            Ok(_) => {
+                s.written.fetch_add(n, Ordering::Relaxed);
+            }
+            Err(e) => {
+                s.failed.fetch_add(n, Ordering::Relaxed);
+                tracing::warn!(error = %e, rows = n, "the read log could not be written");
+                *s.last_error.lock() = Some(e.to_string());
+            }
         }
     }
+    writes
 }
 
 /// Writes `rows` (the writer's side of [`GateLog`]).
@@ -859,6 +946,85 @@ mod tests {
         // Alice's own reads are never recorded.
         log.record(&Audience::internal(), None, items(1));
         assert_eq!(log.status().dropped, 2);
+    }
+
+    fn gate_writer() -> (tempfile::TempDir, WriterHandle) {
+        let d = tempfile::tempdir().unwrap();
+        let conn = alice_core::store::open_writer(&d.path().join("a.db")).unwrap();
+        let (wake, _rx) = crossbeam_channel::unbounded();
+        let (h, _j) = crate::writer::spawn_writer(conn, "dev".into(), wake);
+        (d, h)
+    }
+
+    fn items(n: usize) -> Vec<Item> {
+        (0..n)
+            .map(|i| Item::full(Path::P3, format!("M{i}"), None, 1))
+            .collect()
+    }
+
+    /// Review T-5: the buffer goes to the writer [`BATCH_ROWS`] rows per write, never in one
+    /// write of thousands.
+    #[test]
+    fn a_flush_writes_small_batches() {
+        let (_d, w) = gate_writer();
+        let log = GateLog {
+            shared: Arc::new(Shared::default()),
+        };
+        let a = Audience::new(Channel::Mcp);
+        log.record(&a, None, items(BATCH_ROWS * 3 + 7));
+        assert_eq!(log.flush_counted(&w), 4);
+        assert_eq!(log.status().written, (BATCH_ROWS * 3 + 7) as u64);
+        assert_eq!(log.flush_counted(&w), 0);
+    }
+
+    /// Below [`MIN_FREE_BYTES`] of free disk the log records nothing and says so; it resumes
+    /// by itself.
+    #[test]
+    fn little_free_disk_pauses_the_log() {
+        let (_d, w) = gate_writer();
+        let free = Arc::new(AtomicU64::new(MIN_FREE_BYTES - 1));
+        let f2 = free.clone();
+        let (log, thread) = GateLog::start(
+            w.clone(),
+            Box::new(move || Some(f2.load(Ordering::Relaxed))),
+        )
+        .unwrap();
+        let a = Audience::new(Channel::Mcp);
+        let wait = |cond: &dyn Fn(&GateLogStatus) -> bool| {
+            for _ in 0..300 {
+                if cond(&log.status()) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("{:?}", log.status());
+        };
+        log.record(&a, None, items(3));
+        wait(&|s| s.paused);
+        log.record(&a, None, items(2));
+        wait(&|s| s.paused_rows >= 2);
+        assert_eq!(log.status().written, 0);
+        assert!(crate::doctor::gate_log_check(&log.status()).is_some());
+        free.store(MIN_FREE_BYTES * 2, Ordering::Relaxed);
+        wait(&|s| !s.paused);
+        log.record(&a, None, items(4));
+        log.flush(&w);
+        assert_eq!(log.status().written, 4);
+        log.stop();
+        thread.join().unwrap();
+    }
+
+    /// Off (its table could not be made): nothing is recorded, and doctor says why.
+    #[test]
+    fn an_off_log_records_nothing_and_says_why() {
+        let log = GateLog {
+            shared: Arc::new(Shared::default()),
+        };
+        log.turn_off("its table gate_log could not be made".into());
+        log.record(&Audience::new(Channel::Mcp), None, items(5));
+        assert!(log.shared.buf.lock().is_empty());
+        let c = crate::doctor::gate_log_check(&log.status()).unwrap();
+        assert!(c.detail.contains("off: its table"), "{}", c.detail);
     }
 
     #[test]

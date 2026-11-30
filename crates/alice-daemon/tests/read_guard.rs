@@ -747,3 +747,50 @@ async fn mcp_tools_and_resources_are_logged() {
     assert!(has("P1", "resource"), "{rows:?}");
     client.cancel().await.unwrap();
 }
+
+/// Review T-5, nit 7: when the read log's table cannot be made at open (a full disk; here a
+/// view holds its name), the daemon still starts and answers, the log is off, and `alice
+/// doctor` says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_daemon_starts_and_answers_when_the_log_table_cannot_be_made() {
+    let d = tempfile::tempdir().unwrap();
+    let home = AliceHome::new(d.path().join("home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    {
+        let c = alice_core::store::open_writer(&home.db()).unwrap();
+        c.execute_batch("DROP TABLE gate_log; CREATE VIEW gate_log AS SELECT 1 AS seq;")
+            .unwrap();
+    }
+    let svc = Service::start(
+        home,
+        &|| Ok(Arc::new(FakeEmbedder::new(384)) as Arc<dyn Embedder>),
+        ServiceOptions::default(),
+    )
+    .unwrap();
+    svc.remember(RememberRequest {
+        content: "the daemon still answers".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let r = svc
+        .recall_for(
+            RecallRequest {
+                query: "daemon answers".into(),
+                ..Default::default()
+            },
+            &aud("s-off"),
+        )
+        .await
+        .unwrap();
+    assert!(r.text.unwrap().contains("still answers"));
+    let st = svc.gate_log_status();
+    assert!(st.off.as_deref().unwrap().contains("gate_log"), "{st:?}");
+    assert_eq!(st.written + st.failed, 0, "nothing was tried");
+    let checks = alice_daemon::doctor::daemon_checks(&svc).await.unwrap();
+    let c = checks
+        .iter()
+        .find(|c| c.name == "read log")
+        .expect("doctor says so");
+    assert!(c.detail.starts_with("off:"), "{}", c.detail);
+}
