@@ -106,6 +106,15 @@ async fn fx(env: &[(&str, &str)]) -> Fx {
         [&hit, &linked],
     )
     .unwrap();
+    // Background embedding changes how a hit matched ("words", then "vector+words"): the
+    // answers compared below are taken once it is done.
+    for _ in 0..500 {
+        let h = svc.health().await.unwrap();
+        if h.embed_backlog == 0 && h.judge_backlog == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     Fx {
         d,
         svc,
