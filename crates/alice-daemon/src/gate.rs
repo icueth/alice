@@ -33,7 +33,7 @@ use alice_core::error::Result;
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 pub const CHANNEL_HEADER: &str = "x-alice-channel";
@@ -491,6 +491,17 @@ struct Shared {
     failed: AtomicU64,
     dropped: AtomicU64,
     last_error: Mutex<Option<String>>,
+    /// Rows still being worked out after their answer went (see [`GateLog::pending`]).
+    pending: AtomicUsize,
+}
+
+/// Rows a read will record after its answer has gone; [`GateLog::flush`] waits for them.
+pub struct Pending(Arc<Shared>);
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.0.pending.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// The read log's buffer and its writer thread.
@@ -562,8 +573,19 @@ impl GateLog {
         }
     }
 
-    /// Hands what waits to the writer now (tests, and the last batch at shutdown).
+    /// Marks rows a read will record later, off its answer's path; held until they are.
+    pub fn pending(&self) -> Pending {
+        self.shared.pending.fetch_add(1, Ordering::AcqRel);
+        Pending(self.shared.clone())
+    }
+
+    /// Hands what waits to the writer now (`alice gate log`, tests), after the rows still
+    /// being worked out (at most 2 s for them).
     pub fn flush(&self, writer: &WriterHandle) {
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while self.shared.pending.load(Ordering::Acquire) > 0 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         flush(&self.shared, writer);
     }
 

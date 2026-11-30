@@ -65,7 +65,7 @@ same parameters.
 **Off the answer's path.** A read only appends its rows to an in-memory buffer of at most 10,000 rows. A thread of its
 own hands them to the writer in batches (every 0.5 s, or at 256 rows), each batch in its own savepoint. If a log write
 fails (a missing table, a full disk) or the buffer is full, the answer is still identical and on time. The rows are
-counted, and `alice doctor` shows a `read log` warning with the count and the last error.
+counted, and `alice doctor` shows a `read log` warning with the count and the last error. The `dropped` rows of a recall (what the fence left out) are worked out after the answer has gone, by a second, unfenced search, so the answer never waits for it.
 
 **Paths.** `path` holds the content code of the design. `channel` says how the read left the daemon, which covers the
 design's channel-only codes:

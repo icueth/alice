@@ -104,7 +104,18 @@ async fn added_latency_of_the_fence_and_the_log() {
         .unwrap_or(400);
     let d_on = tempfile::tempdir().unwrap();
     let d_off = tempfile::tempdir().unwrap();
-    let on = corpus(d_on.path(), &[]).await;
+    // `ALICE_GATE_BENCH_ON="ALICE_GATE_LOG=false"` (say) measures one part alone.
+    let on_env: Vec<(String, String)> = std::env::var("ALICE_GATE_BENCH_ON")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect();
+    let on_env: Vec<(&str, &str)> = on_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let on = corpus(d_on.path(), &on_env).await;
     let off = corpus(
         d_off.path(),
         &[("ALICE_GATE_RELATED", "all"), ("ALICE_GATE_LOG", "false")],
@@ -216,4 +227,5 @@ async fn added_latency_of_the_fence_and_the_log() {
         );
     }
     assert_eq!(st.failed + st.dropped, 0);
+    println!("on: {on_env:?}");
 }

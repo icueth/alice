@@ -2534,7 +2534,8 @@ impl Service {
                     },
                     lists: search::Lists::Hybrid,
                     related_fence: fence.clone(),
-                    related_with_dropped: logging,
+                    // Asked after the answer (below): the answer never waits for it.
+                    related_with_dropped: false,
                 };
                 let out = search::run_with_chunk_reads(
                     c,
@@ -2590,7 +2591,6 @@ impl Service {
                     include_raw,
                     &team_ok,
                     &fence,
-                    logging,
                 )
                 .await;
             notes.extend(why);
@@ -2636,7 +2636,14 @@ impl Service {
             }
         }
         let mut items: Vec<Item> = Vec::new();
-        let dropped = std::mem::take(&mut out.related_dropped);
+        // What the fence left out is found after the answer has gone, from the results the
+        // related list was found from and the memories it shows.
+        let dropped_from = (logging && fence != search::RelatedFence::All).then(|| {
+            (
+                std::mem::take(&mut out.related_from),
+                out.related.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+            )
+        });
         let (response, touched) = match format {
             OutputFormat::Text => {
                 let packed = pack::pack_text_sized(&out, Some(&slug), max_tokens);
@@ -2703,16 +2710,46 @@ impl Service {
             self.writer.send_nowait(WriteOp::TouchAccess(touched));
         }
         if logging {
-            for (id, p) in &dropped {
-                items.push(related_item(id, p, Outcome::Dropped, 0));
-            }
             if items.is_empty() {
                 let bytes = response.text.as_ref().map_or(0, String::len);
                 items.push(Item::whole(GatePath::P3, bytes));
             }
             self.gate.record(aud, response.project.as_deref(), items);
+            if let Some((from, kept)) = dropped_from.filter(|(from, _)| !from.is_empty()) {
+                self.log_dropped_related(aud, response.project.clone(), from, kept);
+            }
         }
         Ok(response)
+    }
+
+    /// Records, off the answer's path, the related memories the fence left out of a recall:
+    /// what the unfenced search from `from` shows that `kept` does not. A failure only costs
+    /// those rows (debug log).
+    fn log_dropped_related(
+        &self,
+        aud: &Audience,
+        chat_project: Option<String>,
+        from: Vec<String>,
+        kept: Vec<String>,
+    ) {
+        let (readers, gate, aud) = (self.readers.clone(), self.gate.clone(), aud.clone());
+        let pending = gate.pending();
+        tokio::task::spawn_blocking(move || {
+            let _pending = pending;
+            match readers.with(|c| search::related_dropped(c, &from, &kept)) {
+                Ok(dropped) if !dropped.is_empty() => {
+                    let items = dropped
+                        .iter()
+                        .map(|(id, p)| related_item(id, p, Outcome::Dropped, 0))
+                        .collect();
+                    gate.record(&aud, chat_project.as_deref(), items);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::debug!(error = %e, "the read log could not list the related memories left out")
+                }
+            }
+        });
     }
 
     /// Precise mode (spec §4.4 step 4): the judge grades the top `PRECISE_TOP` results of every
@@ -2749,7 +2786,6 @@ impl Service {
         include_raw: bool,
         team_ok: &std::collections::HashSet<String>,
         fence: &search::RelatedFence,
-        with_dropped: bool,
     ) -> (SearchOutput, bool, bool, Option<String>) {
         let judge = self.judge();
         let mut reranked = false;
@@ -3013,13 +3049,14 @@ impl Service {
                 .map(|h| h.id.clone())
                 .collect();
             let fence = fence.clone();
+            let from = ids.clone();
             if let Ok(related) = self
-                .read(move |c| search::related_for(c, &ids, &fence, with_dropped))
+                .read(move |c| search::related_for(c, &ids, &fence, false))
                 .await
             {
                 out.related = related.refs;
                 out.related_projects = related.projects;
-                out.related_dropped = related.dropped;
+                out.related_from = from;
             }
         }
         (out, reranked, low_confidence, why)

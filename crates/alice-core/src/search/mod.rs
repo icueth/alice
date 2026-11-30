@@ -108,6 +108,9 @@ pub struct SearchOutput {
     /// `(id, project id)` of related memories the fence left out (see
     /// [`SearchParams::related_with_dropped`]).
     pub related_dropped: Vec<(String, String)>,
+    /// The results `related` was found from, best first: what [`related_dropped`] needs to say
+    /// later, off the answer's path, which related memories the fence left out.
+    pub related_from: Vec<String>,
     pub raw_fallback: bool,
     /// Sequence numbers of returned memories (for access counting), in hit order.
     pub memory_seqs: Vec<i64>,
@@ -760,6 +763,7 @@ pub fn run_with_chunk_reads(
         related: related.refs,
         related_projects: related.projects,
         related_dropped: related.dropped,
+        related_from: memory_ids,
         raw_fallback,
         memory_seqs,
         memory_importance,
@@ -1030,12 +1034,8 @@ pub fn related_for(
     let shown = related_rows(conn, ids, fence)?;
     let mut out = Related::default();
     if with_dropped && *fence != RelatedFence::All {
-        let kept: HashSet<&str> = shown.iter().map(|r| r.0.as_str()).collect();
-        out.dropped = related_rows(conn, ids, &RelatedFence::All)?
-            .into_iter()
-            .filter(|r| !kept.contains(r.0.as_str()))
-            .map(|r| (r.0, r.5))
-            .collect();
+        let kept: Vec<String> = shown.iter().map(|r| r.0.clone()).collect();
+        out.dropped = related_dropped(conn, ids, &kept)?;
     }
     for (rid, kind, title, via, origin, project) in shown {
         out.refs.push(RelatedRef {
@@ -1048,6 +1048,22 @@ pub fn related_for(
         out.projects.push(project);
     }
     Ok(out)
+}
+
+/// `(id, project id)` of the memories the unfenced related search from `ids` shows that are
+/// not in `kept` (the fenced list): what the fence left out. The read log asks after the
+/// answer has gone, so the answer never waits for this second search.
+pub fn related_dropped(
+    conn: &Connection,
+    ids: &[String],
+    kept: &[String],
+) -> Result<Vec<(String, String)>> {
+    let kept: HashSet<&str> = kept.iter().map(String::as_str).collect();
+    Ok(related_rows(conn, ids, &RelatedFence::All)?
+        .into_iter()
+        .filter(|r| !kept.contains(r.0.as_str()))
+        .map(|r| (r.0, r.5))
+        .collect())
 }
 
 fn related_rows(
