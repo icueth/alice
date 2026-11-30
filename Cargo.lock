@@ -135,16 +135,21 @@ dependencies = [
  "alice-daemon",
  "alice-embed",
  "anyhow",
+ "axum",
  "clap",
  "libc",
+ "regex",
+ "reqwest",
  "rmcp",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
