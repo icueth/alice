@@ -2837,6 +2837,9 @@ fn run_batch(
     }
 }
 
+/// Rounds a read-log job may be held back for other writes before it runs anyway.
+const LOG_DEFERRALS: usize = 16;
+
 /// A write of the read log (read guard A1): its failure is the log's alone.
 fn is_read_log_op(op: &WriteOp) -> bool {
     matches!(op, WriteOp::GateLog(_) | WriteOp::PruneGateLog { .. })
@@ -2953,6 +2956,9 @@ fn spawn_writer_inner(
             // The last batch held only jobs that came in during an ingest, ahead of its next slice.
             let mut queued_ran_last = false;
             let mut wal = WalKeeper::new(&conn, wal_policy);
+            // Read-log jobs held back while other writes wait, and for how many rounds.
+            let mut held_logs: Vec<Job> = Vec::new();
+            let mut held_rounds = 0usize;
             loop {
                 let mut batch: Vec<Job> = carry.drain(..).collect();
                 if !stopping {
@@ -3001,6 +3007,21 @@ fn spawn_writer_inner(
                 // transaction) never takes a memory's write down with it.
                 let (logs, batch): (Vec<Job>, Vec<Job>) =
                     batch.into_iter().partition(|j| is_read_log_op(&j.op));
+                // They are the lowest priority: while another write waits they wait too (at
+                // most LOG_DEFERRALS rounds), so the log never delays a memory's write or the
+                // access counts of a read (T-4 a2).
+                held_logs.extend(logs);
+                let logs = if !stopping
+                    && !rx.is_empty()
+                    && held_rounds < LOG_DEFERRALS
+                    && !held_logs.is_empty()
+                {
+                    held_rounds += 1;
+                    Vec::new()
+                } else {
+                    held_rounds = 0;
+                    std::mem::take(&mut held_logs)
+                };
                 for (group, only_log) in [(batch, false), (logs, true)] {
                     if group.is_empty() {
                         continue;
@@ -4507,6 +4528,7 @@ mod tests {
                 outcome: "full".into(),
                 category: None,
                 bytes: 1,
+                reads: 1,
             })
             .collect();
         // SQLite rolls the transaction back on a full disk: the write fails, as a retry.
@@ -4525,6 +4547,49 @@ mod tests {
         if e.is_err() {
             assert!(f.h.read_only.reason().is_some(), "{e:?}");
         }
+    }
+
+    /// Read guard A1 (T-4 a2, c1): read-log jobs wait while other writes wait, but never for
+    /// ever: under a queue that never empties they still run, and every write is answered.
+    #[test]
+    fn read_log_jobs_yield_to_other_writes_and_still_run() {
+        let f = fixture();
+        let row = |i: usize| crate::gate::GateRow {
+            at: "2026-11-30T00:00:00.000Z".into(),
+            channel: "mcp".into(),
+            client: None,
+            cli: None,
+            provider: None,
+            session: None,
+            pane: None,
+            path: "P6".into(),
+            chat_project: None,
+            item_id: Some(format!("M{i}")),
+            item_project: None,
+            item_project_id: None,
+            outcome: "full".into(),
+            category: None,
+            bytes: 1,
+            reads: 1,
+        };
+        let h = f.h.clone();
+        let busy = std::thread::spawn(move || {
+            for _ in 0..20_000 {
+                h.send_nowait(WriteOp::TouchAccess(vec![1]));
+            }
+        });
+        let logs: Vec<_> = (0..20)
+            .map(|i| {
+                let h = f.h.clone();
+                std::thread::spawn(move || h.submit_blocking(WriteOp::GateLog(vec![row(i)])))
+            })
+            .collect();
+        for l in logs {
+            l.join().unwrap().unwrap();
+        }
+        busy.join().unwrap();
+        f.h.submit_blocking(WriteOp::TouchAccess(vec![1])).unwrap();
+        assert_eq!(f.read::<i64>("SELECT count(*) FROM gate_log", []), 20);
     }
 
     /// Whatever a caller hands `RecordEvent`, the history and the stream get it redacted.

@@ -82,4 +82,20 @@ fn additive(conn: &Connection) {
             tracing::warn!(error = %e, "an additive table could not be made; it is tried again at the next open");
         }
     }
+    // A gate_log made by a test build of read guard A1 before `reads` (never released) gets
+    // the column; no older build reads the table.
+    let lacks_reads = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gate_log')
+               AND NOT EXISTS (SELECT 1 FROM pragma_table_info('gate_log') WHERE name = 'reads')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    if lacks_reads
+        && let Err(e) =
+            conn.execute_batch("ALTER TABLE gate_log ADD COLUMN reads INTEGER NOT NULL DEFAULT 1")
+    {
+        tracing::warn!(error = %e, "gate_log.reads could not be added; it is tried again at the next open");
+    }
 }

@@ -948,6 +948,7 @@ fn gate_log_text(rows: &[alice_daemon::gate::GateRow]) -> String {
             "item",
             "item project",
             "outcome",
+            "reads",
             "bytes",
         ]
         .iter()
@@ -968,6 +969,7 @@ fn gate_log_text(rows: &[alice_daemon::gate::GateRow]) -> String {
             dash(&r.item_id),
             dash(&r.item_project),
             r.outcome.clone(),
+            r.reads.to_string(),
             r.bytes.to_string(),
         ]);
     }

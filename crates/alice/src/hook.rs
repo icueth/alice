@@ -256,10 +256,12 @@ async fn deliver(home: &AliceHome, n: &CaptureNotify, started: Instant, log: &Lo
         return false;
     };
     // The briefing is a read: it declares the hook and the launch's audience (read guard A1).
-    let daemon = daemon.with_audience(&alice_daemon::gate::Audience::from_env(
-        alice_daemon::gate::Channel::Hook,
-        "alice-hook",
-    ));
+    // Without a declared session, the hook input's own session id is the chat's
+    // (`alice gate log --session <id>` then finds a flagged chat's reads).
+    let daemon = daemon.with_audience(
+        &alice_daemon::gate::Audience::from_env(alice_daemon::gate::Channel::Hook, "alice-hook")
+            .or_session(&n.session_id),
+    );
     match daemon.capture_notify(n, HOOK_REQUEST).await {
         Ok(()) => {}
         Err(AliceError::Invalid(why)) => {

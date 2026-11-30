@@ -3127,7 +3127,9 @@ impl Service {
     }
 
     /// Records what a JSON answer released (for `aud`, when the log is on): each object in it
-    /// with an `id` is an item; an answer without one is one row with its size.
+    /// with an `id` is an item; an answer without one is one row with its size. The answer is
+    /// serialized once here; its items are found on the log's thread (a 500-event history
+    /// added ~10 ms p99 to its answer when they were found here, review T-5 nit 8).
     pub fn record_json<T: serde::Serialize>(
         &self,
         aud: &Audience,
@@ -3138,13 +3140,14 @@ impl Service {
         if !aud.logged() || !self.settings().gate.log {
             return;
         }
-        let Ok(v) = serde_json::to_value(answer) else {
+        let Ok(body) = serde_json::to_vec(answer) else {
             return;
         };
-        let mut items = Vec::new();
-        json_items(&v, path, &mut items);
-        let bytes = serde_json::to_string(&v).map_or(0, |s| s.len());
-        self.record(aud, chat_project, items, bytes, path);
+        self.gate.record_later(
+            aud,
+            chat_project,
+            Box::new(move || json_answer_items(&body, path)),
+        );
     }
 
     /// How the read log is doing since the daemon started (`alice doctor`).
@@ -5653,6 +5656,19 @@ fn hit_hash(h: &Hit) -> String {
 /// The objects of a JSON answer that carry an `id` (a memory, a chunk, a review item, an
 /// event), outermost first; an object with an id is one item, whatever it nests. Its size is
 /// its JSON; its project is its `project` (or `wing`) when it has one.
+/// The items of a serialized JSON answer ([`Service::record_json`]): its objects with an `id`,
+/// or the whole answer as one item with its size.
+fn json_answer_items(body: &[u8], path: GatePath) -> Vec<Item> {
+    let mut items = Vec::new();
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
+        json_items(&v, path, &mut items);
+    }
+    if items.is_empty() {
+        items.push(Item::whole(path, body.len()));
+    }
+    items
+}
+
 fn json_items(v: &serde_json::Value, path: GatePath, out: &mut Vec<Item>) {
     match v {
         serde_json::Value::Object(m) => {

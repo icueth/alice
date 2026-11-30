@@ -15,7 +15,9 @@ CREATE TABLE IF NOT EXISTS gate_log (
   item_project  TEXT,
   outcome       TEXT NOT NULL,
   category      TEXT,
-  bytes         INTEGER NOT NULL
+  bytes         INTEGER NOT NULL,
+  -- Identical reads within one flush window (2 s) are one row: how many it stands for.
+  reads         INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS gate_log_at ON gate_log(at);
 CREATE INDEX IF NOT EXISTS gate_log_session ON gate_log(session, at) WHERE session IS NOT NULL;

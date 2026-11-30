@@ -20,8 +20,13 @@ shared entity can be any common word, so from A1 on an entity brings memories on
 | with `project` named by the caller | that project only |
 | in a project that has never been written to | `global` |
 
-The filter is part of the query, before its limit of five. A recall therefore lists at least the same-project and `global`
-memories it listed before, and often more, because other projects no longer take up the five places.
+How the five places are filled (design §2.9): the recall first works out the list it gave before A1. It keeps, in the
+same order, every row of that list that is a link or an entity row from an allowed project. The places left free (by
+other projects' entity rows) are then filled from the fenced queries, which filter by project before their limit. So
+every link and every allowed related memory listed before A1 is still listed, often with more after it. The other
+projects' entity rows of the pre-A1 list are the rows logged as `dropped`. Nothing else is: an allowed row that never
+had a place is not a dropped row. This costs a second set of related queries on the answer's path (measured in the
+cost section).
 
 Team-store results are merged into the personal daemon's answer. The team store sends no related memories, so the
 fence and the log both apply in the personal daemon after the merge. When the team store answers a personal daemon,
@@ -52,8 +57,13 @@ whole file when it has any other section.
 
 The `gate_log` table has one row for each item a read released or left out: `at`, `channel`, `client`, `cli`,
 `provider`, `session`, `pane`, `path`, `chat_project`, `item_id`, `item_project`, `outcome` (`full` or `dropped`),
-`category` (always empty in A1) and `bytes`. It never holds content, titles or query text. A read that released no item
-(no results, counts, a project list) gets one row with the answer's size.
+`category` (always empty in A1), `bytes` and `reads`. It never holds content, titles or query text. A read that released
+no item (no results, counts, a project list) gets one row with the answer's size.
+
+Identical reads within one flush window (2 s) are one row: `reads` counts them, `at` is the first one's time and
+`bytes` is their total. "Identical" means everything but the time and size is the same: channel, client, cli, provider,
+session, pane, path, chat project, item, item project, outcome. Without this, a client that polls the same memories many
+times a second wrote thousands of rows a second, and every commit of them slowed every reader (see the cost section).
 
 ```
 alice gate log [--session <id>] [--since YYYY-MM-DD|RFC3339] [--client <name>] [--limit n] [--json]
@@ -62,10 +72,22 @@ alice gate log [--session <id>] [--since YYYY-MM-DD|RFC3339] [--client <name>] [
 This prints the newest rows first (200 by default, 5,000 at most). It is backed by `GET /api/v1/gate/log` with the
 same parameters.
 
-**Off the answer's path.** A read only appends its rows to an in-memory buffer of at most 10,000 rows. A thread of its
-own hands them to the writer in batches (every 0.5 s, or at 256 rows), each batch in its own savepoint. If a log write
-fails (a missing table, a full disk) or the buffer is full, the answer is still identical and on time. The rows are
-counted, and `alice doctor` shows a `read log` warning with the count and the last error. The `dropped` rows of a recall (what the fence left out) are worked out after the answer has gone, by a second, unfenced search, so the answer never waits for it.
+**Off the answer's path.** A read only adds its rows to an in-memory buffer of at most 10,000 distinct rows. A JSON
+answer (get_memory, facts, history, reviews, the compat tools) is serialized once on the answer's path; the log's own
+thread finds its items afterwards (at most 64 answers wait). Every 2 s (at once when the buffer is half full), the
+log's thread hands the rows to the writer, 256 rows per write. The writer runs these writes last: while any other
+write waits, a log write waits too (at most 16 rounds), and log rows commit in a transaction of their own, never in
+the same transaction as a memory's write.
+
+**When the log cannot write.** The answer is always identical and on time. A failed log write (a full disk, say) never
+puts the writer into read-only mode. Only the memories' own writes do that, as before. The rows are counted, and
+`alice doctor` shows a `read log` warning with the counts and the last error. These cases are counted too:
+
+- **Full buffer:** the rows over it are dropped.
+- **Paused:** below 1 GB of free disk (`MIN_FREE_BYTES` in `gate.rs`, fixed) the log records nothing and `alice doctor`
+  shows `paused`. It resumes by itself once there is room.
+- **Off:** if the `gate_log` table could not be made when the database opened (a full disk), the log is off for that
+  run of the daemon, the daemon still starts, and doctor shows `off:` with the reason. The next start tries again.
 
 **Paths.** `path` holds the content code of the design. `channel` says how the read left the daemon, which covers the
 design's channel-only codes:
@@ -125,6 +147,9 @@ Checked with the fe7ca19 binary on a database created and logged by this one: th
 `alice doctor` reported no database problem, `integrity_check` was `ok`, and it left `gate_log` alone. After that, the
 new binary went on logging into the same table. Backups made by the new binary contain the table. An older binary that
 restores such a backup simply ignores it.
+
+`reads` was added after the first test builds of A1. A `gate_log` without it (only those builds made one) gets the
+column when the database opens; no released binary reads the table.
 
 ## Cost
 

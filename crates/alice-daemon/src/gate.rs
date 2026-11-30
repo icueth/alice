@@ -4,8 +4,12 @@
 //!
 //! The log is written off the answer's path: a read only appends rows to a bounded buffer
 //! (rows over [`BUFFER_ROWS`] are counted and dropped), and a thread of its own hands them to
-//! the writer in batches. A failed write never changes or delays an answer; `alice doctor`
-//! reports it.
+//! the writer every [`FLUSH_EVERY`], in small batches the writer runs only when no other write
+//! waits. Identical reads in one window are one row that counts them (`reads`): a client that
+//! polls the same memories many times a second writes a row per memory every two seconds, not
+//! thousands of rows a second (each commit of the log resets the page cache of every reader,
+//! and its checkpoints compete with the readers' disk reads: measured in `docs/read-guard.md`).
+//! A failed write never changes or delays an answer; `alice doctor` reports it.
 //!
 //! ## Paths
 //!
@@ -32,6 +36,8 @@ use crate::writer::{WriteOp, WriterHandle};
 use alice_core::error::Result;
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -50,11 +56,13 @@ pub const PANE_ENV: &str = "ALICE_AUDIENCE_PANE";
 /// The audience variables (not settings: `alice config` and `doctor` leave them alone).
 pub const AUDIENCE_ENV: [&str; 4] = [CLI_ENV, PROVIDER_ENV, SESSION_ENV, PANE_ENV];
 
-/// Rows waiting for the writer at most; more are dropped (and counted).
+/// Distinct rows waiting for the writer at most; more are dropped (and counted).
 pub const BUFFER_ROWS: usize = 10_000;
-/// The thread hands rows to the writer once this many wait, or after [`FLUSH_EVERY`].
+/// Rows per write of the log, at most: no write of the log holds the writer long.
 const BATCH_ROWS: usize = 256;
-const FLUSH_EVERY: Duration = Duration::from_millis(500);
+/// The waiting rows go to the writer this often (at once when half the buffer is used).
+/// Identical reads within one window are one row.
+pub const FLUSH_EVERY: Duration = Duration::from_secs(2);
 /// The longest declared value kept.
 const MAX_DECLARED_CHARS: usize = 64;
 
@@ -385,6 +393,24 @@ impl Audience {
         self
     }
 
+    /// `session` when none is declared (a hook's input names its chat's session), if it is a
+    /// valid [`declared`] name.
+    ///
+    /// ```
+    /// use alice_daemon::gate::{Audience, Channel};
+    /// let a = Audience::new(Channel::Hook).or_session("3f2a-c1");
+    /// assert_eq!(a.session.as_deref(), Some("3f2a-c1"));
+    /// let mut b = Audience::new(Channel::Hook);
+    /// b.session = Some("declared".into());
+    /// assert_eq!(b.or_session("3f2a-c1").session.as_deref(), Some("declared"));
+    /// ```
+    pub fn or_session(mut self, session: &str) -> Self {
+        if self.session.is_none() {
+            self.session = declared(session);
+        }
+        self
+    }
+
     /// The client's own name (MCP `clientInfo.name`) wins over a declared one.
     pub fn with_client(mut self, name: Option<&str>) -> Self {
         if let Some(n) = name.and_then(client_name) {
@@ -494,7 +520,93 @@ pub struct GateRow {
     pub item_project_id: Option<String>,
     pub outcome: String,
     pub category: Option<String>,
+    /// Bytes released, over all the reads the row counts.
     pub bytes: u64,
+    /// How many identical reads the row stands for: the first at `at`, the others within the
+    /// next [`FLUSH_EVERY`].
+    #[serde(default = "one")]
+    pub reads: u64,
+}
+
+fn one() -> u64 {
+    1
+}
+
+/// What makes two rows the same read (all but the time, the size and the count).
+type RowKey<'a> = (
+    (
+        &'a str,
+        &'a Option<String>,
+        &'a Option<String>,
+        &'a Option<String>,
+    ),
+    (
+        &'a Option<String>,
+        &'a Option<String>,
+        &'a str,
+        &'a Option<String>,
+    ),
+    (
+        &'a Option<String>,
+        &'a Option<String>,
+        &'a Option<String>,
+        &'a str,
+    ),
+    &'a Option<String>,
+);
+
+fn row_key(r: &GateRow) -> RowKey<'_> {
+    (
+        (&r.channel, &r.client, &r.cli, &r.provider),
+        (&r.session, &r.pane, &r.path, &r.chat_project),
+        (&r.item_id, &r.item_project, &r.item_project_id, &r.outcome),
+        &r.category,
+    )
+}
+
+/// The rows waiting for the writer; an identical read adds to its row.
+#[derive(Default)]
+struct Buffer {
+    rows: Vec<GateRow>,
+    /// Hash of a row's [`row_key`] → its place in `rows`.
+    index: HashMap<u64, usize>,
+    hasher: std::collections::hash_map::RandomState,
+}
+
+impl Buffer {
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Adds `r`, or counts it in the identical row already waiting; `false` when full.
+    fn add(&mut self, r: GateRow) -> bool {
+        let h = self.hasher.hash_one(row_key(&r));
+        if let Some(&i) = self.index.get(&h)
+            && row_key(&self.rows[i]) == row_key(&r)
+        {
+            let e = &mut self.rows[i];
+            e.reads += 1;
+            e.bytes = e.bytes.saturating_add(r.bytes);
+            return true;
+        }
+        if self.rows.len() >= BUFFER_ROWS {
+            return false;
+        }
+        // On a hash collision the first row keeps the index; the new one is a row of its own.
+        self.index.entry(h).or_insert(self.rows.len());
+        self.rows.push(r);
+        true
+    }
+
+    fn take(&mut self) -> Vec<GateRow> {
+        self.index.clear();
+        std::mem::take(&mut self.rows)
+    }
 }
 
 /// The query of `alice gate log` (`GET /api/v1/gate/log`).
@@ -531,7 +643,8 @@ pub const MIN_FREE_BYTES: u64 = 1_000_000_000;
 
 #[derive(Default)]
 struct Shared {
-    buf: Mutex<Vec<GateRow>>,
+    buf: Mutex<Buffer>,
+    later: Mutex<Vec<Later>>,
     wake: Condvar,
     stop: AtomicBool,
     written: AtomicU64,
@@ -542,6 +655,18 @@ struct Shared {
     paused_rows: AtomicU64,
     off: Mutex<Option<String>>,
 }
+
+/// An answer whose items are worked out by the log's thread, off the answer's path.
+struct Later {
+    /// When the read was answered.
+    at: String,
+    aud: Audience,
+    chat: Option<String>,
+    items: Box<dyn FnOnce() -> Vec<Item> + Send>,
+}
+
+/// Answers waiting for [`GateLog::record_later`] at most; more are dropped (and counted).
+pub const LATER_MAX: usize = 64;
 
 /// The free disk space where the database is, in bytes (`None`: unknown, never pauses).
 pub type FreeSpace = Box<dyn Fn() -> Option<u64> + Send>;
@@ -576,50 +701,46 @@ impl GateLog {
     /// Records what a read released, for `aud` asking from `chat_project`. Never blocks on the
     /// writer and never fails.
     pub fn record(&self, aud: &Audience, chat_project: Option<&str>, items: Vec<Item>) {
-        if !aud.logged() || items.is_empty() || self.shared.off.lock().is_some() {
+        record_in(
+            &self.shared,
+            alice_core::ids::now_rfc3339(),
+            aud,
+            chat_project,
+            items,
+        );
+    }
+
+    /// [`record`](Self::record) for an answer whose items take work to find (a large JSON
+    /// answer): `items` runs on the log's thread, not on the answer's path. At most
+    /// [`LATER_MAX`] answers wait; one more is counted as a dropped row.
+    pub fn record_later(
+        &self,
+        aud: &Audience,
+        chat_project: Option<&str>,
+        items: Box<dyn FnOnce() -> Vec<Item> + Send>,
+    ) {
+        let s = &self.shared;
+        if !aud.logged() || s.off.lock().is_some() {
             return;
         }
-        if self.shared.paused.load(Ordering::Relaxed) {
-            self.shared
-                .paused_rows
-                .fetch_add(items.len() as u64, Ordering::Relaxed);
+        if s.paused.load(Ordering::Relaxed) {
+            s.paused_rows.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let at = alice_core::ids::now_rfc3339();
-        let rows = items.into_iter().map(|i| GateRow {
-            at: at.clone(),
-            channel: aud.channel.as_str().to_string(),
-            client: aud.client.clone(),
-            cli: aud.cli.clone(),
-            provider: aud.provider.clone(),
-            session: aud.session.clone(),
-            pane: aud.pane.clone(),
-            path: i.path.code(aud.channel).to_string(),
-            chat_project: chat_project.map(str::to_string),
-            item_id: i.id,
-            item_project: i.project,
-            item_project_id: i.project_id,
-            outcome: i.outcome.as_str().to_string(),
-            category: None,
-            bytes: i.bytes as u64,
+        let mut later = s.later.lock();
+        if later.len() >= LATER_MAX {
+            drop(later);
+            s.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        later.push(Later {
+            at: alice_core::ids::now_rfc3339(),
+            aud: aud.clone(),
+            chat: chat_project.map(str::to_string),
+            items,
         });
-        let mut buf = self.shared.buf.lock();
-        let mut lost = 0u64;
-        for r in rows {
-            if buf.len() < BUFFER_ROWS {
-                buf.push(r);
-            } else {
-                lost += 1;
-            }
-        }
-        let full = buf.len() >= BATCH_ROWS;
-        drop(buf);
-        if lost > 0 {
-            self.shared.dropped.fetch_add(lost, Ordering::Relaxed);
-        }
-        if full {
-            self.shared.wake.notify_one();
-        }
+        drop(later);
+        s.wake.notify_one();
     }
 
     pub fn status(&self) -> GateLogStatus {
@@ -653,13 +774,27 @@ impl GateLog {
 }
 
 fn run(s: &Shared, writer: &WriterHandle, free: &FreeSpace) {
+    let mut last = std::time::Instant::now();
     loop {
         {
             let mut buf = s.buf.lock();
-            if buf.len() < BATCH_ROWS && !s.stop.load(Ordering::Relaxed) {
-                s.wake.wait_for(&mut buf, FLUSH_EVERY);
+            let left = FLUSH_EVERY.saturating_sub(last.elapsed());
+            if buf.len() < BUFFER_ROWS / 2
+                && !s.stop.load(Ordering::Relaxed)
+                && s.later.lock().is_empty()
+                && !left.is_zero()
+            {
+                s.wake.wait_for(&mut buf, left);
             }
         }
+        resolve_later(s);
+        let due = last.elapsed() >= FLUSH_EVERY
+            || s.buf.lock().len() >= BUFFER_ROWS / 2
+            || s.stop.load(Ordering::Relaxed);
+        if !due {
+            continue;
+        }
+        last = std::time::Instant::now();
         let low = free().is_some_and(|f| f < MIN_FREE_BYTES);
         if low != s.paused.swap(low, Ordering::Relaxed) {
             if low {
@@ -672,7 +807,8 @@ fn run(s: &Shared, writer: &WriterHandle, free: &FreeSpace) {
         }
         if low {
             // What waits is left out too: the memories' own writes need the room.
-            let n = std::mem::take(&mut *s.buf.lock()).len() as u64;
+            let n = s.buf.lock().take().len() + std::mem::take(&mut *s.later.lock()).len();
+            let n = n as u64;
             s.paused_rows.fetch_add(n, Ordering::Relaxed);
         } else {
             flush(s, writer);
@@ -686,21 +822,71 @@ fn run(s: &Shared, writer: &WriterHandle, free: &FreeSpace) {
     }
 }
 
+/// [`GateLog::record`].
+fn record_in(s: &Shared, at: String, aud: &Audience, chat_project: Option<&str>, items: Vec<Item>) {
+    if !aud.logged() || items.is_empty() || s.off.lock().is_some() {
+        return;
+    }
+    if s.paused.load(Ordering::Relaxed) {
+        s.paused_rows
+            .fetch_add(items.len() as u64, Ordering::Relaxed);
+        return;
+    }
+    let rows = items.into_iter().map(|i| GateRow {
+        at: at.clone(),
+        channel: aud.channel.as_str().to_string(),
+        client: aud.client.clone(),
+        cli: aud.cli.clone(),
+        provider: aud.provider.clone(),
+        session: aud.session.clone(),
+        pane: aud.pane.clone(),
+        path: i.path.code(aud.channel).to_string(),
+        chat_project: chat_project.map(str::to_string),
+        item_id: i.id,
+        item_project: i.project,
+        item_project_id: i.project_id,
+        outcome: i.outcome.as_str().to_string(),
+        category: None,
+        bytes: i.bytes as u64,
+        reads: 1,
+    });
+    let mut buf = s.buf.lock();
+    let mut lost = 0u64;
+    for r in rows {
+        if !buf.add(r) {
+            lost += 1;
+        }
+    }
+    let full = buf.len() >= BUFFER_ROWS / 2;
+    drop(buf);
+    if lost > 0 {
+        s.dropped.fetch_add(lost, Ordering::Relaxed);
+    }
+    if full {
+        s.wake.notify_one();
+    }
+}
+
+/// Turns the answers waiting in [`GateLog::record_later`] into rows.
+fn resolve_later(s: &Shared) {
+    let later = std::mem::take(&mut *s.later.lock());
+    for l in later {
+        let items = (l.items)();
+        record_in(s, l.at, &l.aud, l.chat.as_deref(), items);
+    }
+}
+
 /// Hands the waiting rows to the writer, [`BATCH_ROWS`] per write, so that no write of the log
 /// holds the writer longer than a small batch. Only the rows waiting when it starts.
 fn flush(s: &Shared, writer: &WriterHandle) -> usize {
+    resolve_later(s);
     let mut writes = 0;
-    let mut left = s.buf.lock().len();
-    while left > 0 {
-        let rows: Vec<GateRow> = {
-            let mut buf = s.buf.lock();
-            let n = BATCH_ROWS.min(buf.len()).min(left);
-            buf.drain(..n).collect()
-        };
+    let mut waiting = s.buf.lock().take().into_iter();
+    loop {
+        let rows: Vec<GateRow> = waiting.by_ref().take(BATCH_ROWS).collect();
         if rows.is_empty() {
             break;
         }
-        left -= rows.len();
         writes += 1;
         let n = rows.len() as u64;
         match writer.submit_blocking(WriteOp::GateLog(rows)) {
@@ -721,9 +907,9 @@ fn flush(s: &Shared, writer: &WriterHandle) -> usize {
 pub fn insert_rows(conn: &rusqlite::Connection, rows: &[GateRow]) -> Result<()> {
     let mut stmt = conn.prepare_cached(
         "INSERT INTO gate_log (at, channel, client, cli, provider, session, pane, path,
-           chat_project, item_id, item_project, outcome, category, bytes)
+           chat_project, item_id, item_project, outcome, category, bytes, reads)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-           COALESCE(?11, (SELECT slug FROM projects WHERE id = ?12)), ?13, ?14, ?15)",
+           COALESCE(?11, (SELECT slug FROM projects WHERE id = ?12)), ?13, ?14, ?15, ?16)",
     )?;
     for r in rows {
         stmt.execute(rusqlite::params![
@@ -742,6 +928,7 @@ pub fn insert_rows(conn: &rusqlite::Connection, rows: &[GateRow]) -> Result<()> 
             r.outcome,
             r.category,
             i64::try_from(r.bytes).unwrap_or(i64::MAX),
+            i64::try_from(r.reads).unwrap_or(i64::MAX),
         ])?;
     }
     Ok(())
@@ -772,7 +959,7 @@ pub fn query(conn: &rusqlite::Connection, q: &GateLogQuery) -> Result<Vec<GateRo
         .unwrap_or_default();
     let mut stmt = conn.prepare_cached(
         "SELECT at, channel, client, cli, provider, session, pane, path, chat_project, item_id,
-           item_project, outcome, category, bytes FROM gate_log
+           item_project, outcome, category, bytes, reads FROM gate_log
          WHERE (?1 IS NULL OR session = ?1) AND at >= ?2 AND (?3 IS NULL OR client = ?3)
          ORDER BY seq DESC LIMIT ?4",
     )?;
@@ -795,6 +982,7 @@ pub fn query(conn: &rusqlite::Connection, q: &GateLogQuery) -> Result<Vec<GateRo
                 outcome: r.get(11)?,
                 category: r.get(12)?,
                 bytes: r.get::<_, i64>(13)?.max(0) as u64,
+                reads: r.get::<_, i64>(14)?.max(1) as u64,
             })
         },
     )?;
@@ -872,6 +1060,7 @@ mod tests {
             outcome: "full".into(),
             category: None,
             bytes: 10,
+            reads: 1,
         }
     }
 
@@ -934,17 +1123,21 @@ mod tests {
             shared: Arc::new(Shared::default()),
         };
         let a = Audience::new(Channel::Mcp);
-        let items = |n: usize| {
-            (0..n)
+        let items = |from: usize, n: usize| {
+            (from..from + n)
                 .map(|i| Item::full(Path::P3, format!("M{i}"), None, 1))
                 .collect::<Vec<_>>()
         };
-        log.record(&a, None, items(BUFFER_ROWS - 1));
-        log.record(&a, None, items(3));
+        log.record(&a, None, items(0, BUFFER_ROWS - 1));
+        log.record(&a, None, items(BUFFER_ROWS, 3));
         assert_eq!(log.shared.buf.lock().len(), BUFFER_ROWS);
         assert_eq!(log.status().dropped, 2);
+        // A read already waiting still counts in its row.
+        log.record(&a, None, items(0, 1));
+        assert_eq!(log.status().dropped, 2);
+        assert_eq!(log.shared.buf.lock().rows[0].reads, 2);
         // Alice's own reads are never recorded.
-        log.record(&Audience::internal(), None, items(1));
+        log.record(&Audience::internal(), None, items(BUFFER_ROWS + 10, 1));
         assert_eq!(log.status().dropped, 2);
     }
 
@@ -975,6 +1168,111 @@ mod tests {
         assert_eq!(log.flush_counted(&w), 4);
         assert_eq!(log.status().written, (BATCH_ROWS * 3 + 7) as u64);
         assert_eq!(log.flush_counted(&w), 0);
+    }
+
+    /// T-4 c1: a client polling the same 270 memories every few milliseconds wrote ~17k rows a
+    /// second, and every commit of them slowed the readers. Identical reads within one window
+    /// are one row that counts them; anything that differs is a row of its own.
+    #[test]
+    fn identical_reads_are_one_row() {
+        let (d, w) = gate_writer();
+        let log = GateLog {
+            shared: Arc::new(Shared::default()),
+        };
+        let a = Audience::new(Channel::Http);
+        for _ in 0..100 {
+            log.record(&a, Some("app"), items(270));
+        }
+        assert_eq!(log.shared.buf.lock().len(), 270);
+        log.record(&a.clone().on(Channel::Mcp), Some("app"), items(1));
+        log.record(&a, None, items(1));
+        assert_eq!(log.shared.buf.lock().len(), 272);
+        log.flush(&w);
+        assert_eq!(log.status().written, 272);
+        let c = alice_core::store::open_reader(&d.path().join("a.db")).unwrap();
+        let all = |c: &rusqlite::Connection| {
+            query(
+                c,
+                &GateLogQuery {
+                    limit: Some(5_000),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let rows = all(&c);
+        assert_eq!(rows.len(), 272);
+        let m0: Vec<(String, Option<String>, u64, u64)> = rows
+            .iter()
+            .filter(|r| r.item_id.as_deref() == Some("M0"))
+            .map(|r| (r.channel.clone(), r.chat_project.clone(), r.reads, r.bytes))
+            .collect();
+        assert_eq!(m0.len(), 3, "{m0:?}");
+        assert!(m0.contains(&("http".into(), Some("app".into()), 100, 100)));
+        assert!(m0.contains(&("mcp".into(), Some("app".into()), 1, 1)));
+        assert!(m0.contains(&("http".into(), None, 1, 1)));
+        // The next window starts rows of its own.
+        log.record(&a, Some("app"), items(1));
+        log.flush(&w);
+        assert_eq!(all(&c).len(), 273);
+    }
+
+    /// An answer recorded later is worked out by the log (or a flush), keeps the time of the
+    /// read, and at most [`LATER_MAX`] wait.
+    #[test]
+    fn answers_recorded_later_are_bounded_and_flushed() {
+        let (d, w) = gate_writer();
+        let log = GateLog {
+            shared: Arc::new(Shared::default()),
+        };
+        let a = Audience::new(Channel::Http);
+        for _ in 0..LATER_MAX + 3 {
+            log.record_later(&a, Some("app"), Box::new(|| items(2)));
+        }
+        assert_eq!(log.status().dropped, 3);
+        assert!(log.shared.buf.lock().is_empty(), "nothing worked out yet");
+        let before = alice_core::ids::now_rfc3339();
+        log.flush(&w);
+        assert_eq!(
+            log.status().written,
+            2,
+            "identical answers are one row each"
+        );
+        let c = alice_core::store::open_reader(&d.path().join("a.db")).unwrap();
+        let rows = query(&c, &GateLogQuery::default()).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|r| r.reads == LATER_MAX as u64 && r.at <= before)
+        );
+        // Alice's own reads and an off log take nothing.
+        log.record_later(&Audience::internal(), None, Box::new(|| items(1)));
+        log.turn_off("test".into());
+        log.record_later(&a, None, Box::new(|| items(1)));
+        assert!(log.shared.later.lock().is_empty());
+    }
+
+    /// A gate_log made before `reads` (a test build of A1) gets the column when it opens.
+    #[test]
+    fn a_table_without_reads_gets_the_column() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("a.db");
+        let c = alice_core::store::open_writer(&db).unwrap();
+        c.execute_batch(
+            "DROP TABLE gate_log;
+             CREATE TABLE gate_log (seq INTEGER PRIMARY KEY, at TEXT NOT NULL,
+               channel TEXT NOT NULL, client TEXT, cli TEXT, provider TEXT, session TEXT,
+               pane TEXT, path TEXT NOT NULL, chat_project TEXT, item_id TEXT,
+               item_project TEXT, outcome TEXT NOT NULL, category TEXT, bytes INTEGER NOT NULL);
+             INSERT INTO gate_log (at, channel, path, outcome, bytes)
+               VALUES ('2026-11-29T00:00:00.000Z', 'mcp', 'P3', 'full', 5);",
+        )
+        .unwrap();
+        drop(c);
+        let c = alice_core::store::open_writer(&db).unwrap();
+        insert_rows(&c, &[row("2026-11-30T00:00:00.000Z", "x")]).unwrap();
+        let rows = query(&c, &GateLogQuery::default()).unwrap();
+        assert_eq!(rows.iter().map(|r| r.reads).collect::<Vec<_>>(), vec![1, 1]);
     }
 
     /// Below [`MIN_FREE_BYTES`] of free disk the log records nothing and says so; it resumes
