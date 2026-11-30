@@ -89,6 +89,12 @@ puts the writer into read-only mode. Only the memories' own writes do that, as b
 - **Off:** if the `gate_log` table could not be made when the database opened (a full disk), the log is off for that
   run of the daemon, the daemon still starts, and doctor shows `off:` with the reason. The next start tries again.
 
+**Size.** About 130 bytes per row on disk without a declared audience, and about 270 bytes with a full one. A recall
+writes 10 to 20 rows. At 500 recalls a day that is about 2.4 MB a day, or about 73 MB over the default 30 days
+(`gate.log_days`; the events prune job deletes older rows). The table lives in the database, so **every backup holds
+it**: ids, projects, sizes and audiences, never content. Measurements are in
+[benchmarks/read-guard-a1.md](benchmarks/read-guard-a1.md).
+
 **Paths.** `path` holds the content code of the design. `channel` says how the read left the daemon, which covers the
 design's channel-only codes:
 

@@ -49,15 +49,31 @@ writer.
 
 ## What changed after the first measurement
 
-The first version found the dropped related memories on the answer's path. With logging on, it ran the entity query
-a second time, unfenced, just to list the `dropped` rows. That cost +0.56 to +0.66 ms at p50 on every recall, and the
-p99 delta was +0.3 to +6.8 ms (one run had a +62 ms outlier). Measuring the parts alone confirmed the cause: fence only
-+0.00 ms, log only +0.00 ms.
+1. **The dropped rows.** The first version ran the entity query a second time, unfenced, just to list the `dropped`
+   rows: +0.56 to +0.66 ms at p50 on every recall. It then moved that query off the answer's path. Review T-5 and the
+   B1 comparator (T-4, row a4) showed the fenced list could lose an allowed row that the five places had held before.
+   The recall now works out the pre-A1 list on the answer's path, as §2.9 states: it keeps its links and allowed rows,
+   fills the free places from the fenced queries, and logs only that list's other-project entity rows as `dropped`.
+   Its cost is in the tables above (recall p50 is still at or below the log-off side).
+2. **The log under a polling client (T-4 row c1).** The comparator polls `get` with all 270 ids every 3 ms while it
+   waits for access counts. With the log on, that wrote about 17,000 rows a second. Each 256-row commit reset the page
+   cache of every reader, and the writer's automatic checkpoint (pwrite + fsync of the database file, about half of
+   the writer's samples) competed with the readers' `pread`s. Recall in that repro (`/tmp/rg5/scripts/stall.py`,
+   40 s, one recall every 200 ms) went from p50 6.7 / p99 78 ms (log off) to 69 / 858 ms (log on). Now identical reads
+   within 2 s are one row with a `reads` count, the buffer flushes on a timer, and the writer runs log writes only
+   when no other write waits. The same repro gives p50 6.7 / p99 52 ms (log on) and 6.5 / 42 ms (log off), at load
+   about 20. The 1.2 million reads became 8,993 rows.
+3. **JSON answers (`get_memory`, history, …).** Finding their items on the answer's path added +0.89 ms p50 and
+   +10.3 ms p99 to `events(500)`. The answer is now serialized once on the path, and the log's thread finds the items.
 
-The answer does not need that list. It is now worked out after the answer has gone, by a blocking task that uses a
-reader from the pool (`Service::log_dropped_related`). `alice gate log` waits for such rows (at most 2 s) before it
-reads the log. The cost: that task holds a reader for about half a millisecond per fenced recall, alongside other
-reads.
+## Log size
+
+Measured on the repro store: 132 bytes per row on disk with no declared audience (528,763 rows, 70 MB). A row with a
+full audience (client, cli, provider, a 36-character session id, pane) adds about 65 bytes, plus about 70 bytes in the
+session index, so about 270 bytes. A recall writes 10 to 20 rows (its results, up to five related, and the dropped
+ones); `context` and the briefing write one row per memory they show. 500 recalls a day at 18 rows is about 2.4 MB a
+day, or about 73 MB at the default `gate.log_days = 30`. A client that re-reads the same memories writes one row per
+memory and audience every 2 s, however often it reads. The table is in the database, so every backup holds it.
 
 ## Not measured
 
