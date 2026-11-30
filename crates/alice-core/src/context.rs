@@ -142,6 +142,16 @@ struct Briefing<'c> {
     /// Tokens in `out`, counted piece by piece; never less than `estimate_tokens(&out)`.
     used: usize,
     shown: Vec<i64>,
+    /// What each shown memory put in the text, in order.
+    items: Vec<ContextItem>,
+}
+
+/// A memory the briefing shows: its id, its project's slug and the bytes of its entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextItem {
+    pub id: String,
+    pub project: String,
+    pub bytes: usize,
 }
 
 impl Briefing<'_> {
@@ -205,6 +215,11 @@ impl Briefing<'_> {
                 break;
             }
             cost += entry_cost;
+            self.items.push(ContextItem {
+                id: m.id.clone(),
+                project: m.project.clone(),
+                bytes: entry.len(),
+            });
             body.push_str(&entry);
             self.shown.push(seq);
         }
@@ -239,6 +254,16 @@ pub fn build(
     max_tokens: usize,
     now: DateTime<Utc>,
 ) -> Result<String> {
+    Ok(build_with_items(conn, project, max_tokens, now)?.0)
+}
+
+/// [`build`], with the memories the text shows (for the read log).
+pub fn build_with_items(
+    conn: &Connection,
+    project: &ResolvedProject,
+    max_tokens: usize,
+    now: DateTime<Utc>,
+) -> Result<(String, Vec<ContextItem>)> {
     let pid = project.id.as_str();
     let is_global = pid == GLOBAL_ID;
     let mut out = format!("# Context · {}\n", project.slug);
@@ -260,6 +285,7 @@ pub fn build(
         used: estimate_tokens(&out),
         out,
         shown: Vec::new(),
+        items: Vec::new(),
     };
     b.section("Last handoff", LAST_HANDOFF, &[&pid], 1, handoff)?;
     b.section("Warnings", WARNINGS, &[&pid], 5, line)?;
@@ -302,7 +328,7 @@ pub fn build(
             ),
         );
     }
-    Ok(b.out)
+    Ok((b.out, b.items))
 }
 
 #[cfg(test)]

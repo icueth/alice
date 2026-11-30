@@ -185,6 +185,26 @@ pub struct HistoryArgs {
     pub limit: usize,
 }
 
+/// `alice gate …` (read guard A1).
+#[derive(Subcommand)]
+pub enum GateCmd {
+    /// What reads gave agents' chats, newest first: one row per memory, chunk or answer, with
+    /// ids, projects and sizes, never content or queries.
+    Log {
+        /// Only this session (as the launch declared it in ALICE_AUDIENCE_SESSION).
+        #[arg(long)]
+        session: Option<String>,
+        /// Only rows at or after this date (YYYY-MM-DD or RFC 3339).
+        #[arg(long)]
+        since: Option<String>,
+        /// Only this client (an MCP client's name, alice-cli or alice-hook).
+        #[arg(long)]
+        client: Option<String>,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+}
+
 /// `alice hook <event>` (SP2 spec §4.1). Plain strings, so that no value makes clap fail: an
 /// unknown event or agent is logged to hook.log like any other bad input.
 #[derive(Args)]
@@ -908,8 +928,45 @@ fn print<T: serde::Serialize>(json: bool, value: &T, text: impl FnOnce() -> Stri
     }
 }
 
+/// `alice gate log` as text: one line per row, newest first.
+fn gate_log_text(rows: &[alice_daemon::gate::GateRow]) -> String {
+    if rows.is_empty() {
+        return "No reads recorded.\n".into();
+    }
+    let dash = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
+    let mut out = String::from(
+        "at                        path  channel   client          cli      provider  session  pane  chat project → item (project)  outcome  bytes\n",
+    );
+    for r in rows {
+        out.push_str(&format!(
+            "{:<25} {:<5} {:<9} {:<15} {:<8} {:<9} {} {} {} → {} ({}) {} {}\n",
+            r.at,
+            r.path,
+            r.channel,
+            dash(&r.client),
+            dash(&r.cli),
+            dash(&r.provider),
+            dash(&r.session),
+            dash(&r.pane),
+            dash(&r.chat_project),
+            dash(&r.item_id),
+            dash(&r.item_project),
+            r.outcome,
+            r.bytes
+        ));
+    }
+    out
+}
+
+/// The daemon, for a command: its reads declare the CLI and the launch's audience (read guard
+/// A1, `alice_daemon::gate`).
 async fn client(home: &AliceHome) -> Result<DaemonClient> {
-    Ok(DaemonClient::connect(home, &launcher(), Duration::from_secs(10)).await?)
+    let aud = alice_daemon::gate::Audience::from_env(alice_daemon::gate::Channel::Cli, "alice-cli");
+    Ok(
+        DaemonClient::connect(home, &launcher(), Duration::from_secs(10))
+            .await?
+            .with_audience(&aud),
+    )
 }
 
 pub fn dispatch(command: Command, json: bool) -> Result<()> {
@@ -1244,6 +1301,23 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
         Command::Stats => {
             let r = client(&home).await?.stats().await?;
             print(json, &r, || stats_text(&r))
+        }
+        Command::Gate(GateCmd::Log {
+            session,
+            since,
+            client: by,
+            limit,
+        }) => {
+            let r = client(&home)
+                .await?
+                .gate_log(&alice_daemon::gate::GateLogQuery {
+                    session,
+                    since,
+                    client: by,
+                    limit: Some(limit),
+                })
+                .await?;
+            print(json, &r, || gate_log_text(&r))
         }
         Command::Backup(c) => backup(&home, c, json).await,
         Command::Maintenance(c) => maintenance(&home, c, json).await,

@@ -255,6 +255,11 @@ async fn deliver(home: &AliceHome, n: &CaptureNotify, started: Instant, log: &Lo
     let Some(daemon) = DaemonClient::for_hook(home, HOOK_PING).await else {
         return false;
     };
+    // The briefing is a read: it declares the hook and the launch's audience (read guard A1).
+    let daemon = daemon.with_audience(&alice_daemon::gate::Audience::from_env(
+        alice_daemon::gate::Channel::Hook,
+        "alice-hook",
+    ));
     match daemon.capture_notify(n, HOOK_REQUEST).await {
         Ok(()) => {}
         Err(AliceError::Invalid(why)) => {

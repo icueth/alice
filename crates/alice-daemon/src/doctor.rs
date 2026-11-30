@@ -780,6 +780,32 @@ pub fn distill_check(v: &crate::distill::DistillView, distilled_today: u64) -> C
 }
 
 /// Checks only the daemon can make (it alone opens the database).
+/// The read log (read guard A1): a warning when rows were lost since the daemon started (a
+/// failed write, a full buffer). Answers are never held back for it. `None` while it is fine.
+pub fn gate_log_check(st: &crate::gate::GateLogStatus) -> Option<Check> {
+    if st.failed == 0 && st.dropped == 0 {
+        return None;
+    }
+    let mut detail = format!(
+        "{} rows of what reads gave agents were not recorded since the daemon started",
+        st.failed + st.dropped
+    );
+    if st.dropped > 0 {
+        detail.push_str(&format!(" ({} over the buffer)", st.dropped));
+    }
+    if let Some(e) = &st.last_error {
+        detail.push_str(&format!("; last error: {e}"));
+    }
+    Some(check(
+        "read log",
+        CheckStatus::Warn,
+        detail,
+        Some(
+            "answers are not affected; check the disk and `alice daemon logs`, or set gate.log = false",
+        ),
+    ))
+}
+
 pub async fn daemon_checks(svc: &Service) -> alice_core::Result<Vec<Check>> {
     use CheckStatus::{Fail, Warn};
     let h = svc.health().await?;
@@ -834,6 +860,9 @@ pub async fn daemon_checks(svc: &Service) -> alice_core::Result<Vec<Check>> {
         &view,
         svc.settings_handle().loosening_waiting(),
     ));
+    if let Some(c) = gate_log_check(&svc.gate_log_status()) {
+        out.push(c);
+    }
     if let Some(free) = free_disk_bytes(svc.home().root()) {
         let free = free as f64;
         let gb = free / 1e9;

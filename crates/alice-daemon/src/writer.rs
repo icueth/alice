@@ -384,6 +384,13 @@ pub enum WriteOp {
         table: String,
         pages: i64,
     },
+    /// Rows of the read log (`gate_log`, read guard A1); answers `Done`.
+    GateLog(Vec<crate::gate::GateRow>),
+    /// Delete up to `limit` read-log rows older than `before`; answers `Count`.
+    PruneGateLog {
+        before: String,
+        limit: usize,
+    },
     /// Delete up to `limit` events older than `before`; answers `Count`.
     PruneEvents {
         before: String,
@@ -2250,6 +2257,13 @@ fn apply(
         }
         WriteOp::PruneEvents { before, limit } => {
             WriteOutcome::Count(maintenance::prune_events(conn, &before, limit)?)
+        }
+        WriteOp::GateLog(rows) => {
+            crate::gate::insert_rows(conn, &rows)?;
+            WriteOutcome::Done
+        }
+        WriteOp::PruneGateLog { before, limit } => {
+            WriteOutcome::Count(crate::gate::prune(conn, &before, limit)?)
         }
         WriteOp::PruneJudgeCache {
             before,

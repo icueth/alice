@@ -8,6 +8,7 @@ use crate::capture::{CaptureCtl, PassInput, PassReport};
 use crate::capture::{CaptureWorker, LocalCaptureConfig, LocalCaptureCounts};
 use crate::config::SettingsHandle;
 use crate::embedding::{self, Builder, EmbeddingCtl};
+use crate::gate::{Audience, Item, Outcome, Path as GatePath};
 use crate::importer::{self, ImportEnv, ImportSlot};
 use crate::judge_http::{DaemonJevPolicy, JudgeHub};
 use crate::judge_worker::{JudgeWorkerConfig, spawn_judge_worker};
@@ -839,6 +840,8 @@ struct Threads {
     judge: JoinHandle<()>,
     writer: JoinHandle<()>,
     watcher: JoinHandle<()>,
+    /// Hands the read log's rows to the writer.
+    gate: JoinHandle<()>,
 }
 
 pub struct Service {
@@ -865,6 +868,8 @@ pub struct Service {
     wake_judge: crossbeam_channel::Sender<()>,
     /// Taken by `shutdown`.
     threads: Mutex<Option<Threads>>,
+    /// The read log (read guard A1): what each read gave an agent's chat.
+    gate: crate::gate::GateLog,
     resolver: ProjectResolver,
     /// The health every event-stream client sends: read at most once per `health_tick`.
     stream_health: tokio::sync::Mutex<Option<(Instant, Health)>>,
@@ -1558,11 +1563,13 @@ impl Service {
                 }
             }
         };
+        let (gate, gate_thread) = crate::gate::GateLog::start(writer.clone())?;
         Ok(Arc::new(Service {
             home,
             readers,
             vector_readers,
             writer,
+            gate,
             index,
             active,
             embedding: embedding_ctl,
@@ -1581,6 +1588,7 @@ impl Service {
                 judge: judge_thread,
                 writer: writer_thread,
                 watcher,
+                gate: gate_thread,
             })),
             resolver,
             stream_health: tokio::sync::Mutex::new(None),
@@ -1657,6 +1665,7 @@ impl Service {
             judge,
             writer,
             watcher,
+            gate,
         }) = self.threads.lock().take()
         else {
             return;
@@ -1733,6 +1742,11 @@ impl Service {
         }
         // It may be waiting for Jev, like the judge worker: a moment, then it is left.
         self.distill.stop();
+        // The read log's last rows go before the writer stops.
+        self.gate.stop();
+        if gate.join().is_err() {
+            tracing::error!("the read log thread panicked");
+        }
         self.writer.send_nowait(WriteOp::Shutdown);
         if writer.join().is_err() {
             tracing::error!("the writer panicked");
@@ -2358,6 +2372,12 @@ impl Service {
     }
 
     pub async fn recall(&self, req: RecallRequest) -> Result<RecallResponse> {
+        self.recall_for(req, &Audience::internal()).await
+    }
+
+    /// [`recall`](Self::recall) for `aud`: what it gives is recorded in the read log (P3, P4,
+    /// P5), and related memories of other projects are fenced off as `gate.related` says.
+    pub async fn recall_for(&self, req: RecallRequest, aud: &Audience) -> Result<RecallResponse> {
         let _busy = self.activity.enter();
         let limit = req
             .limit
@@ -2479,9 +2499,12 @@ impl Service {
         } else {
             None
         };
-        let (out, slug) = self
+        let logging = cfg.gate.log && aud.logged();
+        let related_mode = cfg.gate.related;
+        let (out, slug, fence) = self
             .read(move |c| {
                 let scope = ProjectResolver::read_scope(c, choice, explicit)?;
+                let fence = recall_fence(related_mode, &scope);
                 let params = SearchParams {
                     query: req.query,
                     project_filter_id: scope.filter_id.clone(),
@@ -2510,6 +2533,8 @@ impl Service {
                         boost_exponent: cfg.search.boost_exponent,
                     },
                     lists: search::Lists::Hybrid,
+                    related_fence: fence.clone(),
+                    related_with_dropped: logging,
                 };
                 let out = search::run_with_chunk_reads(
                     c,
@@ -2520,7 +2545,7 @@ impl Service {
                     &params,
                     chrono::Utc::now(),
                 )?;
-                Ok((out, scope.project.slug))
+                Ok((out, scope.project.slug, fence))
             })
             .await?;
         let mut out = out;
@@ -2564,6 +2589,8 @@ impl Service {
                     limit,
                     include_raw,
                     &team_ok,
+                    &fence,
+                    logging,
                 )
                 .await;
             notes.extend(why);
@@ -2608,10 +2635,26 @@ impl Service {
                 h.cloud_ok = Some(allowed.contains(&h.project));
             }
         }
+        let mut items: Vec<Item> = Vec::new();
+        let dropped = std::mem::take(&mut out.related_dropped);
         let (response, touched) = match format {
             OutputFormat::Text => {
-                let (text, omitted) = pack::pack_text(&out, Some(&slug), max_tokens);
+                let packed = pack::pack_text_sized(&out, Some(&slug), max_tokens);
+                let (text, omitted) = (packed.text, packed.omitted);
                 let shown = &out.hits[..out.hits.len() - omitted];
+                if logging {
+                    for (h, bytes) in shown.iter().zip(&packed.blocks) {
+                        items.push(hit_item(h, *bytes));
+                    }
+                    for ((r, p), bytes) in out
+                        .related
+                        .iter()
+                        .zip(&out.related_projects)
+                        .zip(&packed.related)
+                    {
+                        items.push(related_item(&r.id, p, Outcome::Full, *bytes));
+                    }
+                }
                 let touched = returned_memories(out.memory_seqs.clone(), shown);
                 // The notes come first: a reader going top-down meets the doubt before the results.
                 let mut head = String::new();
@@ -2637,7 +2680,18 @@ impl Service {
             }
             OutputFormat::Json => {
                 let seqs = std::mem::take(&mut out.memory_seqs);
-                let mut response = pack::pack_json(out, Some(slug), max_tokens);
+                let related_projects = std::mem::take(&mut out.related_projects);
+                let mut response = pack::pack_json(out, Some(slug.clone()), max_tokens);
+                if logging {
+                    for h in &response.results {
+                        let bytes = serde_json::to_string(h).map_or(0, |s| s.len());
+                        items.push(hit_item(h, bytes));
+                    }
+                    for (r, p) in response.related.iter().zip(&related_projects) {
+                        let bytes = serde_json::to_string(r).map_or(0, |s| s.len());
+                        items.push(related_item(&r.id, p, Outcome::Full, bytes));
+                    }
+                }
                 response.reranked = reranked;
                 response.low_confidence = low_confidence;
                 response.notes = notes.clone();
@@ -2647,6 +2701,16 @@ impl Service {
         };
         if !touched.is_empty() {
             self.writer.send_nowait(WriteOp::TouchAccess(touched));
+        }
+        if logging {
+            for (id, p) in &dropped {
+                items.push(related_item(id, p, Outcome::Dropped, 0));
+            }
+            if items.is_empty() {
+                let bytes = response.text.as_ref().map_or(0, String::len);
+                items.push(Item::whole(GatePath::P3, bytes));
+            }
+            self.gate.record(aud, response.project.as_deref(), items);
         }
         Ok(response)
     }
@@ -2684,6 +2748,8 @@ impl Service {
         limit: usize,
         include_raw: bool,
         team_ok: &std::collections::HashSet<String>,
+        fence: &search::RelatedFence,
+        with_dropped: bool,
     ) -> (SearchOutput, bool, bool, Option<String>) {
         let judge = self.judge();
         let mut reranked = false;
@@ -2946,40 +3012,208 @@ impl Service {
                 .filter(|h| h.tier == Tier::Knowledge)
                 .map(|h| h.id.clone())
                 .collect();
-            if let Ok(related) = self.read(move |c| search::related_for(c, &ids)).await {
-                out.related = related;
+            let fence = fence.clone();
+            if let Ok(related) = self
+                .read(move |c| search::related_for(c, &ids, &fence, with_dropped))
+                .await
+            {
+                out.related = related.refs;
+                out.related_projects = related.projects;
+                out.related_dropped = related.dropped;
             }
         }
         (out, reranked, low_confidence, why)
     }
 
     pub async fn context(&self, req: ContextRequest) -> Result<ContextResponse> {
+        Ok(self.context_items(req, GatePath::P1).await?.0)
+    }
+
+    /// [`context`](Self::context) for `aud`, recorded in the read log (P1).
+    pub async fn context_for(
+        &self,
+        req: ContextRequest,
+        aud: &Audience,
+    ) -> Result<ContextResponse> {
+        let (out, items) = self.context_items(req, GatePath::P1).await?;
+        self.record(aud, Some(&out.project), items, out.text.len(), GatePath::P1);
+        Ok(out)
+    }
+
+    /// The briefing and what it shows, as read-log items on `path` (P1, or P2 for the briefing).
+    async fn context_items(
+        &self,
+        req: ContextRequest,
+        path: GatePath,
+    ) -> Result<(ContextResponse, Vec<Item>)> {
         let _busy = self.activity.enter();
         let max_tokens = req.max_tokens.unwrap_or(limits::DEFAULT_CONTEXT_TOKENS);
         let explicit = explicit_slug(req.project.as_deref()).is_some();
         let choice = self.choose(req.scope()).await?;
         let team_task = self.start_team_context(&req, &choice, max_tokens);
-        let mut out = self
+        let (mut out, shown) = self
             .read(move |c| {
                 let scope = ProjectResolver::read_scope(c, choice, explicit)?;
                 // A placeholder project (never written to) gets the hint and the global preferences.
-                let text =
-                    alice_core::context::build(c, &scope.project, max_tokens, chrono::Utc::now())?;
-                Ok(ContextResponse {
-                    project: scope.project.slug,
-                    text,
-                })
+                let (text, shown) = alice_core::context::build_with_items(
+                    c,
+                    &scope.project,
+                    max_tokens,
+                    chrono::Utc::now(),
+                )?;
+                Ok((
+                    ContextResponse {
+                        project: scope.project.slug,
+                        text,
+                    },
+                    shown,
+                ))
             })
             .await?;
+        let mut items: Vec<Item> = shown
+            .into_iter()
+            .map(|i| Item::full(path, i.id, Some(i.project), i.bytes))
+            .collect();
         if let Some(task) = team_task {
             match task.await {
                 Ok(Ok(Some(team))) => {
-                    out.text.push_str(&format!("\n## Team memory\n{team}"));
+                    let part = format!("\n## Team memory\n{team}");
+                    // The team's own briefing is text: one item for all of it.
+                    items.push(Item {
+                        project: Some("team".into()),
+                        ..Item::whole(path, part.len())
+                    });
+                    out.text.push_str(&part);
                 }
                 Ok(Ok(None)) => {}
                 _ => out.text.push_str(&format!("\n({NOTE_TEAM_LATE})\n")),
             }
         }
+        Ok((out, items))
+    }
+
+    /// Records `items` for `aud` (when the log is on); an answer that showed none is recorded
+    /// as one row with its size, so every read is in the log.
+    fn record(
+        &self,
+        aud: &Audience,
+        chat_project: Option<&str>,
+        mut items: Vec<Item>,
+        answer_bytes: usize,
+        path: GatePath,
+    ) {
+        if !aud.logged() || !self.settings().gate.log {
+            return;
+        }
+        if items.is_empty() {
+            items.push(Item::whole(path, answer_bytes));
+        }
+        self.gate.record(aud, chat_project, items);
+    }
+
+    /// Records what a JSON answer released (for `aud`, when the log is on): each object in it
+    /// with an `id` is an item; an answer without one is one row with its size.
+    pub fn record_json<T: serde::Serialize>(
+        &self,
+        aud: &Audience,
+        chat_project: Option<&str>,
+        path: GatePath,
+        answer: &T,
+    ) {
+        if !aud.logged() || !self.settings().gate.log {
+            return;
+        }
+        let Ok(v) = serde_json::to_value(answer) else {
+            return;
+        };
+        let mut items = Vec::new();
+        json_items(&v, path, &mut items);
+        let bytes = serde_json::to_string(&v).map_or(0, |s| s.len());
+        self.record(aud, chat_project, items, bytes, path);
+    }
+
+    /// How the read log is doing since the daemon started (`alice doctor`).
+    pub fn gate_log_status(&self) -> crate::gate::GateLogStatus {
+        self.gate.status()
+    }
+
+    /// Hands the read log's waiting rows to the writer now (tests).
+    pub async fn flush_gate_log(&self) -> Result<()> {
+        let (gate, writer) = (self.gate.clone(), self.writer.clone());
+        tokio::task::spawn_blocking(move || gate.flush(&writer))
+            .await
+            .map_err(join_err)
+    }
+
+    /// The read log's rows `q` asks for, newest first; rows still waiting are written first.
+    pub async fn gate_log(
+        &self,
+        q: crate::gate::GateLogQuery,
+    ) -> Result<Vec<crate::gate::GateRow>> {
+        let (gate, writer) = (self.gate.clone(), self.writer.clone());
+        tokio::task::spawn_blocking(move || gate.flush(&writer))
+            .await
+            .map_err(join_err)?;
+        self.read(move |c| crate::gate::query(c, &q)).await
+    }
+
+    /// [`get`](Self::get) for `aud`, recorded in the read log (P6).
+    pub async fn get_for(&self, req: GetRequest, aud: &Audience) -> Result<GetResponse> {
+        let out = self.get(req).await?;
+        self.record_json(aud, None, GatePath::P6, &out.memories);
+        Ok(out)
+    }
+
+    /// [`facts`](Self::facts) for `aud`, recorded in the read log (P7).
+    pub async fn facts_for(&self, req: FactsRequest, aud: &Audience) -> Result<FactsResponse> {
+        let out = self.facts(req).await?;
+        self.record_json(aud, None, GatePath::P7, &out);
+        Ok(out)
+    }
+
+    /// [`update`](Self::update) for `aud`: the memory it answers with is recorded (P8).
+    pub async fn update_for(&self, req: UpdateRequest, aud: &Audience) -> Result<MemoryFull> {
+        let out = self.update(req).await?;
+        self.record_json(aud, None, GatePath::P8, &out);
+        Ok(out)
+    }
+
+    /// [`events`](Self::events) for `aud`: the history is content (texts before and after).
+    pub async fn events_for(&self, req: EventsRequest, aud: &Audience) -> Result<Vec<EventRow>> {
+        let out = self.events(req).await?;
+        self.record_json(aud, None, GatePath::History, &out);
+        Ok(out)
+    }
+
+    /// [`reviews`](Self::reviews) for `aud`, recorded in the read log (P9).
+    pub async fn reviews_for(&self, q: ReviewQuery, aud: &Audience) -> Result<Vec<ReviewItem>> {
+        let out = self.reviews(q).await?;
+        self.record_json(aud, None, GatePath::P9, &out);
+        Ok(out)
+    }
+
+    /// [`review`](Self::review) for `aud`, recorded in the read log (P9).
+    pub async fn review_for(&self, id: String, aud: &Audience) -> Result<ReviewItem> {
+        let out = self.review(id).await?;
+        self.record_json(aud, None, GatePath::P9, &out);
+        Ok(out)
+    }
+
+    /// [`stats`](Self::stats) for `aud`, recorded in the read log (P9: project names).
+    pub async fn stats_for(&self, aud: &Audience) -> Result<Stats> {
+        let out = self.stats().await?;
+        // Counts and project names, no item: one row with the answer's size.
+        let bytes = serde_json::to_string(&out).map_or(0, |s| s.len());
+        self.record(aud, None, Vec::new(), bytes, GatePath::P9);
+        Ok(out)
+    }
+
+    /// [`projects`](Self::projects) for `aud`, recorded in the read log (P9: project names).
+    pub async fn projects_for(&self, aud: &Audience) -> Result<Vec<ResolvedProject>> {
+        let out = self.projects().await?;
+        // A project is not an item: one row with the answer's size.
+        let bytes = serde_json::to_string(&out).map_or(0, |s| s.len());
+        self.record(aud, None, Vec::new(), bytes, GatePath::P9);
         Ok(out)
     }
 
@@ -4881,6 +5115,15 @@ impl Service {
     /// or the `import:<slug>` placeholder when it is stored); a hint no stored project answers
     /// to gives the global briefing, because a read creates nothing. On a local daemon, `cwd`.
     pub async fn capture_briefing(&self, q: BriefingQuery) -> Result<Option<String>> {
+        self.capture_briefing_for(q, &Audience::internal()).await
+    }
+
+    /// [`capture_briefing`](Self::capture_briefing) for `aud`, recorded in the read log (P2).
+    pub async fn capture_briefing_for(
+        &self,
+        q: BriefingQuery,
+        aud: &Audience,
+    ) -> Result<Option<String>> {
         let _busy = self.activity.enter();
         if !self.settings().capture.briefing
             || matches!(q.source.as_deref().map(str::trim), Some("resume" | "fork"))
@@ -4924,10 +5167,18 @@ impl Service {
                 ..ContextRequest::default()
             }
         };
-        let text = self.context(req).await?.text;
-        Ok(Some(
-            crate::capture::cut_at_line_end(&text, BRIEFING_MAX_CHARS).to_string(),
-        ))
+        let (out, items) = self.context_items(req, GatePath::P2).await?;
+        let text = crate::capture::cut_at_line_end(&out.text, BRIEFING_MAX_CHARS).to_string();
+        // What the cut left out was not given.
+        let items: Vec<Item> = items
+            .into_iter()
+            .filter(|i| match &i.id {
+                Some(id) => text.contains(id.as_str()),
+                None => text.contains("\n## Team memory\n"),
+            })
+            .collect();
+        self.record(aud, Some(&out.project), items, text.len(), GatePath::P2);
+        Ok(Some(text))
     }
 
     /// `alice capture distill <session>` (SP2 spec §8.3): the session (or capture source) is due
@@ -5390,6 +5641,73 @@ fn hit_hash(h: &Hit) -> String {
 /// ones the team store marked `cloud_ok` join (their ids are returned) so the judge can grade
 /// them with the rest, and the others are returned to follow the graded hits. The team's mark
 /// is not part of the answer, so it is cleared here.
+/// The objects of a JSON answer that carry an `id` (a memory, a chunk, a review item, an
+/// event), outermost first; an object with an id is one item, whatever it nests. Its size is
+/// its JSON; its project is its `project` (or `wing`) when it has one.
+fn json_items(v: &serde_json::Value, path: GatePath, out: &mut Vec<Item>) {
+    match v {
+        serde_json::Value::Object(m) => {
+            let id = ["id", "drawer_id"]
+                .iter()
+                .find_map(|k| m.get(*k).and_then(|x| x.as_str()));
+            if let Some(id) = id {
+                let project = ["project", "wing"]
+                    .iter()
+                    .find_map(|k| m.get(*k).and_then(|x| x.as_str()))
+                    .map(str::to_string);
+                let bytes = serde_json::to_string(v).map_or(0, |s| s.len());
+                out.push(Item::full(path, id, project, bytes));
+                return;
+            }
+            for x in m.values() {
+                json_items(x, path, out);
+            }
+        }
+        serde_json::Value::Array(a) => {
+            for x in a {
+                json_items(x, path, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The fence of a recall's related memories (`gate.related`), for the project it resolved to.
+fn recall_fence(
+    mode: alice_core::settings::RelatedMode,
+    scope: &ReadScope,
+) -> search::RelatedFence {
+    match mode {
+        alice_core::settings::RelatedMode::All => search::RelatedFence::All,
+        alice_core::settings::RelatedMode::Fenced => search::RelatedFence::for_recall(
+            scope.filter_id.as_deref(),
+            scope.current_id().as_deref(),
+        ),
+    }
+}
+
+/// A recall result in the read log: a memory (P3) or a raw chunk (P4).
+fn hit_item(h: &Hit, bytes: usize) -> Item {
+    let path = if h.tier == Tier::Raw {
+        GatePath::P4
+    } else {
+        GatePath::P3
+    };
+    Item::full(path, h.id.clone(), Some(h.project.clone()), bytes)
+}
+
+/// A related memory in the read log (P5); its project is known by id.
+fn related_item(id: &str, project_id: &str, outcome: Outcome, bytes: usize) -> Item {
+    Item {
+        path: GatePath::P5,
+        id: Some(id.to_string()),
+        project: None,
+        project_id: Some(project_id.to_string()),
+        outcome,
+        bytes,
+    }
+}
+
 fn merge_team(
     out: &mut SearchOutput,
     team: Vec<Hit>,

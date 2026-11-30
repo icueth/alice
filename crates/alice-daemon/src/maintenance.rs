@@ -416,6 +416,8 @@ struct Scratch {
     over_bytes: Option<u64>,
     deleted: usize,
     deleted_other: usize,
+    /// Events prune: read-log rows (`gate.log_days`).
+    deleted_gate: usize,
     /// Raw and capture retention: the setting that applied, for the run's event
     /// (`RawScope::reason`).
     reason: String,
@@ -732,9 +734,19 @@ impl Scheduler {
                     sc.deleted_other += n;
                     return Ok(Step::More);
                 }
+                // The read log goes by its own age (`gate.log_days`).
+                let gate_before = ts(now - chrono::Duration::days(i64::from(s.gate.log_days)));
+                if let WriteOutcome::Count(n) = w.submit_blocking(WriteOp::PruneGateLog {
+                    before: gate_before,
+                    limit: SLICE,
+                })? && n > 0
+                {
+                    sc.deleted_gate += n;
+                    return Ok(Step::More);
+                }
                 Ok(Step::Finished(format!(
-                    "{} events and {} judge-cache entries pruned",
-                    sc.deleted, sc.deleted_other
+                    "{} events, {} judge-cache entries and {} read-log rows pruned",
+                    sc.deleted, sc.deleted_other, sc.deleted_gate
                 )))
             }
             Job::JudgeRetry => {

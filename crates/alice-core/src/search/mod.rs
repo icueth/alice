@@ -93,12 +93,21 @@ pub struct SearchParams {
     pub fusion: Fusion,
     /// Which candidate lists to use (evaluation only).
     pub lists: Lists,
+    /// Which projects memories related through a shared entity may come from (default: all).
+    pub related_fence: RelatedFence,
+    /// Also say which related memories the fence left out ([`SearchOutput::related_dropped`]).
+    pub related_with_dropped: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct SearchOutput {
     pub hits: Vec<Hit>,
     pub related: Vec<RelatedRef>,
+    /// The project id of each of `related`.
+    pub related_projects: Vec<String>,
+    /// `(id, project id)` of related memories the fence left out (see
+    /// [`SearchParams::related_with_dropped`]).
+    pub related_dropped: Vec<(String, String)>,
     pub raw_fallback: bool,
     /// Sequence numbers of returned memories (for access counting), in hit order.
     pub memory_seqs: Vec<i64>,
@@ -745,10 +754,12 @@ pub fn run_with_chunk_reads(
             }
         })
         .collect();
-    let related = related_for(conn, &memory_ids)?;
+    let related = related_for(conn, &memory_ids, &p.related_fence, p.related_with_dropped)?;
     Ok(SearchOutput {
         hits,
-        related,
+        related: related.refs,
+        related_projects: related.projects,
+        related_dropped: related.dropped,
         raw_fallback,
         memory_seqs,
         memory_importance,
@@ -932,35 +943,154 @@ fn project_slugs(conn: &Connection) -> Result<HashMap<String, String>> {
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
-/// `(id, kind, title, via, origin)` of a related memory.
-type RelatedRow = (String, String, String, String, String);
+/// `(id, kind, title, via, origin, project id)` of a related memory.
+type RelatedRow = (String, String, String, String, String, String);
 
 fn related_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RelatedRow> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+    ))
+}
+
+/// Which projects a memory related through a shared entity may come from (read guard A1,
+/// design §2.9). Memories related through a link (supersedes, contradicts, ...) are never
+/// fenced: a link is a relation someone made on purpose.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RelatedFence {
+    /// Every project, as before the fence (`gate.related = "all"`).
+    #[default]
+    All,
+    /// Only these project ids; with `source_project`, also the project of the result the
+    /// memory is related to (a recall asked from `global`).
+    Projects {
+        ids: Vec<String>,
+        source_project: bool,
+    },
+}
+
+impl RelatedFence {
+    /// The fence for a recall: `explicit` is the project the caller named (`project` param),
+    /// `current` the project the recall resolved to (the one it boosts; `None` for a project
+    /// that is not stored). Allowed: the named project only; else the current one and
+    /// `global`, and when the current one is `global`, the result's own project too.
+    pub fn for_recall(explicit: Option<&str>, current: Option<&str>) -> Self {
+        if let Some(p) = explicit {
+            return Self::Projects {
+                ids: vec![p.to_string()],
+                source_project: false,
+            };
+        }
+        let mut ids = vec![GLOBAL_ID.to_string()];
+        let in_global = match current {
+            Some(c) if c != GLOBAL_ID => {
+                ids.push(c.to_string());
+                false
+            }
+            Some(_) => true,
+            // A project never written to has no memories of its own: only `global` is near.
+            None => false,
+        };
+        Self::Projects {
+            ids,
+            source_project: in_global,
+        }
+    }
+}
+
+/// What [`related_for`] found.
+#[derive(Debug, Clone, Default)]
+pub struct Related {
+    /// Shown, in order (at most five).
+    pub refs: Vec<RelatedRef>,
+    /// The project id of each of `refs`.
+    pub projects: Vec<String>,
+    /// `(id, project id)` of the memories the unfenced search would have shown and the fence
+    /// left out (only computed when `with_dropped` is set).
+    pub dropped: Vec<(String, String)>,
 }
 
 /// Up to five memories one hop from the top three results, through links or shared entities.
 /// Results themselves, trashed memories and distilled ones the judge has not finished (SP2 spec
-/// §6.6) are left out.
-pub fn related_for(conn: &Connection, ids: &[String]) -> Result<Vec<RelatedRef>> {
+/// §6.6) are left out. Memories related through a shared entity come only from the projects
+/// `fence` allows; the filter is in the query, before its row limit, so the related memories of
+/// the allowed projects are a superset of what the unfenced search shows of them.
+/// `with_dropped`: also run the unfenced search, to say which memories the fence left out (for
+/// the read log; it costs the entity queries a second time).
+pub fn related_for(
+    conn: &Connection,
+    ids: &[String],
+    fence: &RelatedFence,
+    with_dropped: bool,
+) -> Result<Related> {
+    let shown = related_rows(conn, ids, fence)?;
+    let mut out = Related::default();
+    if with_dropped && *fence != RelatedFence::All {
+        let kept: HashSet<&str> = shown.iter().map(|r| r.0.as_str()).collect();
+        out.dropped = related_rows(conn, ids, &RelatedFence::All)?
+            .into_iter()
+            .filter(|r| !kept.contains(r.0.as_str()))
+            .map(|r| (r.0, r.5))
+            .collect();
+    }
+    for (rid, kind, title, via, origin, project) in shown {
+        out.refs.push(RelatedRef {
+            id: rid,
+            kind: Kind::parse(&kind).unwrap_or(Kind::Note),
+            title,
+            via,
+            origin: (origin == Origin::Distill.as_str()).then_some(origin),
+        });
+        out.projects.push(project);
+    }
+    Ok(out)
+}
+
+fn related_rows(
+    conn: &Connection,
+    ids: &[String],
+    fence: &RelatedFence,
+) -> Result<Vec<RelatedRow>> {
     let exclude: HashSet<&String> = ids.iter().collect();
-    let mut out: Vec<RelatedRef> = Vec::new();
+    let mut out: Vec<RelatedRow> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut add = |out: &mut Vec<RelatedRef>, (rid, kind, title, via, origin): RelatedRow| {
-        if !exclude.contains(&rid) && seen.insert(rid.clone()) {
-            out.push(RelatedRef {
-                id: rid,
-                kind: Kind::parse(&kind).unwrap_or(Kind::Note),
-                title,
-                via,
-                origin: (origin == Origin::Distill.as_str()).then_some(origin),
-            });
+    let mut add = |out: &mut Vec<RelatedRow>, row: RelatedRow| {
+        if !exclude.contains(&row.0) && seen.insert(row.0.clone()) {
+            out.push(row);
         }
     };
     let judged = memories::judged_sql("m.");
+    // `?2`, `?3`, ...: the allowed project ids; the source result's own project when asked.
+    let (fence_sql, fence_ids): (String, &[String]) = match fence {
+        RelatedFence::All => (String::new(), &[]),
+        RelatedFence::Projects {
+            ids: allowed,
+            source_project,
+        } => {
+            let mut alts: Vec<String> = Vec::new();
+            if !allowed.is_empty() {
+                let marks: Vec<String> =
+                    (0..allowed.len()).map(|i| format!("?{}", i + 2)).collect();
+                alts.push(format!("m.project_id IN ({})", marks.join(",")));
+            }
+            if *source_project {
+                alts.push(
+                    "m.project_id = (SELECT s.project_id FROM memories s WHERE s.id = ?1)".into(),
+                );
+            }
+            if alts.is_empty() {
+                alts.push("0".into());
+            }
+            (format!(" AND ({})", alts.join(" OR ")), allowed.as_slice())
+        }
+    };
     for id in ids.iter().take(3) {
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT m.id, m.kind, m.title, l.type, m.origin FROM links l
+            "SELECT m.id, m.kind, m.title, l.type, m.origin, m.project_id FROM links l
              JOIN memories m ON m.id = CASE WHEN l.from_id = ?1 THEN l.to_id ELSE l.from_id END
              WHERE (l.from_id = ?1 OR l.to_id = ?1) AND m.status <> 'trashed' AND {judged}
              ORDER BY l.created_at DESC LIMIT 5"
@@ -969,13 +1099,17 @@ pub fn related_for(conn: &Connection, ids: &[String]) -> Result<Vec<RelatedRef>>
             add(&mut out, r?);
         }
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT m.id, m.kind, m.title, 'entity:' || e.name, m.origin FROM mentions a
+            "SELECT m.id, m.kind, m.title, 'entity:' || e.name, m.origin, m.project_id FROM mentions a
              JOIN mentions b ON a.entity_id = b.entity_id AND b.memory_id <> a.memory_id
              JOIN memories m ON m.id = b.memory_id JOIN entities e ON e.id = a.entity_id
-             WHERE a.memory_id = ?1 AND m.status <> 'trashed' AND {judged}
+             WHERE a.memory_id = ?1 AND m.status <> 'trashed' AND {judged}{fence_sql}
              ORDER BY m.importance DESC, m.updated_at DESC LIMIT 5"
         ))?;
-        for r in stmt.query_map([id], related_row)? {
+        let mut params: Vec<&dyn rusqlite::ToSql> = vec![id];
+        for p in fence_ids {
+            params.push(p);
+        }
+        for r in stmt.query_map(params.as_slice(), related_row)? {
             add(&mut out, r?);
         }
     }

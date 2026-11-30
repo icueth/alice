@@ -1,5 +1,6 @@
 //! JSON API over loopback HTTP. The guard (token + Host + Origin) is the code verified in the spike.
 
+use crate::gate::Audience;
 use crate::secrets::SecretName;
 use crate::service::{Scoped, Service};
 use alice_core::api::*;
@@ -328,8 +329,27 @@ async fn doctor(State(st): State<AppState>) -> ApiResult<crate::doctor::DoctorRe
 }
 async fn projects(
     State(st): State<AppState>,
+    headers: HeaderMap,
 ) -> ApiResult<Vec<alice_core::store::projects::ResolvedProject>> {
-    Ok(Json(st.svc.projects().await?))
+    Ok(Json(
+        st.svc
+            .projects_for(&Audience::from_headers(&headers))
+            .await?,
+    ))
+}
+
+/// The read log (`alice gate log`): what reads gave, never content. Not itself logged.
+async fn gate_log(
+    State(st): State<AppState>,
+    query: Result<Query<crate::gate::GateLogQuery>, QueryRejection>,
+) -> ApiResult<Vec<crate::gate::GateRow>> {
+    let Query(q) = query.map_err(|r| {
+        ApiError(AliceError::Invalid(format!(
+            "{}; use /api/v1/gate/log?session=<id>&since=<date>&client=<name>&limit=<1-5000>",
+            r.body_text()
+        )))
+    })?;
+    Ok(Json(st.svc.gate_log(q).await?))
 }
 /// A project hint is set in-process by the MCP handlers and never comes from the wire: every
 /// handler that takes a request carrying one clears it on entry, through this function. The one
@@ -370,35 +390,45 @@ async fn remember(
 }
 async fn recall(
     State(st): State<AppState>,
+    headers: HeaderMap,
     ApiJson(mut req): ApiJson<RecallRequest>,
 ) -> ApiResult<RecallResponse> {
     clear_wire_hint(&st.svc, &mut req.project_hint);
-    Ok(Json(st.svc.recall(req).await?))
+    let aud = Audience::from_headers(&headers);
+    Ok(Json(st.svc.recall_for(req, &aud).await?))
 }
 async fn context(
     State(st): State<AppState>,
+    headers: HeaderMap,
     ApiJson(mut req): ApiJson<ContextRequest>,
 ) -> ApiResult<ContextResponse> {
     clear_wire_hint(&st.svc, &mut req.project_hint);
-    Ok(Json(st.svc.context(req).await?))
+    let aud = Audience::from_headers(&headers);
+    Ok(Json(st.svc.context_for(req, &aud).await?))
 }
 async fn get_memories(
     State(st): State<AppState>,
+    headers: HeaderMap,
     ApiJson(req): ApiJson<GetRequest>,
 ) -> ApiResult<GetResponse> {
-    Ok(Json(st.svc.get(req).await?))
+    let aud = Audience::from_headers(&headers);
+    Ok(Json(st.svc.get_for(req, &aud).await?))
 }
 async fn update(
     State(st): State<AppState>,
+    headers: HeaderMap,
     ApiJson(req): ApiJson<UpdateRequest>,
 ) -> ApiResult<MemoryFull> {
-    Ok(Json(st.svc.update(req).await?))
+    let aud = Audience::from_headers(&headers);
+    Ok(Json(st.svc.update_for(req, &aud).await?))
 }
 async fn facts(
     State(st): State<AppState>,
+    headers: HeaderMap,
     ApiJson(req): ApiJson<FactsRequest>,
 ) -> ApiResult<FactsResponse> {
-    Ok(Json(st.svc.facts(req).await?))
+    let aud = Audience::from_headers(&headers);
+    Ok(Json(st.svc.facts_for(req, &aud).await?))
 }
 async fn assert_fact(
     State(st): State<AppState>,
@@ -452,6 +482,7 @@ async fn rotate_token(State(st): State<AppState>) -> ApiResult<serde_json::Value
 }
 async fn events(
     State(st): State<AppState>,
+    headers: HeaderMap,
     query: Result<Query<EventsRequest>, QueryRejection>,
 ) -> ApiResult<Vec<EventRow>> {
     let Query(q) = query.map_err(|r| {
@@ -460,7 +491,11 @@ async fn events(
             r.body_text()
         )))
     })?;
-    Ok(Json(st.svc.events(q).await?))
+    Ok(Json(
+        st.svc
+            .events_for(q, &Audience::from_headers(&headers))
+            .await?,
+    ))
 }
 async fn undo(
     State(st): State<AppState>,
@@ -471,6 +506,7 @@ async fn undo(
 
 async fn list_reviews(
     State(st): State<AppState>,
+    headers: HeaderMap,
     query: Result<Query<alice_core::store::reviews::ReviewQuery>, QueryRejection>,
 ) -> ApiResult<Vec<alice_core::store::reviews::ReviewItem>> {
     let Query(q) = query.map_err(|r| {
@@ -479,7 +515,11 @@ async fn list_reviews(
             r.body_text()
         )))
     })?;
-    Ok(Json(st.svc.reviews(q).await?))
+    Ok(Json(
+        st.svc
+            .reviews_for(q, &Audience::from_headers(&headers))
+            .await?,
+    ))
 }
 /// The query of `GET /api/v1/reviews/counts`.
 #[derive(serde::Deserialize)]
@@ -508,9 +548,14 @@ async fn dismiss_reviews(
 }
 async fn get_review(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> ApiResult<alice_core::store::reviews::ReviewItem> {
-    Ok(Json(st.svc.review(id).await?))
+    Ok(Json(
+        st.svc
+            .review_for(id, &Audience::from_headers(&headers))
+            .await?,
+    ))
 }
 
 /// The body of `POST /api/v1/reviews/{id}/resolve`; the id comes from the path.
@@ -542,8 +587,10 @@ async fn merge(
 ) -> ApiResult<MergeResponse> {
     Ok(Json(st.svc.merge(req).await?))
 }
-async fn stats(State(st): State<AppState>) -> ApiResult<Stats> {
-    Ok(Json(st.svc.stats().await?))
+async fn stats(State(st): State<AppState>, headers: HeaderMap) -> ApiResult<Stats> {
+    Ok(Json(
+        st.svc.stats_for(&Audience::from_headers(&headers)).await?,
+    ))
 }
 
 async fn list_backups(State(st): State<AppState>) -> ApiResult<Vec<crate::backup::BackupInfo>> {
@@ -587,6 +634,7 @@ async fn start_import(
 /// to turn it on (the MCP adapter says the same).
 async fn compat_call(
     State(st): State<AppState>,
+    headers: HeaderMap,
     ApiJson(mut call): ApiJson<crate::compat::CompatCall>,
 ) -> Response {
     clear_wire_hint(&st.svc, &mut call.project_hint);
@@ -597,7 +645,11 @@ async fn compat_call(
             crate::compat::OFF_MESSAGE.to_string(),
         );
     }
-    match st.svc.compat_call(call).await {
+    match st
+        .svc
+        .compat_call_for(call, &Audience::from_headers(&headers))
+        .await
+    {
         Ok(r) => Json(r).into_response(),
         Err(e) => ApiError(e).into_response(),
     }
@@ -736,7 +788,8 @@ async fn capture_briefing(
         )))
     })?;
     q.project_header = capture_hint(&st.svc, &headers, &mut q.project)?;
-    Ok(match st.svc.capture_briefing(q).await? {
+    let aud = Audience::from_headers(&headers);
+    Ok(match st.svc.capture_briefing_for(q, &aud).await? {
         Some(text) => ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response(),
         None => StatusCode::NO_CONTENT.into_response(),
     })
@@ -1105,10 +1158,19 @@ fn sse_event(item: &StreamItem) -> Event {
 /// daemon stops, so a graceful shutdown never waits for a client that stays connected.
 async fn stream(
     State(st): State<AppState>,
+    headers: HeaderMap,
 ) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
     use futures::StreamExt;
     let ends = st.streams.lock().clone();
-    let s = feed(st.svc.clone(), ends).map(|item| Ok(sse_event(&item)));
+    let (svc, aud) = (st.svc.clone(), Audience::from_headers(&headers));
+    // A change (its texts before and after) is history: recorded as it is sent. The other
+    // items carry no memory content.
+    let s = feed(st.svc.clone(), ends).map(move |item| {
+        if let StreamItem::Event { event } = &item {
+            svc.record_json(&aud, None, crate::gate::Path::History, event);
+        }
+        Ok(sse_event(&item))
+    });
     Sse::new(s).keep_alive(KeepAlive::new().interval(SSE_KEEP_ALIVE))
 }
 
@@ -1164,6 +1226,7 @@ pub fn router(svc: Arc<Service>, token: String, port: u16, shutdown: Cancellatio
         .route("/api/v1/reviews/{id}/resolve", post(resolve_review))
         .route("/api/v1/memories/merge", post(merge))
         .route("/api/v1/stats", get(stats))
+        .route("/api/v1/gate/log", get(gate_log))
         .route("/api/v1/backups", get(list_backups).post(make_backup))
         .route("/api/v1/maintenance", get(maintenance_status))
         .route("/api/v1/maintenance/run", post(run_maintenance))

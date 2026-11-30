@@ -19,6 +19,14 @@ const MIGRATIONS: &[(i64, &str)] = &[
 
 pub const CURRENT_VERSION: i64 = 8;
 
+/// Tables added without a schema version, created (if missing) at every open, after the
+/// numbered migrations. A numbered migration would make every older build refuse the database
+/// (`schema vN is newer than this build`, read-only); these only add a table an older build never
+/// reads, so going back to an older binary keeps working and the table waits, untouched, for the
+/// newer one. Only `CREATE ... IF NOT EXISTS` belongs here: nothing that changes an existing
+/// table or what an older build reads.
+const ADDITIVE: &[&str] = &[include_str!("sql/additive_gate_log.sql")];
+
 // CURRENT_VERSION must name the newest migration.
 const _: () = assert!(MIGRATIONS[MIGRATIONS.len() - 1].0 == CURRENT_VERSION);
 
@@ -41,6 +49,7 @@ pub fn migrate(conn: &mut Connection, db_path: &Path) -> Result<usize> {
         .filter(|(v, _)| !applied.contains(v))
         .collect();
     if todo.is_empty() {
+        additive(conn)?;
         return Ok(0);
     }
     if !applied.is_empty() {
@@ -61,5 +70,13 @@ pub fn migrate(conn: &mut Connection, db_path: &Path) -> Result<usize> {
         )?;
         tx.commit()?;
     }
+    additive(conn)?;
     Ok(todo.len())
+}
+
+fn additive(conn: &Connection) -> Result<()> {
+    for sql in ADDITIVE {
+        conn.execute_batch(sql)?;
+    }
+    Ok(())
 }
