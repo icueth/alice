@@ -19,6 +19,14 @@ const MIGRATIONS: &[(i64, &str)] = &[
 
 pub const CURRENT_VERSION: i64 = 8;
 
+/// Tables added without a schema version, created (if missing) at every open, after the
+/// numbered migrations. A numbered migration would make every older build refuse the database
+/// (`schema vN is newer than this build`, read-only); these only add a table an older build never
+/// reads, so going back to an older binary keeps working and the table waits, untouched, for the
+/// newer one. Only `CREATE ... IF NOT EXISTS` belongs here: nothing that changes an existing
+/// table or what an older build reads.
+const ADDITIVE: &[&str] = &[include_str!("sql/additive_gate_log.sql")];
+
 // CURRENT_VERSION must name the newest migration.
 const _: () = assert!(MIGRATIONS[MIGRATIONS.len() - 1].0 == CURRENT_VERSION);
 
@@ -41,6 +49,7 @@ pub fn migrate(conn: &mut Connection, db_path: &Path) -> Result<usize> {
         .filter(|(v, _)| !applied.contains(v))
         .collect();
     if todo.is_empty() {
+        additive(conn);
         return Ok(0);
     }
     if !applied.is_empty() {
@@ -61,5 +70,32 @@ pub fn migrate(conn: &mut Connection, db_path: &Path) -> Result<usize> {
         )?;
         tx.commit()?;
     }
+    additive(conn);
     Ok(todo.len())
+}
+
+/// The additive tables never stop a database from opening (on a full disk, say): what needs
+/// one finds it missing and says so (the read log: `alice doctor`). The next open tries again.
+fn additive(conn: &Connection) {
+    for sql in ADDITIVE {
+        if let Err(e) = conn.execute_batch(sql) {
+            tracing::warn!(error = %e, "an additive table could not be made; it is tried again at the next open");
+        }
+    }
+    // A gate_log made by a test build of read guard A1 before `reads` (never released) gets
+    // the column; no older build reads the table.
+    let lacks_reads = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gate_log')
+               AND NOT EXISTS (SELECT 1 FROM pragma_table_info('gate_log') WHERE name = 'reads')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    if lacks_reads
+        && let Err(e) =
+            conn.execute_batch("ALTER TABLE gate_log ADD COLUMN reads INTEGER NOT NULL DEFAULT 1")
+    {
+        tracing::warn!(error = %e, "gate_log.reads could not be added; it is tried again at the next open");
+    }
 }

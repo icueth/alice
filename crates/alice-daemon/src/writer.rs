@@ -384,6 +384,13 @@ pub enum WriteOp {
         table: String,
         pages: i64,
     },
+    /// Rows of the read log (`gate_log`, read guard A1); answers `Done`.
+    GateLog(Vec<crate::gate::GateRow>),
+    /// Delete up to `limit` read-log rows older than `before`; answers `Count`.
+    PruneGateLog {
+        before: String,
+        limit: usize,
+    },
     /// Delete up to `limit` events older than `before`; answers `Count`.
     PruneEvents {
         before: String,
@@ -2251,6 +2258,13 @@ fn apply(
         WriteOp::PruneEvents { before, limit } => {
             WriteOutcome::Count(maintenance::prune_events(conn, &before, limit)?)
         }
+        WriteOp::GateLog(rows) => {
+            crate::gate::insert_rows(conn, &rows)?;
+            WriteOutcome::Done
+        }
+        WriteOp::PruneGateLog { before, limit } => {
+            WriteOutcome::Count(crate::gate::prune(conn, &before, limit)?)
+        }
         WriteOp::PruneJudgeCache {
             before,
             keep,
@@ -2781,6 +2795,7 @@ fn run_batch(
         for job in batch {
             let sp = tx.savepoint()?;
             let streamed = st.stream.len();
+            let log_op = is_read_log_op(&job.op);
             match apply(&sp, job.op, job.progress, st) {
                 Ok(Applied::Done(outcome)) => {
                     sp.commit()?;
@@ -2797,7 +2812,9 @@ fn run_batch(
                 Err(e) => {
                     drop(sp); // rolls back this job only
                     st.stream.truncate(streamed); // and its items
-                    let e = match fatal_reason(&e) {
+                    // The read log's own failure (a full disk, say) is counted by the log and
+                    // never turns the memories' writes off.
+                    let e = match fatal_reason(&e).filter(|_| !log_op) {
                         Some(reason) => {
                             tracing::error!(%reason, error = %e, "writer entering read-only mode");
                             ro.set(reason.clone());
@@ -2818,6 +2835,14 @@ fn run_batch(
         carry,
         commit,
     }
+}
+
+/// Rounds a read-log job may be held back for other writes before it runs anyway.
+const LOG_DEFERRALS: usize = 16;
+
+/// A write of the read log (read guard A1): its failure is the log's alone.
+fn is_read_log_op(op: &WriteOp) -> bool {
+    matches!(op, WriteOp::GateLog(_) | WriteOp::PruneGateLog { .. })
 }
 
 fn ends_batch(batch: &[Job]) -> bool {
@@ -2931,6 +2956,9 @@ fn spawn_writer_inner(
             // The last batch held only jobs that came in during an ingest, ahead of its next slice.
             let mut queued_ran_last = false;
             let mut wal = WalKeeper::new(&conn, wal_policy);
+            // Read-log jobs held back while other writes wait, and for how many rounds.
+            let mut held_logs: Vec<Job> = Vec::new();
+            let mut held_rounds = 0usize;
             loop {
                 let mut batch: Vec<Job> = carry.drain(..).collect();
                 if !stopping {
@@ -2974,60 +3002,86 @@ fn spawn_writer_inner(
                 if batch.is_empty() {
                     break;
                 }
-                st.inserted = false;
-                st.chunk_budget = INGEST_SLICE;
-                st.byte_budget = INGEST_SLICE_BYTES;
-                let out = run_batch(&mut conn, batch, &mut st, &ro);
-                #[cfg(test)]
+                // The read log's rows (read guard A1) commit in a transaction of their own,
+                // after the rest: a full disk that fails them (SQLite then rolls back the whole
+                // transaction) never takes a memory's write down with it.
+                let (logs, batch): (Vec<Job>, Vec<Job>) =
+                    batch.into_iter().partition(|j| is_read_log_op(&j.op));
+                // They are the lowest priority: while another write waits they wait too (at
+                // most LOG_DEFERRALS rounds), so the log never delays a memory's write or the
+                // access counts of a read (T-4 a2).
+                held_logs.extend(logs);
+                let logs = if !stopping
+                    && !rx.is_empty()
+                    && held_rounds < LOG_DEFERRALS
+                    && !held_logs.is_empty()
                 {
-                    let applied = std::mem::take(&mut st.applied);
-                    if out.commit.is_ok()
-                        && !applied.is_empty()
-                        && let Some(log) = &st.commit_log
+                    held_rounds += 1;
+                    Vec::new()
+                } else {
+                    held_rounds = 0;
+                    std::mem::take(&mut held_logs)
+                };
+                for (group, only_log) in [(batch, false), (logs, true)] {
+                    if group.is_empty() {
+                        continue;
+                    }
+                    st.inserted = false;
+                    st.chunk_budget = INGEST_SLICE;
+                    st.byte_budget = INGEST_SLICE_BYTES;
+                    let out = run_batch(&mut conn, group, &mut st, &ro);
+                    #[cfg(test)]
                     {
-                        log.lock().push(applied);
-                    }
-                }
-                match out.commit {
-                    Ok(()) => {
-                        // Wake before replying: once a caller has its reply, the wake for its
-                        // text has been sent (tests on Windows saw it arrive after the reply).
-                        if st.inserted {
-                            let _ = wake_worker.try_send(());
-                        }
-                        // Broadcast before replying too, so a caller that has its reply finds
-                        // the change already sent to every subscriber. No subscriber is fine.
-                        for item in st.stream.drain(..) {
-                            let _ = broadcaster.send(item);
-                        }
-                        for (reply, r) in out.replies {
-                            if let Some(reply) = reply {
-                                let _ = reply.send(r);
-                            }
-                        }
-                        carry.extend(out.carry);
-                    }
-                    Err(e) => {
-                        // A matcher loaded inside the rolled-back transaction may name entities
-                        // that were never committed; nothing it recorded happened.
-                        st.matcher = None;
-                        st.stream.clear();
-                        let fatal = is_fatal(&e);
-                        if let Some(reason) = &fatal {
-                            tracing::error!(%reason, error = %e, "writer entering read-only mode");
-                            ro.set(reason.clone());
-                        }
-                        let replies = out.replies.into_iter().map(|(reply, _)| reply);
-                        for reply in replies
-                            .chain(out.carry.into_iter().map(|j| j.reply))
-                            .flatten()
+                        let applied = std::mem::take(&mut st.applied);
+                        if out.commit.is_ok()
+                            && !applied.is_empty()
+                            && let Some(log) = &st.commit_log
                         {
-                            let _ = reply.send(Err(match &fatal {
-                                Some(reason) => AliceError::ReadOnly(reason.clone()),
-                                None => {
-                                    AliceError::Other(format!("write failed: {e}; retry shortly"))
+                            log.lock().push(applied);
+                        }
+                    }
+                    match out.commit {
+                        Ok(()) => {
+                            // Wake before replying: once a caller has its reply, the wake for its
+                            // text has been sent (tests on Windows saw it arrive after the reply).
+                            if st.inserted {
+                                let _ = wake_worker.try_send(());
+                            }
+                            // Broadcast before replying too, so a caller that has its reply finds
+                            // the change already sent to every subscriber. No subscriber is fine.
+                            for item in st.stream.drain(..) {
+                                let _ = broadcaster.send(item);
+                            }
+                            for (reply, r) in out.replies {
+                                if let Some(reply) = reply {
+                                    let _ = reply.send(r);
                                 }
-                            }));
+                            }
+                            carry.extend(out.carry);
+                        }
+                        Err(e) => {
+                            // A matcher loaded inside the rolled-back transaction may name entities
+                            // that were never committed; nothing it recorded happened.
+                            st.matcher = None;
+                            st.stream.clear();
+                            // A commit of read-log rows alone that fails is the log's alone too.
+                            let fatal = is_fatal(&e).filter(|_| !only_log);
+                            if let Some(reason) = &fatal {
+                                tracing::error!(%reason, error = %e, "writer entering read-only mode");
+                                ro.set(reason.clone());
+                            }
+                            let replies = out.replies.into_iter().map(|(reply, _)| reply);
+                            for reply in replies
+                                .chain(out.carry.into_iter().map(|j| j.reply))
+                                .flatten()
+                            {
+                                let _ = reply.send(Err(match &fatal {
+                                    Some(reason) => AliceError::ReadOnly(reason.clone()),
+                                    None => {
+                                        AliceError::Other(format!("write failed: {e}; retry shortly"))
+                                    }
+                                }));
+                            }
                         }
                     }
                 }
@@ -4442,6 +4496,100 @@ mod tests {
         let second = f.h.submit_blocking(remember("also refused")).unwrap_err();
         assert!(matches!(second, AliceError::ReadOnly(_)), "{second}");
         let _ = Kind::Note;
+    }
+
+    /// Read guard A1 (review T-5): a read-log write that finds the disk full fails alone; the
+    /// writer stays writable for the memories (no read-only mode), and so for a prune.
+    #[test]
+    fn a_full_disk_on_the_read_log_never_makes_the_writer_read_only() {
+        let d = tempfile::tempdir().unwrap();
+        let conn = open(d.path());
+        let pages: i64 = conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap();
+        // The database may not grow: the next page it needs is a full disk (SQLITE_FULL).
+        conn.execute_batch(&format!("PRAGMA max_page_count = {pages}"))
+            .unwrap();
+        let f = start(d, conn);
+        let rows: Vec<crate::gate::GateRow> = (0..2_000)
+            .map(|i| crate::gate::GateRow {
+                at: "2026-11-30T00:00:00.000Z".into(),
+                channel: "mcp".into(),
+                client: Some("x".repeat(60)),
+                cli: None,
+                provider: None,
+                session: Some(format!("s{i}")),
+                pane: None,
+                path: "P3".into(),
+                chat_project: Some("app".into()),
+                item_id: Some(format!("M{i:024}")),
+                item_project: Some("app".into()),
+                item_project_id: None,
+                outcome: "full".into(),
+                category: None,
+                bytes: 1,
+                reads: 1,
+            })
+            .collect();
+        // SQLite rolls the transaction back on a full disk: the write fails, as a retry.
+        let e = f.h.submit_blocking(WriteOp::GateLog(rows)).unwrap_err();
+        assert!(!matches!(e, AliceError::ReadOnly(_)), "{e:?}");
+        assert_eq!(f.h.read_only.reason(), None, "the memories stay writable");
+        f.h.submit_blocking(WriteOp::PruneGateLog {
+            before: "2027-01-01T00:00:00.000Z".into(),
+            limit: 10,
+        })
+        .unwrap();
+        assert_eq!(f.h.read_only.reason(), None);
+        // The memories' own write that finds the disk full still turns read-only, as before.
+        let e =
+            f.h.submit_blocking(remember(&"a long memory ".repeat(2_000)));
+        if e.is_err() {
+            assert!(f.h.read_only.reason().is_some(), "{e:?}");
+        }
+    }
+
+    /// Read guard A1 (T-4 a2, c1): read-log jobs wait while other writes wait, but never for
+    /// ever: under a queue that never empties they still run, and every write is answered.
+    #[test]
+    fn read_log_jobs_yield_to_other_writes_and_still_run() {
+        let f = fixture();
+        let row = |i: usize| crate::gate::GateRow {
+            at: "2026-11-30T00:00:00.000Z".into(),
+            channel: "mcp".into(),
+            client: None,
+            cli: None,
+            provider: None,
+            session: None,
+            pane: None,
+            path: "P6".into(),
+            chat_project: None,
+            item_id: Some(format!("M{i}")),
+            item_project: None,
+            item_project_id: None,
+            outcome: "full".into(),
+            category: None,
+            bytes: 1,
+            reads: 1,
+        };
+        let h = f.h.clone();
+        let busy = std::thread::spawn(move || {
+            for _ in 0..20_000 {
+                h.send_nowait(WriteOp::TouchAccess(vec![1]));
+            }
+        });
+        let logs: Vec<_> = (0..20)
+            .map(|i| {
+                let h = f.h.clone();
+                std::thread::spawn(move || h.submit_blocking(WriteOp::GateLog(vec![row(i)])))
+            })
+            .collect();
+        for l in logs {
+            l.join().unwrap().unwrap();
+        }
+        busy.join().unwrap();
+        f.h.submit_blocking(WriteOp::TouchAccess(vec![1])).unwrap();
+        assert_eq!(f.read::<i64>("SELECT count(*) FROM gate_log", []), 20);
     }
 
     /// Whatever a caller hands `RecordEvent`, the history and the stream get it redacted.

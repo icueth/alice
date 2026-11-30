@@ -54,6 +54,9 @@ enum Command {
     },
     /// Counts, review backlog and judge costs.
     Stats,
+    /// The read guard: what reads gave agents' chats (`gate log`).
+    #[command(subcommand)]
+    Gate(cmd::GateCmd),
     /// Backups of the database (`now` makes one; `list` shows them).
     #[command(subcommand)]
     Backup(cmd::BackupCmd),

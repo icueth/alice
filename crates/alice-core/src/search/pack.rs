@@ -138,16 +138,34 @@ fn fit_blocks(hits: &[Hit], budget: usize) -> (Vec<String>, usize) {
 /// The whole text, heading and notes included, stays within `max_tokens`, except that the best
 /// result is always shown (with its snippet) even when it alone is over a very small budget.
 pub fn pack_text(out: &SearchOutput, project: Option<&str>, max_tokens: usize) -> (String, usize) {
+    let p = pack_text_sized(out, project, max_tokens);
+    (p.text, p.omitted)
+}
+
+/// [`pack_text`]'s text, with what each part of it holds (for the read log).
+#[derive(Debug, Clone, Default)]
+pub struct PackedText {
+    pub text: String,
+    /// How many results did not fit.
+    pub omitted: usize,
+    /// The bytes of each shown result's block, in order.
+    pub blocks: Vec<usize>,
+    /// The bytes of each related memory's line; empty when the related list did not fit.
+    pub related: Vec<usize>,
+}
+
+/// [`pack_text`], saying what the text holds.
+pub fn pack_text_sized(out: &SearchOutput, project: Option<&str>, max_tokens: usize) -> PackedText {
     if out.hits.is_empty() {
         let p = project
             .map(|p| format!(" in {p} or elsewhere"))
             .unwrap_or_default();
-        return (
-            format!(
+        return PackedText {
+            text: format!(
                 "No memories matched{p}. Try other words, include_raw=true, or remember this once you learn it.\n"
             ),
-            0,
-        );
+            ..PackedText::default()
+        };
     }
     let heading = match project {
         Some(p) => format!("{} results (project {p}), best first:\n", out.hits.len()),
@@ -179,20 +197,25 @@ pub fn pack_text(out: &SearchOutput, project: Option<&str>, max_tokens: usize) -
     }
     let mut text = heading;
     text.push_str(&blocks.concat());
+    let mut related = Vec::new();
     if !out.related.is_empty() {
         let mut rel = String::from("related:\n");
+        let mut lines = Vec::new();
         for r in &out.related {
-            rel.push_str(&format!(
+            let line = format!(
                 "- {} ({}) {} [{}]{}\n",
                 r.id,
                 r.kind.as_str(),
                 r.title,
                 r.via,
                 auto_mark(r.origin.as_deref())
-            ));
+            );
+            lines.push(line.len());
+            rel.push_str(&line);
         }
         if used + estimate_tokens(&rel) <= budget {
             text.push_str(&rel);
+            related = lines;
         }
     }
     if out.raw_fallback {
@@ -201,7 +224,12 @@ pub fn pack_text(out: &SearchOutput, project: Option<&str>, max_tokens: usize) -
     if omitted > 0 {
         text.push_str(&omitted_note(omitted));
     }
-    (text, omitted)
+    PackedText {
+        text,
+        omitted,
+        blocks: blocks.iter().map(String::len).collect(),
+        related,
+    }
 }
 
 /// Structured output with the same budget rule: results that do not fit are omitted and

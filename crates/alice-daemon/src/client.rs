@@ -58,6 +58,8 @@ pub struct DaemonClient {
     recall_wait: Duration,
     /// The instance that proved the token; `is_live` checks the daemon is still that one.
     instance: String,
+    /// Who the reads are for (read guard A1): sent as headers with every call.
+    audience: Vec<(&'static str, String)>,
 }
 
 /// Never prints the token.
@@ -413,6 +415,7 @@ impl DaemonClient {
                 token,
                 recall_wait,
                 instance: info.instance,
+                audience: Vec::new(),
             })
     }
 
@@ -428,6 +431,7 @@ impl DaemonClient {
                 token,
                 recall_wait: crate::config::recall_wait_for(home),
                 instance: info.instance,
+                audience: Vec::new(),
             })
     }
 
@@ -517,6 +521,19 @@ impl DaemonClient {
         .await
     }
 
+    /// This client, declaring `aud` with every call (read guard A1).
+    pub fn with_audience(mut self, aud: &crate::gate::Audience) -> Self {
+        self.audience = aud.headers();
+        self
+    }
+
+    fn declare(&self, mut b: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        for (k, v) in &self.audience {
+            b = b.header(*k, v);
+        }
+        b
+    }
+
     async fn call<Req: Serialize + ?Sized, Resp: DeserializeOwned>(
         &self,
         path: &str,
@@ -524,8 +541,7 @@ impl DaemonClient {
         timeout: Duration,
     ) -> Result<Resp> {
         let resp = self
-            .http
-            .post(format!("{}{path}", self.base))
+            .declare(self.http.post(format!("{}{path}", self.base)))
             .bearer_auth(&self.token)
             .timeout(timeout)
             .json(req)
@@ -537,8 +553,7 @@ impl DaemonClient {
 
     async fn get_json<Resp: DeserializeOwned>(&self, path: &str) -> Result<Resp> {
         let resp = self
-            .http
-            .get(format!("{}{path}", self.base))
+            .declare(self.http.get(format!("{}{path}", self.base)))
             .bearer_auth(&self.token)
             .send()
             .await
@@ -680,6 +695,25 @@ impl DaemonClient {
     }
     pub async fn stats(&self) -> Result<Stats> {
         self.get_json("/api/v1/stats").await
+    }
+    /// The read log's rows (read guard A1), newest first.
+    pub async fn gate_log(
+        &self,
+        q: &crate::gate::GateLogQuery,
+    ) -> Result<Vec<crate::gate::GateRow>> {
+        let mut qs = url::form_urlencoded::Serializer::new(String::new());
+        for (key, value) in [
+            ("session", q.session.clone()),
+            ("since", q.since.clone()),
+            ("client", q.client.clone()),
+            ("limit", q.limit.map(|l| l.to_string())),
+        ] {
+            if let Some(v) = value {
+                qs.append_pair(key, &v);
+            }
+        }
+        self.get_json(&format!("/api/v1/gate/log?{}", qs.finish()))
+            .await
     }
     /// The capture switch, distillation and the sessions captured most recently.
     pub async fn capture_status(&self) -> Result<CaptureStatus> {
@@ -890,12 +924,11 @@ impl DaemonClient {
             }
         }
         let resp = self
-            .http
-            .get(format!(
+            .declare(self.http.get(format!(
                 "{}/api/v1/capture/briefing?{}",
                 self.base,
                 qs.finish()
-            ))
+            )))
             .bearer_auth(&self.token)
             .timeout(timeout)
             .send()

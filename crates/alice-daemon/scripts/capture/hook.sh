@@ -283,6 +283,22 @@ send_headers() {
   fi
 }
 
+# The read guard's audience lines for the briefing (a read): the channel, this script, and what
+# the launch declares in ALICE_AUDIENCE_CLI, _PROVIDER, _SESSION and _PANE. A value that is not a
+# short name (1-64 of A-Z a-z 0-9 . _ : # % + -) is left out; the server checks again.
+audience_headers() {
+  printf 'header = "X-Alice-Channel: hook"\n'
+  printf 'header = "X-Alice-Client: hook.sh"\n'
+  for a_pair in "Cli:${ALICE_AUDIENCE_CLI:-}" "Provider:${ALICE_AUDIENCE_PROVIDER:-}" \
+    "Session:${ALICE_AUDIENCE_SESSION:-}" "Pane:${ALICE_AUDIENCE_PANE:-}"; do
+    a_name=${a_pair%%:*}
+    a_val=${a_pair#*:}
+    case $a_val in '' | *[!A-Za-z0-9._:#%+-]*) continue ;; esac
+    [ "${#a_val}" -le 64 ] || continue
+    printf 'header = "X-Alice-%s: %s"\n' "$a_name" "$a_val"
+  done
+}
+
 # ---- The hook's input ----
 
 # The still-escaped JSON string value of key $1 in $input (empty when absent or not a string).
@@ -404,7 +420,7 @@ brief() {
   load_credentials || return 0
   project_hint "${2:-}"
   make_tmp || return 0
-  b_got=$(send_headers | curl -q -K - -sS --connect-timeout 1 --max-time 2 -o "$tmpd/briefing" \
+  b_got=$({ send_headers; audience_headers; } | curl -q -K - -sS --connect-timeout 1 --max-time 2 -o "$tmpd/briefing" \
     -w '%{http_code} %{content_type}' "$url/api/v1/capture/briefing$b_query" 2>/dev/null) || b_got=
   case $b_got in
     '200 text/plain'*) cat "$tmpd/briefing" 2>/dev/null ;;

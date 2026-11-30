@@ -779,6 +779,53 @@ pub fn distill_check(v: &crate::distill::DistillView, distilled_today: u64) -> C
     }
 }
 
+/// The read log (read guard A1): a warning when it is off (its table could not be made), paused
+/// (too little free disk) or rows were lost since the daemon started (a failed write, a full
+/// buffer). Answers are never held back for it. `None` while it is fine.
+pub fn gate_log_check(st: &crate::gate::GateLogStatus) -> Option<Check> {
+    let fix = "answers are not affected; free disk space and check `alice daemon logs`, or set gate.log = false";
+    if let Some(why) = &st.off {
+        return Some(check(
+            "read log",
+            CheckStatus::Warn,
+            format!("off: {why}"),
+            Some(fix),
+        ));
+    }
+    let lost = st.failed + st.dropped;
+    if !st.paused && lost == 0 && st.paused_rows == 0 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if st.paused {
+        parts.push(format!(
+            "paused: less than {:.1} GB of disk is free (it resumes by itself)",
+            crate::gate::MIN_FREE_BYTES as f64 / 1e9
+        ));
+    }
+    if st.paused_rows > 0 {
+        parts.push(format!("{} rows not recorded while paused", st.paused_rows));
+    }
+    if lost > 0 {
+        let mut p = format!(
+            "{lost} rows of what reads gave agents were not recorded since the daemon started"
+        );
+        if st.dropped > 0 {
+            p.push_str(&format!(" ({} over the buffer)", st.dropped));
+        }
+        if let Some(e) = &st.last_error {
+            p.push_str(&format!("; last error: {e}"));
+        }
+        parts.push(p);
+    }
+    Some(check(
+        "read log",
+        CheckStatus::Warn,
+        parts.join("; "),
+        Some(fix),
+    ))
+}
+
 /// Checks only the daemon can make (it alone opens the database).
 pub async fn daemon_checks(svc: &Service) -> alice_core::Result<Vec<Check>> {
     use CheckStatus::{Fail, Warn};
@@ -834,6 +881,9 @@ pub async fn daemon_checks(svc: &Service) -> alice_core::Result<Vec<Check>> {
         &view,
         svc.settings_handle().loosening_waiting(),
     ));
+    if let Some(c) = gate_log_check(&svc.gate_log_status()) {
+        out.push(c);
+    }
     if let Some(free) = free_disk_bytes(svc.home().root()) {
         let free = free as f64;
         let gb = free / 1e9;

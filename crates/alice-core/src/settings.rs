@@ -57,6 +57,12 @@ pub const NON_SETTING_ENV: &[&str] = &[
     // Server mode: extra `alice daemon run` arguments from the tenant's systemd file
     // (`--team-store` for the team store), expanded by the unit's ExecStart.
     "ALICE_DAEMON_ARGS",
+    // The read guard's audience, declared by whoever launches an agent (`alice mcp`, `alice
+    // hook` and the CLI send it to the daemon; `alice_daemon::gate`).
+    "ALICE_AUDIENCE_CLI",
+    "ALICE_AUDIENCE_PROVIDER",
+    "ALICE_AUDIENCE_SESSION",
+    "ALICE_AUDIENCE_PANE",
 ];
 
 /// The model the `local` embedding provider runs (`alice_embed::MODEL_ID`; `alice-core` does
@@ -297,6 +303,8 @@ pub struct Settings {
     pub maintenance: MaintenanceSettings,
     /// Importing from other memory systems.
     pub import: ImportSettings,
+    /// What reads into an agent's chat may carry, and the log of what they carried.
+    pub gate: GateSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
@@ -854,6 +862,45 @@ impl Default for MaintenanceSettings {
             idle_secs: 60,
             trash_days: 30,
             events_days: 365,
+        }
+    }
+}
+
+/// Which projects `recall` lists memories related through a shared entity from
+/// (`gate.related`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RelatedMode {
+    /// The current project and `global` (from `global`: also the result's own project); only
+    /// the named project when the caller names one. Memories related through a link are
+    /// always listed.
+    #[default]
+    Fenced,
+    /// Every project, as before the fence.
+    All,
+}
+
+/// The read guard (read guard A1). Not for a project's `.alice.toml`: an older Alice refuses a
+/// file with a section it does not know.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct GateSettings {
+    /// Where `recall` lists memories related through a shared entity from: `fenced` (the current
+    /// project and `global`, or the project the caller names) or `all` (every project).
+    pub related: RelatedMode,
+    /// Keep a log of what each read gave an agent's chat: ids, projects, sizes, never content
+    /// or queries (`alice gate log`).
+    pub log: bool,
+    /// Read log entries older than this many days are deleted (at least 1).
+    pub log_days: u32,
+}
+
+impl Default for GateSettings {
+    fn default() -> Self {
+        Self {
+            related: RelatedMode::Fenced,
+            log: true,
+            log_days: 30,
         }
     }
 }
@@ -1786,6 +1833,9 @@ impl Settings {
                 "must be at least 30 (undo needs the history)",
             ));
         }
+        if self.gate.log_days < 1 {
+            e.push(err("gate.log_days", "must be at least 1"));
+        }
         e
     }
 }
@@ -2223,6 +2273,14 @@ pub fn loosened_protections(old: &Settings, new: &Settings) -> Vec<String> {
             "maintenance.events_days",
             new.maintenance.events_days < old.maintenance.events_days,
         ),
+        // The read guard: related memories from every project again, the read log off or
+        // kept for less time.
+        (
+            "gate.related",
+            old.gate.related == RelatedMode::Fenced && new.gate.related == RelatedMode::All,
+        ),
+        ("gate.log", old.gate.log && !new.gate.log),
+        ("gate.log_days", new.gate.log_days < old.gate.log_days),
         (
             "storage.raw_retention",
             match (old.storage.raw_retention, new.storage.raw_retention) {
@@ -4439,6 +4497,12 @@ mod tests {
                 "maintenance.events_days",
                 Box::new(|s| s.maintenance.events_days = 36),
             ),
+            (
+                "gate.related",
+                Box::new(|s| s.gate.related = RelatedMode::All),
+            ),
+            ("gate.log", Box::new(|s| s.gate.log = false)),
+            ("gate.log_days", Box::new(|s| s.gate.log_days = 7)),
             (
                 "storage.raw_retention",
                 Box::new(|s| s.storage.raw_retention = Retention::Age(Duration::from_secs(86_400))),

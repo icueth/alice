@@ -5,6 +5,7 @@
 
 use crate::client::{DaemonClient, Launcher, Unavailable, WRITE_WAIT, remember_via};
 use crate::compat::{CompatCall, CompatResult, OFF_MESSAGE, UNREACHABLE_MESSAGE, is_compat_name};
+use crate::gate::{Audience, Channel};
 use crate::paths::AliceHome;
 use crate::service::Service;
 use alice_core::api::*;
@@ -112,6 +113,8 @@ pub struct RemoteBackend {
     switches: parking_lot::Mutex<Option<(std::time::Instant, Switches)>>,
     /// How long that answer is trusted.
     admin_ttl: Duration,
+    /// What this process's environment declares about who reads (read guard A1).
+    audience: Audience,
 }
 
 impl RemoteBackend {
@@ -123,6 +126,7 @@ impl RemoteBackend {
             client: tokio::sync::Mutex::new(None),
             switches: parking_lot::Mutex::new(None),
             admin_ttl: ADMIN_SWITCH_TTL,
+            audience: Audience::from_env(Channel::Mcp, ""),
         }
     }
 
@@ -176,6 +180,11 @@ impl RemoteBackend {
     /// the proof ping, which touches no database, so a restarted daemon is found again.
     async fn client(&self, wait: Duration) -> AliceResult<DaemonClient> {
         Ok(self.try_client(wait).await?)
+    }
+
+    /// [`client`](Self::client) for a read on behalf of `aud` (its headers go with each call).
+    async fn client_for(&self, aud: &Audience) -> AliceResult<DaemonClient> {
+        Ok(self.client(READ_WAIT).await?.with_audience(aud))
     }
 
     /// `client`, with why there is no daemon (a queued write's reply says it).
@@ -256,16 +265,16 @@ impl Backend {
         }
     }
     /// One `mempalace_*` call, answered by the daemon's compatibility layer.
-    async fn compat_call(&self, call: CompatCall) -> AliceResult<CompatResult> {
+    async fn compat_call(&self, call: CompatCall, aud: &Audience) -> AliceResult<CompatResult> {
         match self {
-            Backend::Local(s) => s.compat_call(call).await,
-            Backend::Remote(b) => b.client(READ_WAIT).await?.compat_call(&call).await,
+            Backend::Local(s) => s.compat_call_for(call, aud).await,
+            Backend::Remote(b) => b.client_for(aud).await?.compat_call(&call).await,
         }
     }
-    async fn reviews(&self, q: ReviewQuery) -> AliceResult<Vec<ReviewItem>> {
+    async fn reviews(&self, q: ReviewQuery, aud: &Audience) -> AliceResult<Vec<ReviewItem>> {
         match self {
-            Backend::Local(s) => s.reviews(q).await,
-            Backend::Remote(b) => b.client(READ_WAIT).await?.reviews(&q).await,
+            Backend::Local(s) => s.reviews_for(q, aud).await,
+            Backend::Remote(b) => b.client_for(aud).await?.reviews(&q).await,
         }
     }
     async fn resolve_review(&self, r: ResolveRequest) -> AliceResult<ResolveResponse> {
@@ -280,16 +289,16 @@ impl Backend {
             Backend::Remote(b) => b.client(READ_WAIT).await?.merge(&r).await,
         }
     }
-    async fn stats(&self) -> AliceResult<Stats> {
+    async fn stats(&self, aud: &Audience) -> AliceResult<Stats> {
         match self {
-            Backend::Local(s) => s.stats().await,
-            Backend::Remote(b) => b.client(READ_WAIT).await?.stats().await,
+            Backend::Local(s) => s.stats_for(aud).await,
+            Backend::Remote(b) => b.client_for(aud).await?.stats().await,
         }
     }
-    async fn recall(&self, r: RecallRequest) -> AliceResult<RecallResponse> {
+    async fn recall(&self, r: RecallRequest, aud: &Audience) -> AliceResult<RecallResponse> {
         match self {
-            Backend::Local(s) => s.recall(r).await,
-            Backend::Remote(b) => b.client(READ_WAIT).await?.recall(&r).await,
+            Backend::Local(s) => s.recall_for(r, aud).await,
+            Backend::Remote(b) => b.client_for(aud).await?.recall(&r).await,
         }
     }
     /// Never fails because the daemon is down or read-only: the write is spooled instead.
@@ -299,28 +308,28 @@ impl Backend {
             Backend::Remote(b) => remember_via(&b.home, b.try_client(WRITE_WAIT).await, r).await,
         }
     }
-    async fn context(&self, r: ContextRequest) -> AliceResult<ContextResponse> {
+    async fn context(&self, r: ContextRequest, aud: &Audience) -> AliceResult<ContextResponse> {
         match self {
-            Backend::Local(s) => s.context(r).await,
-            Backend::Remote(b) => b.client(READ_WAIT).await?.context(&r).await,
+            Backend::Local(s) => s.context_for(r, aud).await,
+            Backend::Remote(b) => b.client_for(aud).await?.context(&r).await,
         }
     }
-    async fn get(&self, r: GetRequest) -> AliceResult<GetResponse> {
+    async fn get(&self, r: GetRequest, aud: &Audience) -> AliceResult<GetResponse> {
         match self {
-            Backend::Local(s) => s.get(r).await,
-            Backend::Remote(b) => b.client(READ_WAIT).await?.get(&r).await,
+            Backend::Local(s) => s.get_for(r, aud).await,
+            Backend::Remote(b) => b.client_for(aud).await?.get(&r).await,
         }
     }
-    async fn update(&self, r: UpdateRequest) -> AliceResult<MemoryFull> {
+    async fn update(&self, r: UpdateRequest, aud: &Audience) -> AliceResult<MemoryFull> {
         match self {
-            Backend::Local(s) => s.update(r).await,
-            Backend::Remote(b) => b.client(READ_WAIT).await?.update(&r).await,
+            Backend::Local(s) => s.update_for(r, aud).await,
+            Backend::Remote(b) => b.client_for(aud).await?.update(&r).await,
         }
     }
-    async fn facts(&self, r: FactsRequest) -> AliceResult<FactsResponse> {
+    async fn facts(&self, r: FactsRequest, aud: &Audience) -> AliceResult<FactsResponse> {
         match self {
-            Backend::Local(s) => s.facts(r).await,
-            Backend::Remote(b) => b.client(READ_WAIT).await?.facts(&r).await,
+            Backend::Local(s) => s.facts_for(r, aud).await,
+            Backend::Remote(b) => b.client_for(aud).await?.facts(&r).await,
         }
     }
     async fn assert_fact(
@@ -630,7 +639,8 @@ impl AliceMcp {
             agent: Self::agent(ctx),
             project_hint,
         };
-        match self.backend.compat_call(call).await {
+        let aud = self.audience(ctx, Channel::Mcp);
+        match self.backend.compat_call(call, &aud).await {
             Ok(r) => text(serde_json::to_string(&r.value).unwrap_or_default()),
             Err(e) => tool_err(e),
         }
@@ -645,6 +655,20 @@ impl AliceMcp {
             ctx.peer.peer_info().map(|i| i.client_info.name.clone())
         };
         name.filter(|n| !n.trim().is_empty())
+    }
+
+    /// Who this request is for (read guard A1): over HTTP, what the request's headers declare;
+    /// on stdio, what `alice mcp`'s environment declares; and the client's own name.
+    fn audience(&self, ctx: &RequestContext<RoleServer>, channel: Channel) -> Audience {
+        let base = match &self.backend {
+            Backend::Local(_) => ctx
+                .extensions
+                .get::<axum::http::request::Parts>()
+                .map(|p| Audience::from_headers(&p.headers))
+                .unwrap_or_default(),
+            Backend::Remote(b) => b.audience.clone(),
+        };
+        base.on(channel).with_client(Self::agent(ctx).as_deref())
     }
 
     /// Who an MCP write is recorded as: always the session's client (an `author` in the
@@ -668,7 +692,8 @@ impl AliceMcp {
     ) -> Result<CallToolResult, McpError> {
         (req.project_hint, req.cwd) = self.hint_and_cwd(&ctx).await?;
         let format = req.format;
-        Ok(match self.backend.recall(req).await {
+        let aud = self.audience(&ctx, Channel::Mcp);
+        Ok(match self.backend.recall(req, &aud).await {
             Ok(r) if format == OutputFormat::Json => json(&r),
             Ok(r) => text(r.text.unwrap_or_default()),
             Err(e) => tool_err(e),
@@ -712,7 +737,8 @@ impl AliceMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         (req.project_hint, req.cwd) = self.hint_and_cwd(&ctx).await?;
-        Ok(match self.backend.context(req).await {
+        let aud = self.audience(&ctx, Channel::Mcp);
+        Ok(match self.backend.context(req, &aud).await {
             Ok(r) => text(r.text),
             Err(e) => tool_err(e),
         })
@@ -725,8 +751,10 @@ impl AliceMcp {
     async fn get_memory(
         &self,
         Parameters(req): Parameters<GetRequest>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        Ok(match self.backend.get(req).await {
+        let aud = self.audience(&ctx, Channel::Mcp);
+        Ok(match self.backend.get(req, &aud).await {
             Ok(r) => json(&r),
             Err(e) => tool_err(e),
         })
@@ -748,7 +776,8 @@ impl AliceMcp {
         }
         // The change is the client's: history records it as `agent:<client name>`.
         req.author.agent = Some(Self::author(&ctx));
-        Ok(match self.backend.update(req).await {
+        let aud = self.audience(&ctx, Channel::Mcp);
+        Ok(match self.backend.update(req, &aud).await {
             Ok(r) => json(&r),
             Err(e) => tool_err(e),
         })
@@ -761,8 +790,10 @@ impl AliceMcp {
     async fn query_facts(
         &self,
         Parameters(req): Parameters<FactsRequest>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        Ok(match self.backend.facts(req).await {
+        let aud = self.audience(&ctx, Channel::Mcp);
+        Ok(match self.backend.facts(req, &aud).await {
             Ok(r) => text(r.text),
             Err(e) => tool_err(e),
         })
@@ -812,8 +843,10 @@ impl AliceMcp {
     async fn review_list(
         &self,
         Parameters(q): Parameters<ReviewQuery>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        Ok(match self.backend.reviews(q).await {
+        let aud = self.audience(&ctx, Channel::Mcp);
+        Ok(match self.backend.reviews(q, &aud).await {
             Ok(r) => json(&r),
             Err(e) => tool_err(e),
         })
@@ -877,8 +910,13 @@ impl AliceMcp {
         description = "Memory counts, review backlog, judge backlog and costs.",
         annotations(read_only_hint = true)
     )]
-    async fn stats(&self, Parameters(_): Parameters<NoArgs>) -> Result<CallToolResult, McpError> {
-        Ok(match self.backend.stats().await {
+    async fn stats(
+        &self,
+        Parameters(_): Parameters<NoArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let aud = self.audience(&ctx, Channel::Mcp);
+        Ok(match self.backend.stats(&aud).await {
             Ok(r) => json(&r),
             Err(e) => tool_err(e),
         })
@@ -1022,25 +1060,32 @@ impl ServerHandler for AliceMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
         let uri = request.uri.clone();
+        let aud = self.audience(&ctx, Channel::Resource);
         let body = if uri == "memory://context" {
             let (project_hint, cwd) = self.hint_and_cwd(&ctx).await?;
             let r = self
                 .backend
-                .context(ContextRequest {
-                    cwd,
-                    project_hint,
-                    ..Default::default()
-                })
+                .context(
+                    ContextRequest {
+                        cwd,
+                        project_hint,
+                        ..Default::default()
+                    },
+                    &aud,
+                )
                 .await
                 .map_err(resource_err)?;
             r.text
         } else if let Some(id) = uri.strip_prefix("memory://m/") {
             let r = self
                 .backend
-                .get(GetRequest {
-                    ids: vec![id.to_string()],
-                    include_provenance: true,
-                })
+                .get(
+                    GetRequest {
+                        ids: vec![id.to_string()],
+                        include_provenance: true,
+                    },
+                    &aud,
+                )
                 .await
                 .map_err(resource_err)?;
             if r.memories.is_empty() {
@@ -1100,6 +1145,55 @@ mod tests {
     use rmcp::transport::streamable_http_client::{
         StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
     };
+
+    /// Read guard A1: every registered tool and resource says what it gives a chat
+    /// (`gate::MCP_TOOLS`, `gate::MCP_RESOURCES`); a new one fails here until it is mapped,
+    /// and a mapped one that is gone fails too.
+    #[test]
+    fn every_tool_and_resource_has_a_read_log_mapping() {
+        use crate::gate::{MCP_RESOURCES, MCP_TOOLS};
+        let mapped: std::collections::BTreeSet<&str> = MCP_TOOLS.iter().map(|(n, _)| *n).collect();
+        let registered: std::collections::BTreeSet<String> = (AliceMcp::tool_router()
+            + AliceMcp::admin_tool_router())
+        .list_all()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+        for name in &registered {
+            assert!(
+                mapped.contains(name.as_str()),
+                "MCP tool `{name}` has no entry in gate::MCP_TOOLS: say which path (P1-P10) it gives a chat, or None"
+            );
+        }
+        for name in &mapped {
+            assert!(
+                registered.contains(*name),
+                "gate::MCP_TOOLS names `{name}`, no such tool"
+            );
+        }
+        // The mempalace_* tools are all P10 (`Service::compat_call_for`).
+        for t in crate::compat_schema::tools() {
+            assert!(is_compat_name(&t.name), "{}", t.name);
+        }
+        // Every resource URI the server answers is mapped (P11 channel).
+        let src = include_str!("mcp.rs");
+        let src = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let mut uris = std::collections::BTreeSet::new();
+        for part in src.split("\"memory://").skip(1) {
+            let uri = format!("memory://{}", part.split('"').next().unwrap());
+            uris.insert(uri);
+        }
+        assert!(
+            uris.contains("memory://context") && uris.contains("memory://m/"),
+            "{uris:?}"
+        );
+        for uri in &uris {
+            assert!(
+                MCP_RESOURCES.iter().any(|(u, _)| u == uri),
+                "resource `{uri}` has no entry in gate::MCP_RESOURCES"
+            );
+        }
+    }
 
     /// Review finding m-3: over Streamable HTTP too, a read-only database queues `remember`
     /// in the spool (as the JSON API and the stdio shim do), and the reply says why.

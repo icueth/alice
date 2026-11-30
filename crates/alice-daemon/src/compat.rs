@@ -316,6 +316,17 @@ fn round(x: f64, places: i32) -> f64 {
 // -------------------------------------------------------------------------------------- tools
 
 impl Service {
+    /// [`compat_call`](Self::compat_call) for `aud`, recorded in the read log (P10).
+    pub async fn compat_call_for(
+        &self,
+        call: CompatCall,
+        aud: &crate::gate::Audience,
+    ) -> Result<CompatResult> {
+        let out = self.compat_call(call).await?;
+        self.record_json(aud, None, crate::gate::Path::P10, &out.value);
+        Ok(out)
+    }
+
     /// Answers one `mempalace_*` call. Never an `Err`: a failure is `{"error": "..."}`.
     pub async fn compat_call(&self, call: CompatCall) -> Result<CompatResult> {
         let _busy = self.activity().enter();

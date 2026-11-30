@@ -93,12 +93,19 @@ pub struct SearchParams {
     pub fusion: Fusion,
     /// Which candidate lists to use (evaluation only).
     pub lists: Lists,
+    /// Which projects memories related through a shared entity may come from (default: all).
+    pub related_fence: RelatedFence,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct SearchOutput {
     pub hits: Vec<Hit>,
     pub related: Vec<RelatedRef>,
+    /// The project id of each of `related`.
+    pub related_projects: Vec<String>,
+    /// `(id, project id)` of the related memories the unfenced list showed and the fence left
+    /// out (empty with [`RelatedFence::All`]).
+    pub related_dropped: Vec<(String, String)>,
     pub raw_fallback: bool,
     /// Sequence numbers of returned memories (for access counting), in hit order.
     pub memory_seqs: Vec<i64>,
@@ -745,10 +752,12 @@ pub fn run_with_chunk_reads(
             }
         })
         .collect();
-    let related = related_for(conn, &memory_ids)?;
+    let related = related_for(conn, &memory_ids, &p.related_fence)?;
     Ok(SearchOutput {
         hits,
-        related,
+        related: related.refs,
+        related_projects: related.projects,
+        related_dropped: related.dropped,
         raw_fallback,
         memory_seqs,
         memory_importance,
@@ -932,54 +941,240 @@ fn project_slugs(conn: &Connection) -> Result<HashMap<String, String>> {
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
-/// `(id, kind, title, via, origin)` of a related memory.
-type RelatedRow = (String, String, String, String, String);
+/// `(id, kind, title, via, origin, project id, source)` of a related memory; `source` is the
+/// index (in the results) of the result it was found from.
+type RelatedRow = (String, String, String, String, String, String, usize);
 
 fn related_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RelatedRow> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        0,
+    ))
+}
+
+/// Which projects a memory related through a shared entity may come from (read guard A1,
+/// design §2.9). Memories related through a link (supersedes, contradicts, ...) are never
+/// fenced: a link is a relation someone made on purpose.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RelatedFence {
+    /// Every project, as before the fence (`gate.related = "all"`).
+    #[default]
+    All,
+    /// Only these project ids; with `source_project`, also the project of the result the
+    /// memory is related to (a recall asked from `global`).
+    Projects {
+        ids: Vec<String>,
+        source_project: bool,
+    },
+}
+
+impl RelatedFence {
+    /// The fence for a recall: `explicit` is the project the caller named (`project` param),
+    /// `current` the project the recall resolved to (the one it boosts; `None` for a project
+    /// that is not stored). Allowed: the named project only; else the current one and
+    /// `global`, and when the current one is `global`, the result's own project too.
+    pub fn for_recall(explicit: Option<&str>, current: Option<&str>) -> Self {
+        if let Some(p) = explicit {
+            return Self::Projects {
+                ids: vec![p.to_string()],
+                source_project: false,
+            };
+        }
+        let mut ids = vec![GLOBAL_ID.to_string()];
+        let in_global = match current {
+            Some(c) if c != GLOBAL_ID => {
+                ids.push(c.to_string());
+                false
+            }
+            Some(_) => true,
+            // A project never written to has no memories of its own: only `global` is near.
+            None => false,
+        };
+        Self::Projects {
+            ids,
+            source_project: in_global,
+        }
+    }
+}
+
+/// What [`related_for`] found.
+#[derive(Debug, Clone, Default)]
+pub struct Related {
+    /// Shown, in order (at most five).
+    pub refs: Vec<RelatedRef>,
+    /// The project id of each of `refs`.
+    pub projects: Vec<String>,
+    /// `(id, project id)` of the memories the unfenced list showed and the fence left out.
+    pub dropped: Vec<(String, String)>,
 }
 
 /// Up to five memories one hop from the top three results, through links or shared entities.
 /// Results themselves, trashed memories and distilled ones the judge has not finished (SP2 spec
 /// §6.6) are left out.
-pub fn related_for(conn: &Connection, ids: &[String]) -> Result<Vec<RelatedRef>> {
+///
+/// With a fence (read guard A1, design §2.9), memories related through a shared entity come
+/// only from the projects it allows. The list is the unfenced one (the list of before the
+/// fence, [`RelatedFence::All`]) with its entity rows of other projects taken out, in its order;
+/// the places they leave are filled from the fenced search, whose filter is in the query
+/// before its row limit. So every link and every allowed memory the unfenced list showed is
+/// still shown, and the rows taken out are [`Related::dropped`].
+pub fn related_for(conn: &Connection, ids: &[String], fence: &RelatedFence) -> Result<Related> {
+    let unfenced = related_rows(conn, ids, &RelatedFence::All, true)?;
+    let mut out = Related::default();
+    let shown = match fence {
+        RelatedFence::All => unfenced,
+        RelatedFence::Projects {
+            ids: allowed,
+            source_project,
+        } => {
+            // From `global`, an entity row of another project is related to a result of its
+            // own project when it shares an entity with one, whichever result it was first
+            // found from (T-4 a4: a row found through the first result and also related to
+            // the second, of its own project).
+            let mut own: HashSet<String> = HashSet::new();
+            if *source_project {
+                for r in &unfenced {
+                    if r.3.starts_with("entity:")
+                        && !allowed.contains(&r.5)
+                        && shares_entity_with_own_result(conn, ids, &r.0, &r.5)?
+                    {
+                        own.insert(r.0.clone());
+                    }
+                }
+            }
+            let ok = |r: &RelatedRow| {
+                !r.3.starts_with("entity:") || allowed.contains(&r.5) || own.contains(&r.0)
+            };
+            let (mut kept, dropped): (Vec<RelatedRow>, Vec<RelatedRow>) =
+                unfenced.into_iter().partition(ok);
+            if kept.len() < MAX_RELATED {
+                let mut have: HashSet<String> = kept.iter().map(|r| r.0.clone()).collect();
+                for r in related_rows(conn, ids, fence, false)? {
+                    if kept.len() >= MAX_RELATED {
+                        break;
+                    }
+                    if have.insert(r.0.clone()) {
+                        kept.push(r);
+                    }
+                }
+            }
+            let shown: HashSet<&str> = kept.iter().map(|r| r.0.as_str()).collect();
+            out.dropped = dropped
+                .into_iter()
+                .filter(|r| !shown.contains(r.0.as_str()))
+                .map(|r| (r.0, r.5))
+                .collect();
+            kept
+        }
+    };
+    for (rid, kind, title, via, origin, project, _) in shown {
+        out.refs.push(RelatedRef {
+            id: rid,
+            kind: Kind::parse(&kind).unwrap_or(Kind::Note),
+            title,
+            via,
+            origin: (origin == Origin::Distill.as_str()).then_some(origin),
+        });
+        out.projects.push(project);
+    }
+    Ok(out)
+}
+
+/// Whether memory `id` (of `project`) shares an entity with one of the top three of `ids` that
+/// is of the same project.
+fn shares_entity_with_own_result(
+    conn: &Connection,
+    ids: &[String],
+    id: &str,
+    project: &str,
+) -> Result<bool> {
+    let top: Vec<&str> = ids.iter().take(3).map(String::as_str).collect();
+    let pick = |i: usize| top.get(i).copied().unwrap_or("");
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM mentions b JOIN mentions a ON a.entity_id = b.entity_id
+           JOIN memories s ON s.id = a.memory_id
+         WHERE b.memory_id = ?1 AND s.project_id = ?2 AND a.memory_id IN (?3, ?4, ?5))",
+        rusqlite::params![id, project, pick(0), pick(1), pick(2)],
+        |r| r.get(0),
+    )?)
+}
+
+/// The related rows from the top three of `ids`, links then entities for each, without the
+/// results themselves or a memory twice. `cap`: at most five, as the list of before the fence
+/// (the fence's filling search takes what it needs from all of them).
+fn related_rows(
+    conn: &Connection,
+    ids: &[String],
+    fence: &RelatedFence,
+    cap: bool,
+) -> Result<Vec<RelatedRow>> {
     let exclude: HashSet<&String> = ids.iter().collect();
-    let mut out: Vec<RelatedRef> = Vec::new();
+    let mut out: Vec<RelatedRow> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut add = |out: &mut Vec<RelatedRef>, (rid, kind, title, via, origin): RelatedRow| {
-        if !exclude.contains(&rid) && seen.insert(rid.clone()) {
-            out.push(RelatedRef {
-                id: rid,
-                kind: Kind::parse(&kind).unwrap_or(Kind::Note),
-                title,
-                via,
-                origin: (origin == Origin::Distill.as_str()).then_some(origin),
-            });
+    let mut add = |out: &mut Vec<RelatedRow>, mut row: RelatedRow, source: usize| {
+        row.6 = source;
+        if !exclude.contains(&row.0) && seen.insert(row.0.clone()) {
+            out.push(row);
         }
     };
     let judged = memories::judged_sql("m.");
-    for id in ids.iter().take(3) {
+    // `?2`, `?3`, ...: the allowed project ids; the source result's own project when asked.
+    let (fence_sql, fence_ids): (String, &[String]) = match fence {
+        RelatedFence::All => (String::new(), &[]),
+        RelatedFence::Projects {
+            ids: allowed,
+            source_project,
+        } => {
+            let mut alts: Vec<String> = Vec::new();
+            if !allowed.is_empty() {
+                let marks: Vec<String> =
+                    (0..allowed.len()).map(|i| format!("?{}", i + 2)).collect();
+                alts.push(format!("m.project_id IN ({})", marks.join(",")));
+            }
+            if *source_project {
+                alts.push(
+                    "m.project_id = (SELECT s.project_id FROM memories s WHERE s.id = ?1)".into(),
+                );
+            }
+            if alts.is_empty() {
+                alts.push("0".into());
+            }
+            (format!(" AND ({})", alts.join(" OR ")), allowed.as_slice())
+        }
+    };
+    for (source, id) in ids.iter().take(3).enumerate() {
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT m.id, m.kind, m.title, l.type, m.origin FROM links l
+            "SELECT m.id, m.kind, m.title, l.type, m.origin, m.project_id FROM links l
              JOIN memories m ON m.id = CASE WHEN l.from_id = ?1 THEN l.to_id ELSE l.from_id END
              WHERE (l.from_id = ?1 OR l.to_id = ?1) AND m.status <> 'trashed' AND {judged}
              ORDER BY l.created_at DESC LIMIT 5"
         ))?;
         for r in stmt.query_map([id], related_row)? {
-            add(&mut out, r?);
+            add(&mut out, r?, source);
         }
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT m.id, m.kind, m.title, 'entity:' || e.name, m.origin FROM mentions a
+            "SELECT m.id, m.kind, m.title, 'entity:' || e.name, m.origin, m.project_id FROM mentions a
              JOIN mentions b ON a.entity_id = b.entity_id AND b.memory_id <> a.memory_id
              JOIN memories m ON m.id = b.memory_id JOIN entities e ON e.id = a.entity_id
-             WHERE a.memory_id = ?1 AND m.status <> 'trashed' AND {judged}
+             WHERE a.memory_id = ?1 AND m.status <> 'trashed' AND {judged}{fence_sql}
              ORDER BY m.importance DESC, m.updated_at DESC LIMIT 5"
         ))?;
-        for r in stmt.query_map([id], related_row)? {
-            add(&mut out, r?);
+        let mut params: Vec<&dyn rusqlite::ToSql> = vec![id];
+        for p in fence_ids {
+            params.push(p);
+        }
+        for r in stmt.query_map(params.as_slice(), related_row)? {
+            add(&mut out, r?, source);
         }
     }
-    out.truncate(MAX_RELATED);
+    if cap {
+        out.truncate(MAX_RELATED);
+    }
     Ok(out)
 }
 
@@ -2170,6 +2365,485 @@ mod tests {
             .expect("shared entity");
         assert_eq!(rel.via, "entity:Easypanel");
         assert_eq!(rel.kind, Kind::Warning);
+    }
+
+    /// Read guard A1 (design §2.9): the fixture of the related fence. `hit` (in `app`) shares
+    /// the entity `config` with one memory in each of `app`, `other` and `global`, and is
+    /// linked to one more in `other`.
+    struct FenceFx {
+        f: Fx,
+        global: projects::ResolvedProject,
+        hit: String,
+        same: String,
+        cross: String,
+        glob: String,
+        linked: String,
+    }
+
+    fn fence_fx() -> FenceFx {
+        let f = fx();
+        let global = projects::get_by_id(&f.c, GLOBAL_ID).unwrap();
+        let (hit, _) = f.add(&f.app, Kind::Fact, "the app reads its config at start");
+        let (same, _) = f.add(&f.app, Kind::Warning, "app config changes need a restart");
+        let (cross, _) = f.add(&f.other, Kind::Note, "other's config lives in etcd");
+        let (glob, _) = f.add(&global, Kind::Preference, "keep config files in toml");
+        let (linked, _) = f.add(&f.other, Kind::Decision, "other copies the app's loader");
+        memories::link(&f.c, &hit, &linked, "relates_to", "t").unwrap();
+        f.c.execute(
+            "INSERT INTO entities (id, name, created_at) VALUES ('E1', 'config', '2026-10-13T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        for id in [&hit, &same, &cross, &glob] {
+            f.c.execute(
+                "INSERT INTO mentions (memory_id, entity_id) VALUES (?1, 'E1')",
+                [id],
+            )
+            .unwrap();
+        }
+        FenceFx {
+            f,
+            global,
+            hit,
+            same,
+            cross,
+            glob,
+            linked,
+        }
+    }
+
+    fn related_ids(r: &Related) -> Vec<&str> {
+        r.refs.iter().map(|x| x.id.as_str()).collect()
+    }
+
+    fn sorted(mut v: Vec<&str>) -> Vec<&str> {
+        v.sort_unstable();
+        v
+    }
+
+    /// Unfenced, related memories come from every project, as before A1.
+    #[test]
+    fn related_fence_all_is_the_unfenced_list() {
+        let x = fence_fx();
+        let r = related_for(&x.f.c, std::slice::from_ref(&x.hit), &RelatedFence::All).unwrap();
+        assert_eq!(
+            sorted(related_ids(&r)),
+            sorted(vec![&x.same, &x.cross, &x.glob, &x.linked])
+        );
+        assert!(r.dropped.is_empty());
+        // Each one's project id is known.
+        for (rr, p) in r.refs.iter().zip(&r.projects) {
+            let want = if rr.id == x.same {
+                &x.f.app.id
+            } else if rr.id == x.glob {
+                &x.global.id
+            } else {
+                &x.f.other.id
+            };
+            assert_eq!(p, want, "{}", rr.id);
+        }
+    }
+
+    /// From `app`: the shared entity brings `app` and `global` memories only; the one in
+    /// `other` is dropped (and said to be), the one linked on purpose stays.
+    #[test]
+    fn related_fence_keeps_the_current_project_global_and_links() {
+        let x = fence_fx();
+        let fence = RelatedFence::for_recall(None, Some(&x.f.app.id));
+        let r = related_for(&x.f.c, std::slice::from_ref(&x.hit), &fence).unwrap();
+        assert_eq!(
+            sorted(related_ids(&r)),
+            sorted(vec![&x.same, &x.glob, &x.linked])
+        );
+        assert_eq!(r.dropped, vec![(x.cross.clone(), x.f.other.id.clone())]);
+        // A project never written to (no id): only `global` through an entity.
+        let r = related_for(
+            &x.f.c,
+            std::slice::from_ref(&x.hit),
+            &RelatedFence::for_recall(None, None),
+        )
+        .unwrap();
+        assert_eq!(sorted(related_ids(&r)), sorted(vec![&x.glob, &x.linked]));
+    }
+
+    /// A recall from `global` allows `global` and the result's own project.
+    #[test]
+    fn related_fence_from_global_allows_the_results_project() {
+        let x = fence_fx();
+        let fence = RelatedFence::for_recall(None, Some(GLOBAL_ID));
+        let r = related_for(&x.f.c, std::slice::from_ref(&x.hit), &fence).unwrap();
+        assert_eq!(
+            sorted(related_ids(&r)),
+            sorted(vec![&x.same, &x.glob, &x.linked])
+        );
+        assert_eq!(r.dropped.len(), 1);
+        // A result in `other`: its own project's memories are near, `app`'s are not.
+        let r = related_for(&x.f.c, std::slice::from_ref(&x.cross), &fence).unwrap();
+        assert_eq!(sorted(related_ids(&r)), sorted(vec![&x.glob]));
+        assert_eq!(
+            sorted(r.dropped.iter().map(|d| d.0.as_str()).collect()),
+            sorted(vec![&x.hit, &x.same])
+        );
+    }
+
+    /// A project the caller names is the only one an entity brings memories from, `global`
+    /// included; links stay.
+    #[test]
+    fn related_fence_with_an_explicit_project_allows_only_it() {
+        let x = fence_fx();
+        let fence = RelatedFence::for_recall(Some(&x.f.other.id), Some(&x.f.app.id));
+        let r = related_for(&x.f.c, std::slice::from_ref(&x.hit), &fence).unwrap();
+        assert_eq!(sorted(related_ids(&r)), sorted(vec![&x.cross, &x.linked]));
+        assert_eq!(
+            sorted(r.dropped.iter().map(|d| d.0.as_str()).collect()),
+            sorted(vec![&x.same, &x.glob])
+        );
+    }
+
+    /// The fence is in the query, before its limit of five: when other projects' memories
+    /// fill the unfenced five, the fenced list still finds the current project's, so what it
+    /// shows of the allowed projects is a superset of what the unfenced list showed.
+    #[test]
+    fn related_fence_filters_before_the_limit() {
+        let x = fence_fx();
+        for i in 0..6 {
+            let (id, _) = x.f.add(
+                &x.f.other,
+                Kind::Note,
+                &format!("other service {i} reads its config"),
+            );
+            x.f.c
+                .execute(
+                    "INSERT INTO mentions (memory_id, entity_id) VALUES (?1, 'E1')",
+                    [&id],
+                )
+                .unwrap();
+            x.f.c
+                .execute("UPDATE memories SET importance = 5 WHERE id = ?1", [&id])
+                .unwrap();
+        }
+        let all = related_for(&x.f.c, std::slice::from_ref(&x.hit), &RelatedFence::All).unwrap();
+        let fence = RelatedFence::for_recall(None, Some(&x.f.app.id));
+        let fenced = related_for(&x.f.c, std::slice::from_ref(&x.hit), &fence).unwrap();
+        let allowed = [x.f.app.id.as_str(), GLOBAL_ID];
+        let in_allowed = |r: &Related| -> Vec<String> {
+            r.refs
+                .iter()
+                .zip(&r.projects)
+                .filter(|(_, p)| allowed.contains(&p.as_str()))
+                .map(|(x, _)| x.id.clone())
+                .collect()
+        };
+        let before = in_allowed(&all);
+        let after = in_allowed(&fenced);
+        assert!(
+            !all.refs.iter().any(|r| r.id == x.same),
+            "the five are others'"
+        );
+        assert!(
+            before.iter().all(|id| after.contains(id)),
+            "{before:?} ⊄ {after:?}"
+        );
+        assert!(after.contains(&x.same) && after.contains(&x.glob));
+        // Nothing of another project came in through an entity.
+        for (r, p) in fenced.refs.iter().zip(&fenced.projects) {
+            assert!(
+                allowed.contains(&p.as_str()) || r.via != "entity:config",
+                "{}",
+                r.id
+            );
+        }
+    }
+
+    /// The related list of fe7ca19, verbatim (before the fence): `(id, via)` in order.
+    fn fe7ca19_related(conn: &Connection, ids: &[String]) -> Vec<(String, String)> {
+        let exclude: HashSet<&String> = ids.iter().collect();
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let judged = memories::judged_sql("m.");
+        for id in ids.iter().take(3) {
+            for sql in [
+                format!(
+                    "SELECT m.id, l.type FROM links l
+             JOIN memories m ON m.id = CASE WHEN l.from_id = ?1 THEN l.to_id ELSE l.from_id END
+             WHERE (l.from_id = ?1 OR l.to_id = ?1) AND m.status <> 'trashed' AND {judged}
+             ORDER BY l.created_at DESC LIMIT 5"
+                ),
+                format!(
+                    "SELECT m.id, 'entity:' || e.name FROM mentions a
+             JOIN mentions b ON a.entity_id = b.entity_id AND b.memory_id <> a.memory_id
+             JOIN memories m ON m.id = b.memory_id JOIN entities e ON e.id = a.entity_id
+             WHERE a.memory_id = ?1 AND m.status <> 'trashed' AND {judged}
+             ORDER BY m.importance DESC, m.updated_at DESC LIMIT 5"
+                ),
+            ] {
+                let mut stmt = conn.prepare(&sql).unwrap();
+                let rows: Vec<(String, String)> = stmt
+                    .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect();
+                for (rid, via) in rows {
+                    if !exclude.contains(&rid) && seen.insert(rid.clone()) {
+                        out.push((rid, via));
+                    }
+                }
+            }
+        }
+        out.truncate(MAX_RELATED);
+        out
+    }
+
+    fn pairs(r: &Related) -> Vec<(String, String)> {
+        r.refs
+            .iter()
+            .map(|x| (x.id.clone(), x.via.clone()))
+            .collect()
+    }
+
+    fn mention(c: &Connection, id: &str, entity: &str) {
+        c.execute(
+            "INSERT OR IGNORE INTO mentions (memory_id, entity_id) VALUES (?1, ?2)",
+            [id, entity],
+        )
+        .unwrap();
+    }
+
+    /// T-4 a4 (q019): from `global`, the first result (in `app`) shares `api` with three
+    /// memories of `other`, and so does the second result, which is in `other`. They are related
+    /// to a result of their own project, so they stay, although the first result found them.
+    #[test]
+    fn related_fence_from_global_keeps_rows_related_to_a_later_result_of_their_project() {
+        let f = fx();
+        f.c.execute(
+            "INSERT INTO entities (id, name, created_at) VALUES ('EA', 'api', '2026-10-13T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        let (r1, _) = f.add(&f.app, Kind::Fact, "first result about the api");
+        let (r2, _) = f.add(&f.other, Kind::Fact, "second result about the api");
+        let mut others = Vec::new();
+        for i in 0..3 {
+            let (id, _) = f.add(&f.other, Kind::Note, &format!("other api note {i}"));
+            f.c.execute("UPDATE memories SET importance = 5 WHERE id = ?1", [&id])
+                .unwrap();
+            others.push(id);
+        }
+        let mut apps = Vec::new();
+        for i in 0..4 {
+            let (id, _) = f.add(&f.app, Kind::Note, &format!("app api note {i}"));
+            apps.push(id);
+        }
+        // A third project's row reached only through the first result: never shown.
+        let third = projects::upsert_project(
+            &f.c,
+            &ProjectRef {
+                key: "k/third".into(),
+                slug: "third".into(),
+                name: "third".into(),
+                root: None,
+                remote: None,
+            },
+        )
+        .unwrap();
+        let (stray, _) = f.add(&third, Kind::Note, "third api note");
+        f.c.execute("UPDATE memories SET importance = 5 WHERE id = ?1", [&stray])
+            .unwrap();
+        for id in [&r1, &r2, &stray].into_iter().chain(&others).chain(&apps) {
+            mention(&f.c, id, "EA");
+        }
+        let ids = vec![r1.clone(), r2.clone()];
+        let before = fe7ca19_related(&f.c, &ids);
+        let fence = RelatedFence::for_recall(None, Some(GLOBAL_ID));
+        let r = related_for(&f.c, &ids, &fence).unwrap();
+        let shown = related_ids(&r);
+        for o in &others {
+            if before.iter().any(|(id, _)| id == o) {
+                assert!(shown.contains(&o.as_str()), "{o}: {before:?} → {shown:?}");
+            }
+        }
+        assert!(!shown.contains(&stray.as_str()));
+        assert!(before.iter().any(|(id, _)| id == &stray), "{before:?}");
+        assert!(r.dropped.iter().any(|d| d.0 == stray));
+    }
+
+    /// Review T-5: with several results sharing an entity, the fenced search of the first one
+    /// must not fill the five places before the second one's link is reached. The unfenced list's
+    /// link stays, with the allowed memories after it; the other project's are dropped.
+    #[test]
+    fn related_fence_keeps_a_later_results_link() {
+        let f = fx();
+        f.c.execute(
+            "INSERT INTO entities (id, name, created_at) VALUES ('ES', 'svc', '2026-10-13T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        let (hit, _) = f.add(&f.app, Kind::Fact, "hit memory about the service");
+        let (r2, _) = f.add(&f.other, Kind::Fact, "second result about the service");
+        let (r3, _) = f.add(&f.other, Kind::Fact, "third result about the service");
+        let (linked, _) = f.add(&f.app, Kind::Decision, "linked from the second result");
+        memories::link(&f.c, &r2, &linked, "relates_to", "t").unwrap();
+        let mut others = Vec::new();
+        for i in 0..3 {
+            let (id, _) = f.add(&f.other, Kind::Note, &format!("other service note {i}"));
+            others.push(id);
+        }
+        let mut apps = Vec::new();
+        for i in 0..5 {
+            let (id, _) = f.add(&f.app, Kind::Note, &format!("app service note {i}"));
+            apps.push(id);
+        }
+        for id in [&r2, &r3].into_iter().chain(&others) {
+            f.c.execute("UPDATE memories SET importance = 5 WHERE id = ?1", [id])
+                .unwrap();
+        }
+        for id in [&hit, &r2, &r3].into_iter().chain(&others).chain(&apps) {
+            mention(&f.c, id, "ES");
+        }
+        let ids = vec![hit.clone(), r2.clone(), r3.clone()];
+        let before = fe7ca19_related(&f.c, &ids);
+        assert!(before.iter().any(|(id, _)| *id == linked), "{before:?}");
+        assert_eq!(
+            pairs(&related_for(&f.c, &ids, &RelatedFence::All).unwrap()),
+            before
+        );
+        let fence = RelatedFence::for_recall(None, Some(&f.app.id));
+        let r = related_for(&f.c, &ids, &fence).unwrap();
+        let shown = related_ids(&r);
+        assert!(
+            shown.contains(&linked.as_str()),
+            "the link stays: {shown:?}"
+        );
+        assert_eq!(r.refs.len(), MAX_RELATED);
+        for o in &others {
+            assert!(!shown.contains(&o.as_str()));
+        }
+        let dropped: Vec<&str> = r.dropped.iter().map(|d| d.0.as_str()).collect();
+        for (id, via) in &before {
+            if via.starts_with("entity:") && others.contains(id) {
+                assert!(dropped.contains(&id.as_str()), "{id} dropped: {dropped:?}");
+            } else {
+                assert!(shown.contains(&id.as_str()), "{id} kept: {shown:?}");
+            }
+        }
+    }
+
+    /// Random small graphs (read guard A1, design §2.9): unfenced = fe7ca19 exactly; fenced
+    /// keeps every link and every allowed memory the unfenced list showed, brings no other
+    /// project's memory through an entity, and drops exactly the unfenced list's rows it left
+    /// out.
+    #[test]
+    fn related_fence_properties_on_random_graphs() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut rnd = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut checked = 0;
+        for _graph in 0..10 {
+            let f = fx();
+            let global = projects::get_by_id(&f.c, GLOBAL_ID).unwrap();
+            let projects = [&f.app, &f.other, &global];
+            for e in 0..4 {
+                f.c.execute(
+                    "INSERT INTO entities (id, name, created_at) VALUES (?1, ?2, '2026-10-13T00:00:00.000Z')",
+                    [format!("E{e}"), format!("word{e}")],
+                )
+                .unwrap();
+            }
+            let mut mems: Vec<(String, String)> = Vec::new();
+            for i in 0..12 {
+                let p = projects[rnd(3) as usize];
+                let (id, _) = f.add(p, Kind::Note, &format!("memory number {i} of the graph"));
+                f.c.execute(
+                    "UPDATE memories SET importance = ?2 WHERE id = ?1",
+                    rusqlite::params![id, 1 + rnd(5) as i64],
+                )
+                .unwrap();
+                for e in 0..4 {
+                    if rnd(10) < 4 {
+                        mention(&f.c, &id, &format!("E{e}"));
+                    }
+                }
+                mems.push((id, p.id.clone()));
+            }
+            for a in 0..12 {
+                for b in 0..12 {
+                    if a != b && rnd(100) < 7 {
+                        let kind = ["relates_to", "supersedes"][rnd(2) as usize];
+                        let _ = memories::link(&f.c, &mems[a].0, &mems[b].0, kind, "t");
+                    }
+                }
+            }
+            let project_of: HashMap<String, String> = mems.iter().cloned().collect();
+            for _query in 0..32 {
+                let n = 1 + rnd(3) as usize;
+                let mut ids: Vec<String> = Vec::new();
+                while ids.len() < n {
+                    let id = mems[rnd(12) as usize].0.clone();
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                let before = fe7ca19_related(&f.c, &ids);
+                assert_eq!(
+                    pairs(&related_for(&f.c, &ids, &RelatedFence::All).unwrap()),
+                    before,
+                    "all = fe7ca19"
+                );
+                let current = [Some(f.app.id.as_str()), Some(GLOBAL_ID), None][rnd(3) as usize];
+                let explicit = (rnd(4) == 0).then_some(f.other.id.as_str());
+                let fence = RelatedFence::for_recall(explicit, current);
+                let RelatedFence::Projects {
+                    ids: allowed,
+                    source_project,
+                } = &fence
+                else {
+                    unreachable!()
+                };
+                // From `global`, an entity row may also come from the project of a result it
+                // shares an entity with.
+                let may = |id: &str| {
+                    allowed.contains(&project_of[id])
+                        || (*source_project
+                            && shares_entity_with_own_result(&f.c, &ids, id, &project_of[id])
+                                .unwrap())
+                };
+                let r = related_for(&f.c, &ids, &fence).unwrap();
+                assert!(r.refs.len() <= MAX_RELATED);
+                let shown: HashSet<&str> = related_ids(&r).into_iter().collect();
+                let dropped: HashSet<&str> = r.dropped.iter().map(|d| d.0.as_str()).collect();
+                for (rr, p) in r.refs.iter().zip(&r.projects) {
+                    assert!(!ids.contains(&rr.id), "a result is not related to itself");
+                    if rr.via.starts_with("entity:") {
+                        assert_eq!(&project_of[&rr.id], p);
+                        assert!(may(&rr.id), "cross-project entity row {rr:?}");
+                    }
+                }
+                for (id, via) in &before {
+                    let ok = !via.starts_with("entity:") || may(id);
+                    if ok {
+                        assert!(
+                            shown.contains(id.as_str()),
+                            "{id} ({via}) kept: {before:?} → {r:?}"
+                        );
+                    } else if !shown.contains(id.as_str()) {
+                        assert!(dropped.contains(id.as_str()), "{id} dropped");
+                    }
+                }
+                for d in &dropped {
+                    assert!(
+                        before.iter().any(|(id, _)| id == d),
+                        "a dropped row was shown before"
+                    );
+                    assert!(!shown.contains(d));
+                }
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 320);
     }
 
     /// SP2 spec §6.6: a distilled memory the judge has not finished is not offered as related
