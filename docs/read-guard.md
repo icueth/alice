@@ -16,7 +16,7 @@ shared entity can be any common word, so from A1 on an entity brings memories on
 | The recall | Projects an entity may bring related memories from |
 |---|---|
 | in a project (from its working directory or project hint, the same project recall boosts) | that project and `global` |
-| in `global` (no project) | `global` and the project of the result the memory is related to |
+| in `global` (no project) | `global`, and the project of a top result the memory shares an entity with (any of the top three, not only the one it was first found from) |
 | with `project` named by the caller | that project only |
 | in a project that has never been written to | `global` |
 
