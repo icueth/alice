@@ -17,7 +17,7 @@ use crate::store::{ReaderPool, memories, sources};
 use crate::vector::{KeyFilter, VectorIndex};
 use chrono::{DateTime, SecondsFormat, Utc};
 use fusion::{BoostInput, Fusion, HalfLives, ItemRef, Weights, boost, rrf};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 
 /// Candidates taken from each list.
