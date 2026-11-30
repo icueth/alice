@@ -779,7 +779,6 @@ pub fn distill_check(v: &crate::distill::DistillView, distilled_today: u64) -> C
     }
 }
 
-/// Checks only the daemon can make (it alone opens the database).
 /// The read log (read guard A1): a warning when rows were lost since the daemon started (a
 /// failed write, a full buffer). Answers are never held back for it. `None` while it is fine.
 pub fn gate_log_check(st: &crate::gate::GateLogStatus) -> Option<Check> {
@@ -806,6 +805,7 @@ pub fn gate_log_check(st: &crate::gate::GateLogStatus) -> Option<Check> {
     ))
 }
 
+/// Checks only the daemon can make (it alone opens the database).
 pub async fn daemon_checks(svc: &Service) -> alice_core::Result<Vec<Check>> {
     use CheckStatus::{Fail, Warn};
     let h = svc.health().await?;

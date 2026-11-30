@@ -1146,6 +1146,55 @@ mod tests {
         StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
     };
 
+    /// Read guard A1: every registered tool and resource says what it gives a chat
+    /// (`gate::MCP_TOOLS`, `gate::MCP_RESOURCES`); a new one fails here until it is mapped,
+    /// and a mapped one that is gone fails too.
+    #[test]
+    fn every_tool_and_resource_has_a_read_log_mapping() {
+        use crate::gate::{MCP_RESOURCES, MCP_TOOLS};
+        let mapped: std::collections::BTreeSet<&str> = MCP_TOOLS.iter().map(|(n, _)| *n).collect();
+        let registered: std::collections::BTreeSet<String> = (AliceMcp::tool_router()
+            + AliceMcp::admin_tool_router())
+        .list_all()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+        for name in &registered {
+            assert!(
+                mapped.contains(name.as_str()),
+                "MCP tool `{name}` has no entry in gate::MCP_TOOLS: say which path (P1-P10) it gives a chat, or None"
+            );
+        }
+        for name in &mapped {
+            assert!(
+                registered.contains(*name),
+                "gate::MCP_TOOLS names `{name}`, no such tool"
+            );
+        }
+        // The mempalace_* tools are all P10 (`Service::compat_call_for`).
+        for t in crate::compat_schema::tools() {
+            assert!(is_compat_name(&t.name), "{}", t.name);
+        }
+        // Every resource URI the server answers is mapped (P11 channel).
+        let src = include_str!("mcp.rs");
+        let src = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let mut uris = std::collections::BTreeSet::new();
+        for part in src.split("\"memory://").skip(1) {
+            let uri = format!("memory://{}", part.split('"').next().unwrap());
+            uris.insert(uri);
+        }
+        assert!(
+            uris.contains("memory://context") && uris.contains("memory://m/"),
+            "{uris:?}"
+        );
+        for uri in &uris {
+            assert!(
+                MCP_RESOURCES.iter().any(|(u, _)| u == uri),
+                "resource `{uri}` has no entry in gate::MCP_RESOURCES"
+            );
+        }
+    }
+
     /// Review finding m-3: over Streamable HTTP too, a read-only database queues `remember`
     /// in the spool (as the JSON API and the stdio shim do), and the reply says why.
     #[tokio::test(flavor = "multi_thread")]

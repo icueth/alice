@@ -159,6 +159,96 @@ impl Path {
     }
 }
 
+/// What each MCP tool gives a chat, as logged ([`Path`]); `None`: a write or a control whose
+/// answer holds no stored content (an id, a status, counts). `mempalace_*` tools are all P10.
+/// A test fails when a registered tool is missing here.
+pub const MCP_TOOLS: &[(&str, Option<Path>)] = &[
+    ("recall", Some(Path::P3)),
+    ("context", Some(Path::P1)),
+    ("get_memory", Some(Path::P6)),
+    ("query_facts", Some(Path::P7)),
+    ("update_memory", Some(Path::P8)),
+    ("review_list", Some(Path::P9)),
+    ("stats", Some(Path::P9)),
+    ("remember", None),
+    ("assert_fact", None),
+    ("review_resolve", None),
+    ("merge_memories", None),
+];
+
+/// What each MCP resource gives (channel `resource`, P11), by URI or URI prefix.
+pub const MCP_RESOURCES: &[(&str, Path)] =
+    &[("memory://context", Path::P1), ("memory://m/", Path::P6)];
+
+/// What each HTTP route gives, as logged (channel from `X-Alice-Channel`, else `http`, P13);
+/// `None`: no stored content in the answer. A test fails when a route of `http::router` is
+/// missing here, and another calls each logged one and finds its row.
+pub const HTTP_ROUTES: &[(&str, Option<Path>)] = &[
+    ("/api/v1/recall", Some(Path::P3)),
+    ("/api/v1/context", Some(Path::P1)),
+    ("/api/v1/capture/briefing", Some(Path::P2)),
+    ("/api/v1/get", Some(Path::P6)),
+    ("/api/v1/facts/query", Some(Path::P7)),
+    ("/api/v1/update", Some(Path::P8)),
+    ("/api/v1/reviews", Some(Path::P9)),
+    ("/api/v1/reviews/{id}", Some(Path::P9)),
+    ("/api/v1/stats", Some(Path::P9)),
+    ("/api/v1/projects", Some(Path::P9)),
+    ("/api/v1/compat/call", Some(Path::P10)),
+    ("/api/v1/events", Some(Path::History)),
+    ("/api/v1/events/stream", Some(Path::History)),
+    // Writes: the answer is an id, a status or a count.
+    ("/api/v1/remember", None),
+    ("/api/v1/facts/assert", None),
+    ("/api/v1/ingest", None),
+    ("/api/v1/undo", None),
+    ("/api/v1/reviews/dismiss", None),
+    ("/api/v1/reviews/{id}/resolve", None),
+    ("/api/v1/memories/merge", None),
+    ("/api/v1/projects/merge", None),
+    ("/api/v1/capture/notify", None),
+    ("/api/v1/capture/transcript", None),
+    ("/api/v1/capture/distill", None),
+    ("/api/v1/import/mempalace", None),
+    ("/api/v1/import/upload", None),
+    // State of the daemon, no memory content.
+    ("/api/v1/ping", None),
+    ("/api/v1/health", None),
+    ("/api/v1/doctor", None),
+    ("/api/v1/reviews/counts", None),
+    ("/api/v1/gate/log", None),
+    ("/api/v1/backups", None),
+    ("/api/v1/maintenance", None),
+    ("/api/v1/maintenance/run", None),
+    ("/api/v1/settings", None),
+    ("/api/v1/settings/schema", None),
+    ("/api/v1/settings/flags", None),
+    ("/api/v1/settings/test/{provider}", None),
+    ("/api/v1/secrets/{name}", None),
+    ("/api/v1/import/status", None),
+    ("/api/v1/capture/status", None),
+    ("/api/v1/capture/setup.sh", None),
+    ("/api/v1/capture/hook.sh", None),
+    ("/api/v1/import/upload.sh", None),
+    ("/api/v1/admin/shutdown", None),
+    ("/api/v1/admin/token/rotate", None),
+];
+
+/// The `alice` commands that read through the daemon (channel `cli`, P12), and the route each
+/// calls; `alice hook` reads the briefing (channel `hook`).
+pub const CLI_COMMANDS: &[(&str, &str)] = &[
+    ("recall", "/api/v1/recall"),
+    ("context", "/api/v1/context"),
+    ("get", "/api/v1/get"),
+    ("facts", "/api/v1/facts/query"),
+    ("update", "/api/v1/update"),
+    ("history", "/api/v1/events"),
+    ("review", "/api/v1/reviews"),
+    ("stats", "/api/v1/stats"),
+    ("projects", "/api/v1/projects"),
+    ("hook", "/api/v1/capture/briefing"),
+];
+
 /// Who a read is for, as the caller declares it (design §2.13). Recorded, never trusted.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Audience {
@@ -654,6 +744,99 @@ mod tests {
             Audience::from_headers(&axum::http::HeaderMap::new()),
             Audience::new(Channel::Http)
         );
+    }
+
+    fn row(at: &str, session: &str) -> GateRow {
+        GateRow {
+            at: at.into(),
+            channel: "mcp".into(),
+            client: Some("claude-code".into()),
+            cli: None,
+            provider: None,
+            session: Some(session.into()),
+            pane: None,
+            path: "P3".into(),
+            chat_project: Some("app".into()),
+            item_id: Some("M1".into()),
+            item_project: None,
+            item_project_id: Some(alice_core::store::projects::GLOBAL_ID.into()),
+            outcome: "full".into(),
+            category: None,
+            bytes: 10,
+        }
+    }
+
+    /// The table comes with the database, without a schema version (an older build keeps
+    /// opening it); it is made again if it is missing, and `item_project_id` is stored as a
+    /// slug. Pruning goes by age only.
+    #[test]
+    fn the_table_is_additive_and_prunes_by_age() {
+        let d = tempfile::tempdir().unwrap();
+        let db = d.path().join("a.db");
+        let c = alice_core::store::open_writer(&db).unwrap();
+        let version: i64 = c
+            .query_row("SELECT max(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, alice_core::store::migrations::CURRENT_VERSION);
+        assert_eq!(version, 8, "the read log adds no schema version");
+        insert_rows(
+            &c,
+            &[
+                row("2026-10-01T00:00:00.000Z", "old"),
+                row("2026-11-29T00:00:00.000Z", "new"),
+            ],
+        )
+        .unwrap();
+        let rows = query(&c, &GateLogQuery::default()).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].session.as_deref(), Some("new"), "newest first");
+        assert_eq!(rows[0].item_project.as_deref(), Some("global"));
+        let since = query(
+            &c,
+            &GateLogQuery {
+                since: Some("2026-11-01".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(since.len(), 1);
+        assert_eq!(prune(&c, "2026-11-01T00:00:00.000Z", 100).unwrap(), 1);
+        assert_eq!(query(&c, &GateLogQuery::default()).unwrap().len(), 1);
+        // Gone (an older build's restore, a hand edit): made again at the next open.
+        c.execute("DROP TABLE gate_log", []).unwrap();
+        drop(c);
+        let c = alice_core::store::open_writer(&db).unwrap();
+        assert!(query(&c, &GateLogQuery::default()).unwrap().is_empty());
+        drop(c);
+        // Opening again changes nothing.
+        let c = alice_core::store::open_writer(&db).unwrap();
+        insert_rows(&c, &[row("2026-11-29T00:00:00.000Z", "x")]).unwrap();
+        drop(c);
+        let c = alice_core::store::open_writer(&db).unwrap();
+        assert_eq!(query(&c, &GateLogQuery::default()).unwrap().len(), 1);
+    }
+
+    /// The buffer never grows past its bound: rows over it are counted, not kept.
+    #[test]
+    fn a_full_buffer_drops_and_counts() {
+        let log = GateLog {
+            shared: Arc::new(Shared::default()),
+        };
+        let a = Audience::new(Channel::Mcp);
+        let items = |n: usize| {
+            (0..n)
+                .map(|i| Item::full(Path::P3, format!("M{i}"), None, 1))
+                .collect::<Vec<_>>()
+        };
+        log.record(&a, None, items(BUFFER_ROWS - 1));
+        log.record(&a, None, items(3));
+        assert_eq!(log.shared.buf.lock().len(), BUFFER_ROWS);
+        assert_eq!(log.status().dropped, 2);
+        // Alice's own reads are never recorded.
+        log.record(&Audience::internal(), None, items(1));
+        assert_eq!(log.status().dropped, 2);
     }
 
     #[test]

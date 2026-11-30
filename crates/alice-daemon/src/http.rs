@@ -1280,6 +1280,42 @@ mod tests {
     use crate::service::ServiceOptions;
     use alice_core::embed::{Embedder, FakeEmbedder};
 
+    /// Read guard A1: every route of the router says what it gives (`gate::HTTP_ROUTES`); a
+    /// new route fails here until it is mapped, and a mapped one that is gone fails too.
+    #[test]
+    fn every_route_has_a_read_log_mapping() {
+        let src = include_str!("http.rs");
+        let body = &src[src.find("pub fn router(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let mut routes = std::collections::BTreeSet::new();
+        for part in body.split(".route(").skip(1) {
+            let path = part.split('"').nth(1).unwrap();
+            routes.insert(path.to_string());
+        }
+        assert!(routes.len() > 40, "{routes:?}");
+        for r in &routes {
+            assert!(
+                crate::gate::HTTP_ROUTES.iter().any(|(p, _)| p == r),
+                "route `{r}` has no entry in gate::HTTP_ROUTES: say which path (P1-P10) it gives, or None"
+            );
+        }
+        for (p, _) in crate::gate::HTTP_ROUTES {
+            assert!(
+                routes.contains(*p),
+                "gate::HTTP_ROUTES names `{p}`, no such route"
+            );
+        }
+        // Each CLI command's route is a logged one.
+        for (cmd, route) in crate::gate::CLI_COMMANDS {
+            assert!(
+                crate::gate::HTTP_ROUTES
+                    .iter()
+                    .any(|(p, path)| p == route && path.is_some()),
+                "`alice {cmd}` calls {route}, which is not logged"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_ping_lists_capabilities_and_a_tenant_says_so() {
         crate::install_tls();

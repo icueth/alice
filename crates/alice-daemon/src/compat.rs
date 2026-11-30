@@ -316,7 +316,6 @@ fn round(x: f64, places: i32) -> f64 {
 // -------------------------------------------------------------------------------------- tools
 
 impl Service {
-    /// Answers one `mempalace_*` call. Never an `Err`: a failure is `{"error": "..."}`.
     /// [`compat_call`](Self::compat_call) for `aud`, recorded in the read log (P10).
     pub async fn compat_call_for(
         &self,
@@ -328,6 +327,7 @@ impl Service {
         Ok(out)
     }
 
+    /// Answers one `mempalace_*` call. Never an `Err`: a failure is `{"error": "..."}`.
     pub async fn compat_call(&self, call: CompatCall) -> Result<CompatResult> {
         let _busy = self.activity().enter();
         let value = match Args::parse(call.arguments.clone()) {

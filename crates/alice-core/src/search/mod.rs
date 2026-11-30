@@ -2306,6 +2306,199 @@ mod tests {
         assert_eq!(rel.kind, Kind::Warning);
     }
 
+    /// Read guard A1 (design §2.9): the fixture of the related fence. `hit` (in `app`) shares
+    /// the entity `config` with one memory in each of `app`, `other` and `global`, and is
+    /// linked to one more in `other`.
+    struct FenceFx {
+        f: Fx,
+        global: projects::ResolvedProject,
+        hit: String,
+        same: String,
+        cross: String,
+        glob: String,
+        linked: String,
+    }
+
+    fn fence_fx() -> FenceFx {
+        let f = fx();
+        let global = projects::get_by_id(&f.c, GLOBAL_ID).unwrap();
+        let (hit, _) = f.add(&f.app, Kind::Fact, "the app reads its config at start");
+        let (same, _) = f.add(&f.app, Kind::Warning, "app config changes need a restart");
+        let (cross, _) = f.add(&f.other, Kind::Note, "other's config lives in etcd");
+        let (glob, _) = f.add(&global, Kind::Preference, "keep config files in toml");
+        let (linked, _) = f.add(&f.other, Kind::Decision, "other copies the app's loader");
+        memories::link(&f.c, &hit, &linked, "relates_to", "t").unwrap();
+        f.c.execute(
+            "INSERT INTO entities (id, name, created_at) VALUES ('E1', 'config', '2026-10-13T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        for id in [&hit, &same, &cross, &glob] {
+            f.c.execute(
+                "INSERT INTO mentions (memory_id, entity_id) VALUES (?1, 'E1')",
+                [id],
+            )
+            .unwrap();
+        }
+        FenceFx {
+            f,
+            global,
+            hit,
+            same,
+            cross,
+            glob,
+            linked,
+        }
+    }
+
+    fn related_ids(r: &Related) -> Vec<&str> {
+        r.refs.iter().map(|x| x.id.as_str()).collect()
+    }
+
+    fn sorted(mut v: Vec<&str>) -> Vec<&str> {
+        v.sort_unstable();
+        v
+    }
+
+    /// Unfenced, related memories come from every project, as before A1.
+    #[test]
+    fn related_fence_all_is_the_unfenced_list() {
+        let x = fence_fx();
+        let r = related_for(&x.f.c, &[x.hit.clone()], &RelatedFence::All, true).unwrap();
+        assert_eq!(
+            sorted(related_ids(&r)),
+            sorted(vec![&x.same, &x.cross, &x.glob, &x.linked])
+        );
+        assert!(r.dropped.is_empty());
+        // Each one's project id is known.
+        for (rr, p) in r.refs.iter().zip(&r.projects) {
+            let want = if rr.id == x.same {
+                &x.f.app.id
+            } else if rr.id == x.glob {
+                &x.global.id
+            } else {
+                &x.f.other.id
+            };
+            assert_eq!(p, want, "{}", rr.id);
+        }
+    }
+
+    /// From `app`: the shared entity brings `app` and `global` memories only; the one in
+    /// `other` is dropped (and said to be), the one linked on purpose stays.
+    #[test]
+    fn related_fence_keeps_the_current_project_global_and_links() {
+        let x = fence_fx();
+        let fence = RelatedFence::for_recall(None, Some(&x.f.app.id));
+        let r = related_for(&x.f.c, &[x.hit.clone()], &fence, true).unwrap();
+        assert_eq!(
+            sorted(related_ids(&r)),
+            sorted(vec![&x.same, &x.glob, &x.linked])
+        );
+        assert_eq!(r.dropped, vec![(x.cross.clone(), x.f.other.id.clone())]);
+        // Without asking, the dropped ones are not computed.
+        let r = related_for(&x.f.c, &[x.hit.clone()], &fence, false).unwrap();
+        assert!(r.dropped.is_empty());
+        assert_eq!(r.refs.len(), 3);
+        // A project never written to (no id): only `global` through an entity.
+        let r = related_for(
+            &x.f.c,
+            &[x.hit.clone()],
+            &RelatedFence::for_recall(None, None),
+            false,
+        )
+        .unwrap();
+        assert_eq!(sorted(related_ids(&r)), sorted(vec![&x.glob, &x.linked]));
+    }
+
+    /// A recall from `global` allows `global` and the result's own project.
+    #[test]
+    fn related_fence_from_global_allows_the_results_project() {
+        let x = fence_fx();
+        let fence = RelatedFence::for_recall(None, Some(GLOBAL_ID));
+        let r = related_for(&x.f.c, &[x.hit.clone()], &fence, true).unwrap();
+        assert_eq!(
+            sorted(related_ids(&r)),
+            sorted(vec![&x.same, &x.glob, &x.linked])
+        );
+        assert_eq!(r.dropped.len(), 1);
+        // A result in `other`: its own project's memories are near, `app`'s are not.
+        let r = related_for(&x.f.c, &[x.cross.clone()], &fence, true).unwrap();
+        assert_eq!(sorted(related_ids(&r)), sorted(vec![&x.glob]));
+        assert_eq!(
+            sorted(r.dropped.iter().map(|d| d.0.as_str()).collect()),
+            sorted(vec![&x.hit, &x.same])
+        );
+    }
+
+    /// A project the caller names is the only one an entity brings memories from, `global`
+    /// included; links stay.
+    #[test]
+    fn related_fence_with_an_explicit_project_allows_only_it() {
+        let x = fence_fx();
+        let fence = RelatedFence::for_recall(Some(&x.f.other.id), Some(&x.f.app.id));
+        let r = related_for(&x.f.c, &[x.hit.clone()], &fence, true).unwrap();
+        assert_eq!(sorted(related_ids(&r)), sorted(vec![&x.cross, &x.linked]));
+        assert_eq!(
+            sorted(r.dropped.iter().map(|d| d.0.as_str()).collect()),
+            sorted(vec![&x.same, &x.glob])
+        );
+    }
+
+    /// The fence is in the query, before its limit of five: when other projects' memories
+    /// fill the unfenced five, the fenced list still finds the current project's, so what it
+    /// shows of the allowed projects is a superset of what the unfenced list showed.
+    #[test]
+    fn related_fence_filters_before_the_limit() {
+        let x = fence_fx();
+        for i in 0..6 {
+            let (id, _) = x.f.add(
+                &x.f.other,
+                Kind::Note,
+                &format!("other service {i} reads its config"),
+            );
+            x.f.c
+                .execute(
+                    "INSERT INTO mentions (memory_id, entity_id) VALUES (?1, 'E1')",
+                    [&id],
+                )
+                .unwrap();
+            x.f.c
+                .execute("UPDATE memories SET importance = 5 WHERE id = ?1", [&id])
+                .unwrap();
+        }
+        let all = related_for(&x.f.c, &[x.hit.clone()], &RelatedFence::All, false).unwrap();
+        let fence = RelatedFence::for_recall(None, Some(&x.f.app.id));
+        let fenced = related_for(&x.f.c, &[x.hit.clone()], &fence, false).unwrap();
+        let allowed = [x.f.app.id.as_str(), GLOBAL_ID];
+        let in_allowed = |r: &Related| -> Vec<String> {
+            r.refs
+                .iter()
+                .zip(&r.projects)
+                .filter(|(_, p)| allowed.contains(&p.as_str()))
+                .map(|(x, _)| x.id.clone())
+                .collect()
+        };
+        let before = in_allowed(&all);
+        let after = in_allowed(&fenced);
+        assert!(
+            !all.refs.iter().any(|r| r.id == x.same),
+            "the five are others'"
+        );
+        assert!(
+            before.iter().all(|id| after.contains(id)),
+            "{before:?} ⊄ {after:?}"
+        );
+        assert!(after.contains(&x.same) && after.contains(&x.glob));
+        // Nothing of another project came in through an entity.
+        for (r, p) in fenced.refs.iter().zip(&fenced.projects) {
+            assert!(
+                allowed.contains(&p.as_str()) || r.via != "entity:config",
+                "{}",
+                r.id
+            );
+        }
+    }
+
     /// SP2 spec §6.6: a distilled memory the judge has not finished is not offered as related
     /// either, through a link or through a shared entity; once judged it is, marked: `origin:
     /// "distill"` in JSON, ` (auto)` in text. An explicit related memory carries neither.

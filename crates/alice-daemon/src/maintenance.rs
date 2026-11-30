@@ -736,13 +736,17 @@ impl Scheduler {
                 }
                 // The read log goes by its own age (`gate.log_days`).
                 let gate_before = ts(now - chrono::Duration::days(i64::from(s.gate.log_days)));
-                if let WriteOutcome::Count(n) = w.submit_blocking(WriteOp::PruneGateLog {
+                // A failure here is the read log's alone: the events are pruned all the same.
+                match w.submit_blocking(WriteOp::PruneGateLog {
                     before: gate_before,
                     limit: SLICE,
-                })? && n > 0
-                {
-                    sc.deleted_gate += n;
-                    return Ok(Step::More);
+                }) {
+                    Ok(WriteOutcome::Count(n)) if n > 0 => {
+                        sc.deleted_gate += n;
+                        return Ok(Step::More);
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "the read log could not be pruned"),
                 }
                 Ok(Step::Finished(format!(
                     "{} events, {} judge-cache entries and {} read-log rows pruned",

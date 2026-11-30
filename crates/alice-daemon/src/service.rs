@@ -5635,12 +5635,6 @@ fn withhold_from_judge(settings: &SettingsHandle, hits: &mut [Hit]) {
 fn hit_hash(h: &Hit) -> String {
     alice_core::normalize::content_hash("", Kind::Note, &h.title, &h.snippet)
 }
-
-/// Adds the team's hits to the personal search `out`, dropping the ones a personal hit equals.
-/// Fast mode (`precise == false`): all join and the list is ordered by score. Precise mode: the
-/// ones the team store marked `cloud_ok` join (their ids are returned) so the judge can grade
-/// them with the rest, and the others are returned to follow the graded hits. The team's mark
-/// is not part of the answer, so it is cleared here.
 /// The objects of a JSON answer that carry an `id` (a memory, a chunk, a review item, an
 /// event), outermost first; an object with an id is one item, whatever it nests. Its size is
 /// its JSON; its project is its `project` (or `wing`) when it has one.
@@ -5708,6 +5702,11 @@ fn related_item(id: &str, project_id: &str, outcome: Outcome, bytes: usize) -> I
     }
 }
 
+/// Adds the team's hits to the personal search `out`, dropping the ones a personal hit equals.
+/// Fast mode (`precise == false`): all join and the list is ordered by score. Precise mode: the
+/// ones the team store marked `cloud_ok` join (their ids are returned) so the judge can grade
+/// them with the rest, and the others are returned to follow the graded hits. The team's mark
+/// is not part of the answer, so it is cleared here.
 fn merge_team(
     out: &mut SearchOutput,
     team: Vec<Hit>,
