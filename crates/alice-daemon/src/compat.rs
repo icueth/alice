@@ -393,7 +393,7 @@ impl Service {
             "mempalace_search" => self.compat_search(call, args, g).await,
             "mempalace_get_drawer" => self.compat_get_drawer(args, g).await,
             "mempalace_add_drawer" => self.compat_add_drawer(call, args).await,
-            "mempalace_update_drawer" => self.compat_update_drawer(call, args).await,
+            "mempalace_update_drawer" => self.compat_update_drawer(call, args, g).await,
             "mempalace_delete_drawer" => self.compat_delete_drawer(call, args).await,
             "mempalace_diary_write" => self.compat_diary_write(call, args).await,
             "mempalace_diary_read" => self.compat_diary_read(args, g).await,
@@ -1043,6 +1043,7 @@ impl Service {
         &self,
         call: &CompatCall,
         args: &Args,
+        g: &CompatGate<'_>,
     ) -> std::result::Result<Value, String> {
         let drawer_id = args.required_str("drawer_id")?;
         let content = args.opt_str("content")?;
@@ -1086,11 +1087,17 @@ impl Service {
             .await
             .map_err(write_error)?;
         let m = done.memory;
+        // As `update_for` does: the updated memory is read in general, and a bare label
+        // (titles hidden, or `always`) shows none of its topics.
+        let room = match g.general(&m.id, &m.project, &m.title, &m.body) {
+            Some(h) if h.hides_topics() => String::new(),
+            _ => m.topics.first().cloned().unwrap_or_default(),
+        };
         let mut out = json!({
             "success": true,
             "drawer_id": m.id,
             "wing": m.project,
-            "room": m.topics.first().cloned().unwrap_or_default(),
+            "room": room,
             "chunks": 1,
         });
         if let Some(e) = done.event_id {

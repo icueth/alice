@@ -1883,6 +1883,18 @@ async fn every_path_holds_the_canaries() {
             serde_json::json!({"drawer_id": f.spare[2], "content": "zebrafish spare edited"}),
             vec![],
         ),
+        // Edits of a hidden-titles and an `always` memory from this chat: the answer's room
+        // (the first topic) is blank, the edited text keeps the canaries in the store.
+        (
+            "mempalace_update_drawer",
+            serde_json::json!({"drawer_id": f.kbiz, "content": format!("zebrafish kbiz extraction steps\n{HIDE_BODY} the portal and the token, edited")}),
+            vec![],
+        ),
+        (
+            "mempalace_update_drawer",
+            serde_json::json!({"drawer_id": f.vault, "content": format!("{VAULT_TITLE} zebrafish vault keys\n{VAULT} where they are, edited")}),
+            vec![],
+        ),
         (
             "mempalace_delete_drawer",
             serde_json::json!({"drawer_id": f.spare[3]}),
@@ -2582,7 +2594,8 @@ fn responders_call_only_gated_reads() {
         ("src/compat.rs", "compat_kg_timeline", "facts"),
         // Looks a drawer up for a write; only its id and status are used, nothing is answered.
         ("src/compat.rs", "compat_memory", "get"),
-        // Writes: the answer is the id, the project and the first topic (a label shows those).
+        // A write: the answer is the id, the project and the first topic. `CompatGate::general`
+        // decides the updated memory, and the topic is blank when its label hides topics.
         ("src/compat.rs", "compat_update_drawer", "update"),
         ("src/compat.rs", "compat_delete_drawer", "update"),
     ]
