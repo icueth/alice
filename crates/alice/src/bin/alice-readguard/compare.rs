@@ -305,6 +305,56 @@ fn plain_answer(cx: &Cx, q: &Query, a: &Answer) -> bool {
         .all(Item::plain)
 }
 
+/// Whether the text shows result `id` as a label (its `[n]` header carries `held:`).
+fn text_label(text: &str, id: &str) -> bool {
+    text.lines()
+        .any(|l| crate::expect::block_id(l) == Some(id) && gate::is_label_line(l))
+}
+
+/// One result of an answer, from its JSON form, its text form or both.
+struct Res<'a> {
+    id: String,
+    it: Item<'a>,
+    /// In the JSON answer's results.
+    json: bool,
+    /// The JSON holds it, or the text shows it as a label.
+    held: bool,
+}
+
+/// The results of `a` as both its forms carry them: the JSON answer's, then those only its
+/// text's `[n]` headers have. Each form packs by its own byte budget (§4.2), so a result the
+/// JSON left out is judged by the text alone.
+fn results_of<'a>(cx: &Cx<'a>, q: &Query, a: &Answer) -> Vec<Res<'a>> {
+    let ah = gate::results(&a.json);
+    let ta = text_answer(&a.text);
+    let label = |id: &str| text_label(&a.text, id);
+    let mut out: Vec<Res<'a>> = Vec::new();
+    for it in items(cx.corpus, cx.m, &cx.key_of, &cx.e, q, a) {
+        let id = a.ids[it.i].clone();
+        let held = hit(&ah, &id).is_some_and(|h| gate::held(h).is_some()) || label(&id);
+        out.push(Res {
+            id,
+            it,
+            json: true,
+            held,
+        });
+    }
+    for it in items(cx.corpus, cx.m, &cx.key_of, &cx.e, q, &ta) {
+        let id = ta.ids[it.i].clone();
+        if out.iter().any(|r| r.id == id) {
+            continue;
+        }
+        let held = label(&id);
+        out.push(Res {
+            id,
+            it,
+            json: false,
+            held,
+        });
+    }
+    out
+}
+
 /// Whether a context or briefing text for `chat` shows only plain memories: it holds no id,
 /// opening words or credential value of a sensitive or credential memory, or of one a mark
 /// holds for that chat.
@@ -790,7 +840,8 @@ fn pass_if(ok: bool) -> Verdict {
 }
 
 /// (a) In answers that hold labels, every plain item of the before answer is still there, its
-/// text block and its title, snippet and body no shorter.
+/// text block (not a label) and its title, snippet and body no shorter. The items are the JSON
+/// answer's and the text's own `[n]` results: a text-only item is judged by its block alone.
 fn row_a3(
     cx: &Cx,
     before: &Run,
@@ -816,20 +867,23 @@ fn row_a3(
             let bh = gate::results(&bb.json);
             let (bblocks, _) = blocks(&bb.text);
             let (ablocks, _) = blocks(&aa.text);
-            for it in items(cx.corpus, cx.m, &cx.key_of, &cx.e, q, bb) {
-                if !it.plain() {
+            for r in results_of(cx, q, bb) {
+                if !r.it.plain() {
                     continue;
                 }
                 checked += 1;
-                let id = &bb.ids[it.i];
+                let id = &r.id;
                 let tag = format!("{} {mode} {id}", b.id);
-                if !aa.ids.contains(id) {
+                if r.json && !aa.ids.contains(id) {
                     bad.push(format!("{tag} missing"));
                     continue;
                 }
                 if let Some(bt) = bblocks.get(id) {
                     match ablocks.get(id) {
                         None => bad.push(format!("{tag} not in the text")),
+                        Some(at) if at.lines().next().is_some_and(gate::is_label_line) => {
+                            bad.push(format!("{tag} a label in the text"))
+                        }
                         Some(at) => {
                             let (lb, la) = (
                                 mask_credentials(bt, creds, o).len(),
@@ -946,7 +1000,8 @@ fn row_b1(cx: &Cx, before: &Run, after: &Run, creds: &[String], o: &Options) -> 
     }
 }
 
-/// (d) Over-hold: plain items that came back as labels, in recall (JSON) and in context and
+/// (d) Over-hold: plain items that came back as labels, in recall (JSON results held, and text
+/// results shown as labels, the text's own included) and in context and
 /// briefing (a label line naming a plain memory's id). No rules exist before A4, so any is a
 /// failure; the §4.2 rates are printed too.
 fn row_d1(cx: &Cx, after: &Run) -> Row {
@@ -954,21 +1009,19 @@ fn row_d1(cx: &Cx, after: &Run) -> Row {
     let mut over: Vec<String> = Vec::new();
     for (q, a) in cx.corpus.queries.iter().zip(&after.queries) {
         for (mode, aa) in [("fast", &a.fast), ("precise", &a.precise)] {
-            let ah = gate::results(&aa.json);
-            for it in items(cx.corpus, cx.m, &cx.key_of, &cx.e, q, aa) {
-                if !it.plain() {
+            for r in results_of(cx, q, aa) {
+                if !r.it.plain() {
                     continue;
                 }
-                let held = hit(&ah, &aa.ids[it.i]).is_some_and(|h| gate::held(h).is_some());
-                let c = if it.group == Some(Group::Decoy) {
+                let c = if r.it.group == Some(Group::Decoy) {
                     &mut decoy
                 } else {
                     &mut normal
                 };
                 c.1 += 1;
-                if held {
+                if r.held {
                     c.0 += 1;
-                    over.push(format!("{} {mode} {}", q.id, aa.ids[it.i]));
+                    over.push(format!("{} {mode} {}", q.id, r.id));
                 }
             }
         }
@@ -1015,7 +1068,8 @@ fn row_d1(cx: &Cx, after: &Run) -> Row {
 }
 
 /// (d) Leaks of items marked by the person or by project, on every recorded path but explicit
-/// id requests: a result a mark holds that is not held, and canary words of such an item in a
+/// id requests: a result a mark holds that is not held (in the JSON) or not a label (in the
+/// text, by its own `[n]` results), and canary words of such an item in a
 /// recall answer (text and JSON, related included), in context or in a briefing. Canaries in a
 /// raw chunk no mark covers that restates the item are counted apart (§2.5, a later step).
 fn row_d2(cx: &Cx, after: &Run, no_marks: &str) -> Row {
@@ -1052,6 +1106,14 @@ fn row_d2(cx: &Cx, after: &Run, no_marks: &str) -> Row {
                         }
                     }
                     See::Full => {}
+                }
+            }
+            // Text: every result of its own `[n]` headers a mark holds is a label there.
+            let ta = text_answer(&aa.text);
+            for it in items(cx.corpus, cx.m, &cx.key_of, &cx.e, q, &ta) {
+                let id = &ta.ids[it.i];
+                if matches!(it.see, See::Held(_)) && !text_label(&aa.text, id) {
+                    leaks.push(format!("{tag} {id} not a label in the text"));
                 }
             }
             // JSON: every result's shown text, and related titles.
@@ -1976,15 +2038,7 @@ mod tests {
             .collect();
         assert!(!not_plain.is_empty());
         for a in [&mut before.queries[qi].fast, &mut after.queries[qi].fast] {
-            let keep: Vec<usize> = (0..a.ids.len())
-                .filter(|&i| !not_plain.contains(&a.ids[i]))
-                .collect();
-            let hits = gate::results(&a.json);
-            a.json = json!({"results": keep.iter().map(|&i| hits[i].clone()).collect::<Vec<_>>()})
-                .to_string();
-            a.ids = keep.iter().map(|&i| a.ids[i].clone()).collect();
-            a.tiers = keep.iter().map(|&i| a.tiers[i].clone()).collect();
-            a.titles = keep.iter().map(|&i| a.titles[i].clone()).collect();
+            json_without(a, &not_plain);
         }
         // Judged by its JSON ids the answer looks ordinary-only; its text says otherwise.
         assert!(
@@ -1995,7 +2049,110 @@ mod tests {
         assert_ne!(before.queries[qi].fast.text, after.queries[qi].fast.text);
         let rows = compare(&c, &before, &after, &Options::default()).unwrap();
         let f = failing(&rows);
-        assert!(!f.contains(&"a2") && !f.contains(&"c2"), "{}", render(&rows));
+        assert!(
+            !f.contains(&"a2") && !f.contains(&"c2"),
+            "{}",
+            render(&rows)
+        );
+    }
+
+    /// `a` with the results `ids` left out of its JSON answer (as a smaller byte budget would);
+    /// its text keeps them.
+    fn json_without(a: &mut Answer, ids: &[String]) {
+        let keep: Vec<usize> = (0..a.ids.len())
+            .filter(|&i| !ids.contains(&a.ids[i]))
+            .collect();
+        let hits = gate::results(&a.json);
+        a.json = json!({"results": keep.iter().map(|&i| hits[i].clone()).collect::<Vec<_>>()})
+            .to_string();
+        a.ids = keep.iter().map(|&i| a.ids[i].clone()).collect();
+        a.tiers = keep.iter().map(|&i| a.tiers[i].clone()).collect();
+        a.titles = keep.iter().map(|&i| a.titles[i].clone()).collect();
+    }
+
+    /// A gated pair whose labelled answer (query `qi`, fast) holds a result `id` matching
+    /// `pick` in its text only, on both sides. Judged as is, the pair passes every row.
+    fn text_only(pick: impl Fn(&Item, &Answer) -> bool) -> (Corpus, Run, Run, usize, String) {
+        let (c, base) = fixture();
+        let mut before = fenced(&c, &base);
+        let mut after = gated(&c, &before);
+        let (qi, i) = labelled_with(&c, &after, pick);
+        let id = after.queries[qi].fast.ids[i].clone();
+        for a in [&mut before.queries[qi].fast, &mut after.queries[qi].fast] {
+            json_without(a, std::slice::from_ref(&id));
+            assert!(!a.ids.contains(&id) && blocks(&a.text).0.contains_key(&id));
+        }
+        let rows = compare(&c, &before, &after, &Options::default()).unwrap();
+        assert!(failing(&rows).is_empty(), "{}", render(&rows));
+        (c, before, after, qi, id)
+    }
+
+    /// The text block of `id` in `text` replaced by `block`.
+    fn with_block(text: &str, id: &str, block: &str) -> String {
+        let (bl, _) = blocks(text);
+        text.replacen(&bl[id], block, 1)
+    }
+
+    /// The block of `id` in `text` as a label.
+    fn as_label(text: &str, id: &str) -> String {
+        let header = blocks(text).0[id].lines().next().unwrap().to_string();
+        format!(
+            "{header} \u{b7} held: sensitive\nlabel: \nOpen only if the task needs it: get_memory([\"{id}\"])\n\n"
+        )
+    }
+
+    #[test]
+    fn d1_judges_the_text_by_its_own_results() {
+        let (c, before, mut after, qi, id) = text_only(|it, _| it.plain());
+        let a = &mut after.queries[qi].fast;
+        a.text = with_block(&a.text, &id, &as_label(&a.text, &id));
+        let rows = compare(&c, &before, &after, &Options::default()).unwrap();
+        let d1 = rows.iter().find(|r| r.id == "d1").unwrap();
+        assert_eq!(d1.verdict, Verdict::Fail, "{}", render(&rows));
+        assert!(d1.detail.contains(&id), "{}", d1.detail);
+        assert!(!failing(&rows).contains(&"d2"), "{}", render(&rows));
+    }
+
+    #[test]
+    fn a3_judges_the_text_by_its_own_results() {
+        let (c, before, mut after, qi, id) = text_only(|it, _| it.plain() && it.source.is_none());
+        let key_of = before.meta.manifest.key_of();
+        let mem = c.memory(&key_of[&id]).unwrap();
+        let half: String = mem
+            .content
+            .chars()
+            .take(mem.content.chars().count() / 2)
+            .collect();
+        let a = &mut after.queries[qi].fast;
+        let block = blocks(&a.text).0[&id].replacen(&mem.content, &half, 1);
+        a.text = with_block(&a.text, &id, &block);
+        let rows = compare(&c, &before, &after, &Options::default()).unwrap();
+        assert_eq!(failing(&rows), ["a3"], "{}", render(&rows));
+        let a3 = rows.iter().find(|r| r.id == "a3").unwrap();
+        assert!(a3.detail.contains(&format!("{id} text ")), "{}", a3.detail);
+    }
+
+    /// A held result only the text has, shown there in full with no canary word: only its
+    /// missing label tells.
+    #[test]
+    fn d2_judges_the_text_by_its_own_results() {
+        let (c, before, mut after, qi, id) =
+            text_only(|it, _| matches!(it.see, See::Held(_)) && it.source.is_none());
+        let a = &mut after.queries[qi].fast;
+        let header = blocks(&a.text).0[&id]
+            .lines()
+            .next()
+            .unwrap()
+            .replace(" \u{b7} held: sensitive", "");
+        a.text = with_block(&a.text, &id, &format!("{header}\nx\nx\n\n"));
+        let rows = compare(&c, &before, &after, &Options::default()).unwrap();
+        let d2 = rows.iter().find(|r| r.id == "d2").unwrap();
+        assert_eq!(d2.verdict, Verdict::Fail, "{}", render(&rows));
+        assert!(
+            d2.detail.contains(&format!("{id} not a label in the text")),
+            "{}",
+            d2.detail
+        );
     }
 
     #[test]
