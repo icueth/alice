@@ -381,6 +381,21 @@ was opened in turn by 0d7fc3c and fe7ca19. Each recalled (whole, no gate), wrote
 marks were there, the marked items were labels again from another project's chat, whole from the `outside` project's
 own chat, and the memories the old binaries wrote were found.
 
+**Hidden titles and older builds.** `outside --hide-titles` is stored as the level `outside-hide-titles`, a
+value only this build knows. An A2 build without it (3aff021) cannot read the marks, so its gate fails closed:
+every item of every general read is a minimal `gate-error` label (no title, no topics, no body), in the project's
+own chat too, and `alice doctor` reports FAIL on its `read gate` line until you go forward again or a person sets
+the project back to `outside` or `off` with the new build. Builds before A2 (0d7fc3c, fe7ca19) have no gate and
+release everything, as above. An older A2 build reads the unknown level as no mark when it changes a mark or
+merges projects, so do not change marks or merge projects with it.
+
+Checked 2026-12-01 with real release builds: a store made by this build with a project marked `outside
+--hide-titles` was opened by 0d7fc3c (recalled whole, no gate; wrote a memory; doctor database OK) and by 3aff021
+(recall, JSON recall and context from another chat and from the project's own chat: no title, topic or body; 3
+items, all `held: gate-error`; it wrote a memory and opened one by id whole; `alice label list` showed the raw
+level; doctor FAIL `read gate`, database OK). `PRAGMA integrity_check` was `ok` after each. This build then read
+the mark back: bare labels from another chat, whole in the project's own chat, and both old builds' memories found.
+
 To switch the gate off without going back, set `ALICE_GATE_MODE=off` in the daemon's environment (prefer it to
 `config.toml`, which an older binary refuses when it holds a section it does not know). Marks stay in the table and
 apply again when the mode returns to `enforce`.
