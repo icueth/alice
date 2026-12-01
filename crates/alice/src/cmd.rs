@@ -1031,10 +1031,21 @@ pub fn set_full(full: bool) {
 }
 
 /// A person at a terminal (stdin and stdout): reads come whole, and a mark may be lowered.
-/// A guess, never proof (an agent's shell has no terminal, and could fake one).
+/// A guess, never proof: a shell an agent or a launcher started is never one, terminal or not
+/// (`alice_daemon::gate::AGENT_MARKERS`; review S4).
 fn on_terminal() -> bool {
     use std::io::IsTerminal;
-    std::io::stdout().is_terminal() && std::io::stdin().is_terminal()
+    let vars: Vec<(String, String)> = std::env::vars_os()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    std::io::stdout().is_terminal()
+        && std::io::stdin().is_terminal()
+        && !alice_daemon::gate::agent_shell(vars.iter().map(|(k, v)| (k.as_str(), v.as_str())))
 }
 
 /// The daemon, for a command: its reads declare the CLI and the launch's audience (read guard

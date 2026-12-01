@@ -184,6 +184,48 @@ pub fn context_line(id: &str, kind: &str, held: &Held) -> String {
     }
 }
 
+/// [`context_line`] no longer than `max` characters (the entry it replaces, review N3): the
+/// label is shortened (with `…`) to fit, or left out. The second value is how many characters
+/// the line still has over `max`: only a line without a label can, when the entry it replaces
+/// was shorter than the id and the reason alone (a few words at most).
+pub fn context_line_within(id: &str, kind: &str, held: &Held, max: usize) -> (String, usize) {
+    let full = context_line(id, kind, held);
+    let n = full.chars().count();
+    if n <= max {
+        return (full, 0);
+    }
+    let bare = context_line(
+        id,
+        kind,
+        &Held {
+            label: String::new(),
+            ..held.clone()
+        },
+    );
+    // The label and its ` · ` separator, at most: what is left of `max` after the bare line.
+    let room = max.saturating_sub(bare.chars().count());
+    if room >= " · ".len() + 2 && !held.is_error() {
+        let keep: String = held
+            .label
+            .chars()
+            .take(room - " · ".chars().count() - 1)
+            .collect();
+        let line = context_line(
+            id,
+            kind,
+            &Held {
+                label: format!("{}…", keep.trim_end()),
+                ..held.clone()
+            },
+        );
+        if line.chars().count() <= max {
+            return (line, 0);
+        }
+    }
+    let over = bare.chars().count().saturating_sub(max);
+    (bare, over)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,6 +238,30 @@ mod tests {
             matched_terms: vec!["ลูกค้า".into(), "อีเมล".into()],
             label: label.into(),
         }
+    }
+
+    #[test]
+    fn a_context_line_fits_the_entry_it_replaces() {
+        let id = "01JEXAMPLE0000000000000002";
+        let h = held("ขั้นตอนตรวจรายชื่อลูกค้าก่อนส่งอีเมลรอบเดือน");
+        let full = context_line(id, "howto", &h);
+        let n = full.chars().count();
+        assert_eq!(
+            context_line_within(id, "howto", &h, n + 5),
+            (full.clone(), 0)
+        );
+        let (cut, over) = context_line_within(id, "howto", &h, n - 10);
+        assert_eq!(over, 0);
+        assert!(cut.chars().count() <= n - 10, "{cut}");
+        assert!(
+            cut.contains("…") && cut.ends_with(&format!(" ({id})\n")),
+            "{cut}"
+        );
+        // Shorter than the bare line: the bare line, and what it is over.
+        let bare = format!("- [howto] · held: {} ({id})\n", h.reason);
+        let (line, over) = context_line_within(id, "howto", &h, 20);
+        assert_eq!(line, bare);
+        assert_eq!(over, bare.chars().count() - 20);
     }
 
     #[test]

@@ -481,7 +481,7 @@ impl Service {
             )
             .await
         {
-            Ok((c, items)) => {
+            Ok((c, items, _)) => {
                 g.note(items);
                 c.into_inner().text
             }
@@ -687,12 +687,25 @@ impl Service {
                     Some(held) => held.label.clone(),
                     None => h.body.clone().unwrap_or_else(|| h.snippet.clone()),
                 };
+                // A held row is its label only (review N4): its topic and its file's name are
+                // the item's own words, so they stay out (the caller's own room filter stays).
+                let (room, source_file) = if held.is_some() {
+                    (room_topic.clone().unwrap_or_default(), "")
+                } else {
+                    (
+                        room_topic
+                            .clone()
+                            .or_else(|| d.topics.first().cloned())
+                            .unwrap_or_default(),
+                        d.source_uri.as_deref().map(base_name).unwrap_or(""),
+                    )
+                };
                 let mut row = json!({
                     "drawer_id": d.legacy_id.clone().unwrap_or_else(|| h.id.clone()),
                     "text": text,
                     "wing": h.project,
-                    "room": room_topic.clone().or_else(|| d.topics.first().cloned()).unwrap_or_default(),
-                    "source_file": d.source_uri.as_deref().map(base_name).unwrap_or(""),
+                    "room": room,
+                    "source_file": source_file,
                     "source_path": "",
                     "created_at": h.created_at,
                     "filed_at": h.created_at,

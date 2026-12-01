@@ -3104,7 +3104,7 @@ impl Service {
         req: ContextRequest,
         aud: &Audience,
     ) -> Result<Released<ContextResponse>> {
-        let (out, items) = self.context_items(req, GatePath::P1, aud).await?;
+        let (out, items, _) = self.context_items(req, GatePath::P1, aud).await?;
         let (project, len) = (out.get().project.clone(), out.get().text.len());
         self.record(aud, Some(&project), items, len, GatePath::P1);
         Ok(out)
@@ -3118,7 +3118,7 @@ impl Service {
         req: ContextRequest,
         path: GatePath,
         aud: &Audience,
-    ) -> Result<(Released<ContextResponse>, Vec<Item>)> {
+    ) -> Result<(Released<ContextResponse>, Vec<Item>, usize)> {
         let _busy = self.activity.enter();
         refuse_off(aud)?;
         let marks = self.marks_for(aud).await;
@@ -3176,6 +3176,8 @@ impl Service {
                 ))
             })
             .await?;
+        // What held lines have over the entries they replaced (review N3).
+        let grown: usize = shown.iter().map(|i| i.grown).sum();
         let mut items: Vec<Item> = shown
             .into_iter()
             .map(|i| {
@@ -3198,7 +3200,7 @@ impl Service {
                 _ => out.text.push_str(&format!("\n({NOTE_TEAM_LATE})\n")),
             }
         }
-        Ok((guard.release(out), items))
+        Ok((guard.release(out), items, grown))
     }
 
     /// Records `items` for `aud` (when the log is on); an answer that showed none is recorded
@@ -3453,14 +3455,27 @@ impl Service {
                 mark_name(after.as_deref())
             )));
         }
-        self.writer
+        // The writer checks again against the mark as it is then (review N2): a change made
+        // between this read and the write cannot turn a raise into an unchecked lowering.
+        let (before, downgrade) = match self
+            .writer
             .submit(WriteOp::GateLabel {
                 owner_type,
                 owner_id: owner_id.clone(),
                 level,
                 label: req.label.clone(),
+                lowering_ok,
             })
-            .await?;
+            .await?
+        {
+            WriteOutcome::Marked { before, downgrade } => (before, downgrade),
+            other => {
+                return Err(AliceError::Other(format!(
+                    "a gate mark answered {}",
+                    other.name()
+                )));
+            }
+        };
         let outcome = if downgrade {
             Outcome::Downgrade
         } else {
@@ -6051,10 +6066,13 @@ impl Service {
                 ..ContextRequest::default()
             }
         };
-        let (out, items) = self.context_items(req, GatePath::P2, aud).await?;
+        let (out, items, grown) = self.context_items(req, GatePath::P2, aud).await?;
         let project = out.get().project.clone();
+        // A held line is no longer than the entry it replaced, but for a bare label over a
+        // very short entry (`grown`): the cut moves by that much, so every line the cut kept
+        // without the gate is kept whole (review N3). With no marks `grown` is 0.
         let out = out.map(|o| {
-            Some(crate::capture::cut_at_line_end(&o.text, BRIEFING_MAX_CHARS).to_string())
+            Some(crate::capture::cut_at_line_end(&o.text, BRIEFING_MAX_CHARS + grown).to_string())
         });
         let text = out.get().as_deref().unwrap_or_default();
         // What the cut left out was not given.

@@ -707,6 +707,71 @@ async fn mempalace_status_carries_the_gated_briefing() {
     );
 }
 
+/// Review N4: a held `mempalace_search` row is its label: no room (its topic) and no file name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_search_row_has_no_room_and_no_file() {
+    let f = fx(&[], |_| {}).await;
+    let id = f
+        .svc
+        .remember(RememberRequest {
+            content: "zebrafish payroll sheet of the team".into(),
+            kind: Some(alice_core::model::Kind::Fact),
+            topics: vec!["payrollroom".into()],
+            cwd: Some(f.alpha.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    f.svc
+        .label(
+            LabelRequest {
+                id: Some(id.clone()),
+                level: "sensitive".into(),
+                label: Some("team sheet".into()),
+                ..Default::default()
+            },
+            &Audience::new(Channel::Cli),
+        )
+        .await
+        .unwrap();
+    for _ in 0..500 {
+        let h = f.svc.health().await.unwrap();
+        if h.embed_backlog == 0 && h.judge_backlog == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let call = alice_daemon::compat::CompatCall {
+        tool: "mempalace_search".into(),
+        arguments: serde_json::json!({"query": "zebrafish payroll", "limit": 20}),
+        cwd: Some(f.alpha.clone()),
+        agent: Some("sweep".into()),
+        project_hint: None,
+    };
+    let v = f
+        .svc
+        .compat_call_for(call, &mcp_aud())
+        .await
+        .unwrap()
+        .into_inner();
+    let rows = v.value["results"].as_array().cloned().unwrap_or_default();
+    let row = rows
+        .iter()
+        .find(|r| r["alice_id"] == id.as_str())
+        .unwrap_or_else(|| panic!("the marked memory is found: {}", v.value));
+    assert!(row.get("held").is_some(), "{row}");
+    assert_eq!(row["room"], "", "{row}");
+    assert_eq!(row["source_file"], "", "{row}");
+    assert!(!row.to_string().contains("payroll sheet"), "{row}");
+    // A normal row keeps its room.
+    let normal = rows.iter().find(|r| r.get("held").is_none());
+    if let Some(n) = normal {
+        assert!(n.get("room").is_some(), "{n}");
+    }
+}
+
 /// Context and the briefing: a held memory is one line with its id in its section; the rest is
 /// what it was.
 #[tokio::test(flavor = "multi_thread")]

@@ -165,6 +165,9 @@ pub struct ContextItem {
     pub bytes: usize,
     /// The category of a memory shown as a held label.
     pub held: Option<String>,
+    /// Characters a held label's line has over the entry it replaced (0 but for an entry
+    /// shorter than a bare label line, [`crate::held::context_line_within`]).
+    pub grown: usize,
 }
 
 impl Briefing<'_> {
@@ -230,16 +233,24 @@ impl Briefing<'_> {
             cost += entry_cost;
             // A held memory keeps its place and the budget its entry had (§2.1, §2.6), so the
             // rest of the briefing is what it would be without the gate.
+            // Its line is no longer than the entry's (review N3), so a cut of the text by
+            // characters (the SessionStart briefing) keeps every line it kept without the gate.
             let held = (self.hold)(&m);
-            let entry = match &held {
-                Some(h) => crate::held::context_line(&m.id, m.kind.as_str(), h),
-                None => entry,
+            let (entry, grown) = match &held {
+                Some(h) => crate::held::context_line_within(
+                    &m.id,
+                    m.kind.as_str(),
+                    h,
+                    entry.chars().count(),
+                ),
+                None => (entry, 0),
             };
             self.items.push(ContextItem {
                 id: m.id.clone(),
                 project: m.project.clone(),
                 bytes: entry.len(),
                 held: held.map(|h| h.category),
+                grown,
             });
             body.push_str(&entry);
             self.shown.push(seq);
@@ -576,6 +587,73 @@ mod tests {
                     i.id == secret
                         || gated.contains(&format!("· held: sensitive · bank runbook ({})", i.id))
                 );
+            }
+        }
+    }
+
+    /// Review N3: the SessionStart briefing is this text cut to a number of characters at a
+    /// line end. Held lines are no longer than the entries they replace (over by `grown` at
+    /// most), so a cut moved by `grown` keeps every normal line the cut kept without the gate,
+    /// whole, wherever it falls.
+    #[test]
+    fn a_cut_by_characters_keeps_every_normal_line_it_kept_without_the_gate() {
+        let (_d, c, p) = setup("app");
+        let (tiny, _) = put(&c, &p, input(Kind::Warning, 5, "CANARY"));
+        let (long, _) = put(
+            &c,
+            &p,
+            input(
+                Kind::Fact,
+                5,
+                "CANARY bank login steps for the quarterly run",
+            ),
+        );
+        put(
+            &c,
+            &p,
+            input(Kind::Warning, 4, "the staging token rotates on mondays"),
+        );
+        put(&c, &p, input(Kind::Fact, 4, "the build uses cargo nextest"));
+        let label = "ขั้นตอนเข้าระบบธนาคารรอบไตรมาสพร้อมรายชื่อผู้อนุมัติทั้งหมด".repeat(2);
+        let hold = |m: &Memory| {
+            (m.id == tiny || m.id == long).then(|| crate::held::Held {
+                reason: crate::held::reason::SENSITIVE.into(),
+                category: crate::held::category::PERSON.into(),
+                label: label.clone(),
+                ..Default::default()
+            })
+        };
+        let (plain, _) = build_with_items(&c, &p, 1200, at(NOW)).unwrap();
+        let (gated, items) = build_gated(&c, &p, 1200, at(NOW), &hold).unwrap();
+        assert!(!gated.contains("CANARY"), "{gated}");
+        let grown: usize = items.iter().map(|i| i.grown).sum();
+        assert!(
+            grown > 0,
+            "the tiny entry is shorter than a bare label line"
+        );
+        assert!(gated.chars().count() <= plain.chars().count() + grown);
+        // `cut_at_line_end` of the daemon.
+        let cut = |t: &str, max: usize| -> String {
+            let Some((end, _)) = t.char_indices().nth(max) else {
+                return t.to_string();
+            };
+            if t[end..].starts_with('\n') {
+                return t[..end].to_string();
+            }
+            match t[..end].rfind('\n') {
+                Some(nl) => t[..=nl].to_string(),
+                None => t[..end].to_string(),
+            }
+        };
+        for max in 0..=plain.chars().count() {
+            let (a, b) = (cut(&plain, max), cut(&gated, max + grown));
+            let kept: Vec<&str> = b.lines().collect();
+            for line in a.lines().filter(|l| !l.contains("CANARY")) {
+                // A line cut at its end without its newline is not whole: the next cut has it.
+                if a.ends_with(line) && !plain.contains(&format!("{line}\n")) {
+                    continue;
+                }
+                assert!(kept.contains(&line), "{max}: {line:?} lost\n{a}\n--\n{b}");
             }
         }
     }

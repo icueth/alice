@@ -65,6 +65,43 @@ pub const PANE_ENV: &str = "ALICE_AUDIENCE_PANE";
 /// The audience variables (not settings: `alice config` and `doctor` leave them alone).
 pub const AUDIENCE_ENV: [&str; 5] = [CLI_ENV, PROVIDER_ENV, SESSION_ENV, PANE_ENV, LEVEL_ENV];
 
+/// Variables an agent or a launcher sets in the shells it starts (read guard A2, review S4).
+/// A CLI run with any of them set is not taken for a person at a terminal: its reads are gated
+/// and it cannot lower a mark, whatever its terminal says (`--full` still works, and is logged).
+/// `ALICE_AUDIENCE_LEVEL` is not one: a person may set it to see less.
+pub const AGENT_MARKERS: &[&str] = &[
+    CLI_ENV,
+    PROVIDER_ENV,
+    SESSION_ENV,
+    PANE_ENV,
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SESSION_ID",
+    "AI_AGENT",
+    "ALULA_PANE",
+    "AGENTSPACE_PANE",
+    "OPENRIG_SESSION",
+    "GEMINI_CLI",
+    "CURSOR_AGENT",
+    "AIDER_MODEL",
+];
+/// Prefixes of the same (Codex sets `CODEX_SANDBOX`, `CODEX_THREAD_ID`, … in its shells);
+/// [`AGENT_MARKER_EXCEPT`] are set by people too and do not count.
+pub const AGENT_MARKER_PREFIXES: &[&str] = &["CODEX_", "CLAUDE_CODE_"];
+/// Variables under [`AGENT_MARKER_PREFIXES`] a person's own shell profile may set.
+pub const AGENT_MARKER_EXCEPT: &[&str] = &["CODEX_HOME"];
+
+/// Whether a process with these variable `names` set was started by an agent or a launcher
+/// ([`AGENT_MARKERS`]). Empty values count as unset.
+pub fn agent_shell<'a>(set: impl IntoIterator<Item = (&'a str, &'a str)>) -> bool {
+    set.into_iter().any(|(k, v)| {
+        !v.is_empty()
+            && !AGENT_MARKER_EXCEPT.contains(&k)
+            && (AGENT_MARKERS.contains(&k)
+                || AGENT_MARKER_PREFIXES.iter().any(|p| k.starts_with(p)))
+    })
+}
+
 /// Distinct rows waiting for the writer at most; more are dropped (and counted).
 pub const BUFFER_ROWS: usize = 10_000;
 /// Rows per write of the log, at most: no write of the log holds the writer long.
@@ -1149,6 +1186,31 @@ pub fn query(conn: &rusqlite::Connection, q: &GateLogQuery) -> Result<Vec<GateRo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_shell_is_not_a_person() {
+        assert!(!agent_shell([
+            ("HOME", "/u"),
+            ("TERM", "xterm"),
+            ("CODEX_HOME", "/u/.codex")
+        ]));
+        assert!(
+            !agent_shell([(LEVEL_ENV, "titles")]),
+            "a person may see less"
+        );
+        assert!(!agent_shell([("CLAUDECODE", "")]), "empty is unset");
+        for k in [
+            "CLAUDECODE",
+            "ALICE_AUDIENCE_CLI",
+            "ALICE_AUDIENCE_SESSION",
+            "ALULA_PANE",
+            "CODEX_SANDBOX",
+            "CODEX_THREAD_ID",
+            "CLAUDE_CODE_ENTRYPOINT",
+        ] {
+            assert!(agent_shell([("HOME", "/u"), (k, "1")]), "{k}");
+        }
+    }
 
     #[test]
     fn declared_values_are_short_names_only() {

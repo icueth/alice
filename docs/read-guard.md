@@ -197,7 +197,23 @@ Marks are stored in the database (`gate_labels`), never in `.alice.toml`. A mark
 
 **Lowering a mark** (sensitive → normal or cleared, a project to a looser level or `off`) works only from the `alice`
 CLI on a terminal; over MCP there is no tool for it, and without a terminal it is refused. Every mark change is in the
-read log (path `label`, outcome `mark` or `downgrade`) and in the daemon's log.
+read log (path `label`, outcome `mark` or `downgrade`) and in the daemon's log. The writer checks the change against
+the mark as it is when the change is written, so a mark raised by another change in between is never lowered
+unchecked.
+
+**What counts as a person at a terminal.** The `alice` CLI takes a run for a person's only when stdin and stdout are
+terminals **and** none of the variables agents and launchers set in their shells is set (non-empty):
+`ALICE_AUDIENCE_CLI`, `ALICE_AUDIENCE_PROVIDER`, `ALICE_AUDIENCE_SESSION`, `ALICE_AUDIENCE_PANE`, `CLAUDECODE`,
+`CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_SESSION_ID`, `AI_AGENT`, `ALULA_PANE`, `AGENTSPACE_PANE`, `OPENRIG_SESSION`,
+`GEMINI_CLI`, `CURSOR_AGENT`, `AIDER_MODEL`, and any `CODEX_*` or `CLAUDE_CODE_*` variable except `CODEX_HOME`
+(`alice_daemon::gate::AGENT_MARKERS`). A shell with one of them set is gated like an agent and cannot lower a mark, even
+in a terminal window. `--full` still gives whole answers there, and is logged as `full`. `ALICE_AUDIENCE_LEVEL` is not
+a marker: a person may set it to see less. This is a guess, not proof: a process can unset variables.
+
+**Declarations over HTTP.** The HTTP API cannot see a terminal. Its label request's `tty: true` (with the CLI's client
+header) and the `X-Alice-Full: 1` header are declarations the `alice` CLI makes: any caller holding the daemon's token
+can make them too. The token is the boundary there. MCP has neither: an MCP chat cannot lower a mark or ask for whole
+answers.
 
 ### Which chat is reading
 
@@ -225,7 +241,10 @@ Open only if the task needs it: get_memory(["01JEXAMPLE0000000000000002"])
 
 `query terms found` lists the words of the agent's own query found in the item (`none` when it matched by meaning
 only). A held warning still shows as a warning. In context and the briefing a held memory is one line with its id, in
-its old section and slot. In JSON answers the item keeps its old fields, its `title` (and `snippet`) is the label text,
+its old section and slot, no longer than the entry it replaces (the label is shortened with `…` to fit). Only an entry
+shorter than a bare label line (`- [kind] · held: <reason> (<id>)`) gets a longer line; the SessionStart briefing's
+cut at 10,000 characters moves by that many characters, so it keeps every line it kept without the gate. A held
+`mempalace_search` row has an empty `room` (unless the call filtered by room) and `source_file`. In JSON answers the item keeps its old fields, its `title` (and `snippet`) is the label text,
 its content fields are empty, and it gains
 
 ```json
@@ -299,6 +318,9 @@ responder could still call an ungated read and send what it got. Two tests catch
 * **Team briefing text** from the team store is not gated by the person's own marks: team memories are shared by
   choice, and the team store has its own gate. Team recall results *are* gated in the personal daemon.
 * `mempalace_diary_read` logs each diary entry it returns as a whole row (its id), not per field.
+* **`matched_terms`** (`query terms found`) is computed on the item's stored text. It shows only words of the agent's
+  own query, but it confirms that such a word is in the item. A3 (credential references) must compute it on the
+  masked text, so a query that guesses a secret is never told it guessed right.
 * **A label shows the title** of a person-marked or `outside` item. A memory saved without a title takes its first
   line as the title, so a one-line memory's label is its whole text. For a project whose first lines are themselves
   sensitive, mark it `always` (labels show only category and topics), or give its memories titles.
