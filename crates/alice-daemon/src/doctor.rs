@@ -782,6 +782,18 @@ pub fn distill_check(v: &crate::distill::DistillView, distilled_today: u64) -> C
 /// The read log (read guard A1): a warning when it is off (its table could not be made), paused
 /// (too little free disk) or rows were lost since the daemon started (a failed write, a full
 /// buffer). Answers are never held back for it. `None` while it is fine.
+/// Read guard A2 (§2.10): marks that cannot be read hold every item a chat reads (a label
+/// without a title), so a store's answers are much poorer until they can be read again.
+pub fn gate_marks_check(error: Option<String>) -> Option<Check> {
+    let why = error?;
+    Some(check(
+        "read gate",
+        CheckStatus::Fail,
+        format!("its marks (gate_labels) cannot be read: {why}; every item a chat reads is held with a minimal label"),
+        Some("check `alice daemon logs` and the database (`alice doctor` integrity); restarting the daemon makes the table again if it is missing"),
+    ))
+}
+
 pub fn gate_log_check(st: &crate::gate::GateLogStatus) -> Option<Check> {
     let fix = "answers are not affected; free disk space and check `alice daemon logs`, or set gate.log = false";
     if let Some(why) = &st.off {
@@ -882,6 +894,9 @@ pub async fn daemon_checks(svc: &Service) -> alice_core::Result<Vec<Check>> {
         svc.settings_handle().loosening_waiting(),
     ));
     if let Some(c) = gate_log_check(&svc.gate_log_status()) {
+        out.push(c);
+    }
+    if let Some(c) = gate_marks_check(svc.check_gate_marks().await) {
         out.push(c);
     }
     if let Some(free) = free_disk_bytes(svc.home().root()) {

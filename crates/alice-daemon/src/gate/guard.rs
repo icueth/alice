@@ -220,7 +220,8 @@ impl Guard {
         )
     }
 
-    /// The gate with a decision that panics for item `id` (failure-injection tests).
+    /// The gate with a decision that panics for item `id`, or for an item whose title holds
+    /// it (failure-injection tests).
     pub fn with_fault(self, id: Option<String>) -> Self {
         let Some(id) = id else { return self };
         let i = &self.inner;
@@ -304,7 +305,7 @@ impl Guard {
             return Verdict::Release;
         }
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if self.inner.fault.as_deref() == Some(s.id) {
+            if self.faults(s) {
                 panic!("injected gate fault");
             }
         }));
@@ -316,7 +317,7 @@ impl Guard {
 
     fn decide_inner(&self, s: &Subject<'_>) -> std::result::Result<Verdict, String> {
         let i = &self.inner;
-        if i.fault.as_deref() == Some(s.id) {
+        if self.faults(s) {
             panic!("injected gate fault");
         }
         let marks = i.marks.as_ref().map_err(|e| format!("marks unreadable: {e}"))?;
@@ -378,6 +379,14 @@ impl Guard {
         } else {
             Verdict::Hold(held)
         })
+    }
+
+    /// Whether the injected fault is on `s`: its id, or its title holding the fault's text.
+    fn faults(&self, s: &Subject<'_>) -> bool {
+        self.inner
+            .fault
+            .as_deref()
+            .is_some_and(|f| s.id == f || (!f.is_empty() && s.title.contains(f)))
     }
 
     /// Wraps an answer every item of which was decided by this guard (each held one replaced by

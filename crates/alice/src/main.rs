@@ -18,6 +18,10 @@ struct Cli {
     /// Print machine-readable JSON.
     #[arg(long, global = true)]
     json: bool,
+    /// Show held memories whole (read guard): what an agent's chat gets as a label. On a
+    /// terminal reads are whole anyway; either way it is in the read log.
+    #[arg(long, global = true)]
+    full: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -54,9 +58,14 @@ enum Command {
     },
     /// Counts, review backlog and judge costs.
     Stats,
-    /// The read guard: what reads gave agents' chats (`gate log`).
+    /// The read guard: what reads gave agents' chats (`gate log`), and why an item is held
+    /// (`gate why <id>`).
     #[command(subcommand)]
     Gate(cmd::GateCmd),
+    /// The read guard's marks: hold a memory, a chunk or a whole project back from agents'
+    /// chats (`label set <id> sensitive`, `label project <slug> outside`).
+    #[command(subcommand)]
+    Label(cmd::LabelCmd),
     /// Backups of the database (`now` makes one; `list` shows them).
     #[command(subcommand)]
     Backup(cmd::BackupCmd),
@@ -171,6 +180,7 @@ fn main() -> std::process::ExitCode {
     // SIGPIPE stays ignored (Rust's default): with the default action, a write to a daemon
     // that died mid-request would kill a command before it could spool. A closed stdout
     // (`alice recall … | head`) comes back as `StdoutClosed` instead and ends quietly.
+    cmd::set_full(cli.full);
     match cmd::dispatch(cli.command, cli.json) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) if e.chain().any(|c| c.is::<cmd::StdoutClosed>()) => std::process::ExitCode::SUCCESS,

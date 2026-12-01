@@ -384,6 +384,15 @@ pub enum WriteOp {
         table: String,
         pages: i64,
     },
+    /// A person's gate mark (read guard A2): set (`level` `Some`) or remove one on a memory,
+    /// a chunk or a project (by id); answers `Done`.
+    GateLabel {
+        owner_type: alice_core::store::gate_labels::OwnerType,
+        owner_id: String,
+        /// `normal` / `sensitive` for an item, `outside` / `always` for a project.
+        level: Option<String>,
+        label: Option<String>,
+    },
     /// Rows of the read log (`gate_log`, read guard A1); answers `Done`.
     GateLog(Vec<crate::gate::GateRow>),
     /// Delete up to `limit` read-log rows older than `before`; answers `Count`.
@@ -2260,6 +2269,44 @@ fn apply(
         }
         WriteOp::GateLog(rows) => {
             crate::gate::insert_rows(conn, &rows)?;
+            WriteOutcome::Done
+        }
+        WriteOp::GateLabel {
+            owner_type,
+            owner_id,
+            level,
+            label,
+        } => {
+            use alice_core::store::gate_labels as gl;
+            let now = alice_core::ids::now_rfc3339();
+            match (owner_type, level) {
+                (gl::OwnerType::Project, l) => {
+                    let l = match l {
+                        None => None,
+                        Some(l) => Some(gl::ProjectLevel::parse(&l).ok_or_else(|| {
+                            AliceError::invalid(format!("a project takes outside, always or off, not {l}"))
+                        })?),
+                    };
+                    gl::set_project(conn, &owner_id, l, &now)?;
+                }
+                (t, None) => {
+                    gl::clear_item(conn, t, &owner_id)?;
+                }
+                (t, Some(l)) => {
+                    let l = gl::ItemLevel::parse(&l).ok_or_else(|| {
+                        AliceError::invalid(format!("a memory or chunk takes normal or sensitive, not {l}"))
+                    })?;
+                    let table = if t == gl::OwnerType::Chunk { "chunks" } else { "memories" };
+                    let hash: Option<String> = conn
+                        .query_row(
+                            &format!("SELECT content_hash FROM {table} WHERE id = ?1"),
+                            [&owner_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    gl::set_item(conn, t, &owner_id, l, label.as_deref(), hash.as_deref(), &now)?;
+                }
+            }
             WriteOutcome::Done
         }
         WriteOp::PruneGateLog { before, limit } => {

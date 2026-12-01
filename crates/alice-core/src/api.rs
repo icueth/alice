@@ -706,6 +706,19 @@ pub struct Health {
     /// systemd unit (`alice@<name>`), not by `alice service install`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub tenant: bool,
+    /// The read guard (read guard A2, design §5.3): its mode and the reader levels it supports.
+    /// Absent from an older daemon, which has no gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_gate: Option<ReadGate>,
+}
+
+/// What `health` says of the read guard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReadGate {
+    /// `enforce`, `shadow` or `off`.
+    pub mode: String,
+    /// The levels a reader may declare (`X-Alice-Level`, `ALICE_AUDIENCE_LEVEL`).
+    pub levels: Vec<String>,
 }
 
 /// The capture line of [`Health`] (SP2 spec §8.4), with distillation's state and counts.

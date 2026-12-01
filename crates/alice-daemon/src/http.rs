@@ -321,6 +321,15 @@ async fn ping(
     if st.svc.is_tenant() {
         capabilities.push(CAP_TENANT.to_string());
     }
+    // Read guard A2 (§5.3): a launcher that asks for `titles` or `off` checks this first.
+    if st.svc.settings().gate.mode != alice_core::settings::GateMode::Off {
+        capabilities.push(crate::gate::CAPABILITY.to_string());
+        capabilities.push(format!(
+            "{}-levels:{}",
+            crate::gate::CAPABILITY,
+            crate::gate::LEVELS.join(",")
+        ));
+    }
     Ok(Json(PingResponse {
         service: "alice".into(),
         instance: st.svc.instance().to_string(),
@@ -361,6 +370,33 @@ async fn gate_log(
     })?;
     Ok(Json(st.svc.gate_log(q).await?))
 }
+/// Every gate mark (`alice label list`, read guard A2): ids, levels, the person's label texts.
+async fn gate_labels(
+    State(st): State<AppState>,
+) -> ApiResult<Vec<alice_core::store::gate_labels::LabelRow>> {
+    Ok(Json(st.svc.labels().await?))
+}
+
+/// Sets, lowers or removes a gate mark (`alice label set|clear|project`). Lowering one needs the
+/// CLI's terminal (`X-Alice-Channel: cli` and `tty`); there is no MCP tool for it.
+async fn gate_label(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<crate::gate::labels::LabelRequest>,
+) -> ApiResult<crate::gate::labels::LabelAnswer> {
+    Ok(Json(
+        st.svc.label(req, &Audience::from_headers(&headers)).await?,
+    ))
+}
+
+/// Why the gate holds an item or not (`alice gate why <id>`).
+async fn gate_why(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<crate::gate::labels::GateWhy> {
+    Ok(Json(st.svc.gate_why(id).await?))
+}
+
 /// A project hint is set in-process by the MCP handlers and never comes from the wire: every
 /// handler that takes a request carrying one clears it on entry, through this function. The one
 /// exception is the team store (`--team-store`), whose callers are the personal daemons on the
@@ -1247,6 +1283,8 @@ pub fn router(svc: Arc<Service>, token: String, port: u16, shutdown: Cancellatio
         .route("/api/v1/memories/merge", post(merge))
         .route("/api/v1/stats", get(stats))
         .route("/api/v1/gate/log", get(gate_log))
+        .route("/api/v1/gate/labels", get(gate_labels).post(gate_label))
+        .route("/api/v1/gate/why/{id}", get(gate_why))
         .route("/api/v1/backups", get(list_backups).post(make_backup))
         .route("/api/v1/maintenance", get(maintenance_status))
         .route("/api/v1/maintenance/run", post(run_maintenance))

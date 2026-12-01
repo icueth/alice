@@ -47,7 +47,8 @@ macro_rules! instructions_head {
 - Call `remember` for decisions (with the reason), bug fixes (symptom, cause, fix), facts, how-tos, warnings and user preferences. One idea per memory; set `kind`.\n\
 - When a new memory replaces an old one, pass the old id in `supersedes`.\n\
 - Before ending a long task, `remember` a `handoff`: what is done, what is next, open questions.\n\
-- Use `assert_fact` and `query_facts` for stable relationships (X uses Y, service runs on host).\n"
+- Use `assert_fact` and `query_facts` for stable relationships (X uses Y, service runs on host).\n\
+- A `held` result is a label: open it with `get_memory` only when the task needs it.\n"
     };
 }
 

@@ -604,8 +604,9 @@ pub struct ServiceOptions {
     /// for when its hook gave no transcript path. `None`: never looked for (the default, so
     /// tests touch nothing outside their home); [`ServiceOptions::process_env`] sets it.
     pub codex_home: Option<PathBuf>,
-    /// Tests (read guard A2, §2.10): the gate's decision on the item with this id panics, to
-    /// show that it is held with a minimal label and nothing else changes.
+    /// Tests (read guard A2, §2.10): the gate's decision on the item with this id (or whose
+    /// title holds this text) panics, to show that it is held with a minimal label and nothing
+    /// else changes.
     pub gate_fault: Option<String>,
 }
 
@@ -3311,6 +3312,278 @@ impl Service {
         }
     }
 
+    /// Sets, raises, lowers or removes a person's gate mark (`alice label`, design §2.11). A
+    /// change that lowers a mark is refused unless the `alice` CLI declares a terminal (never
+    /// over MCP, which has no tool for it). Every change is in the read log (path `label`,
+    /// outcome `mark` or `downgrade`) and the daemon's log.
+    pub async fn label(
+        &self,
+        req: crate::gate::labels::LabelRequest,
+        aud: &Audience,
+    ) -> Result<crate::gate::labels::LabelAnswer> {
+        use crate::gate::labels::*;
+        use alice_core::store::gate_labels::{self as gl, OwnerType};
+        let _busy = self.activity.enter();
+        let lowering_ok = req.tty && aud.channel == crate::gate::Channel::Cli;
+        let (owner_type, owner_id, project, before, after, downgrade, level) =
+            match (&req.id, &req.project) {
+                (Some(_), Some(_)) | (None, None) => {
+                    return Err(AliceError::invalid(
+                        "name either a memory or chunk id, or a project (alice label set <id> …, alice label project <slug> …)",
+                    ));
+                }
+                (None, Some(slug)) => {
+                    let change = project_change(&req.level).ok_or_else(|| {
+                        AliceError::invalid(format!(
+                            "a project takes outside, always or off, not {}",
+                            req.level
+                        ))
+                    })?;
+                    let wanted = slug.clone();
+                    let (p, before) = self
+                        .read(move |c| {
+                            let p = projects::resolve_slug(c, &wanted)?.ok_or_else(|| {
+                                AliceError::NotFound(format!(
+                                    "project {wanted}; list them with `alice projects`"
+                                ))
+                            })?;
+                            let before = gl::project_level(c, &p.id)?;
+                            Ok((p, before))
+                        })
+                        .await?;
+                    (
+                        OwnerType::Project,
+                        p.id,
+                        Some(p.slug),
+                        before.map(|l| l.as_str().to_string()),
+                        change.map(|l| l.as_str().to_string()),
+                        project_rank(change) < project_rank(before),
+                        change.map(|l| l.as_str().to_string()),
+                    )
+                }
+                (Some(id), None) => {
+                    let change = item_change(&req.level).ok_or_else(|| {
+                        AliceError::invalid(format!(
+                            "a memory or chunk takes normal, sensitive or clear, not {}",
+                            req.level
+                        ))
+                    })?;
+                    let asked = id.clone();
+                    let (t, own, project, before) = self
+                        .read(move |c| {
+                            let found = if let Some(own) = memories::id_of(c, &asked)? {
+                                let slug: String = c.query_row(
+                                    "SELECT p.slug FROM memories m JOIN projects p ON p.id = m.project_id WHERE m.id = ?1",
+                                    [&own],
+                                    |r| r.get(0),
+                                )?;
+                                Some((OwnerType::Memory, own, slug))
+                            } else {
+                                c.query_row(
+                                    "SELECT c.id, p.slug FROM chunks c JOIN projects p ON p.id = c.project_id
+                                     WHERE c.id = ?1 OR c.legacy_id = ?1 ORDER BY c.seq LIMIT 1",
+                                    [&asked],
+                                    |r| Ok((OwnerType::Chunk, r.get(0)?, r.get(1)?)),
+                                )
+                                .optional()?
+                            };
+                            let (t, own, slug) = found.ok_or_else(|| {
+                                AliceError::NotFound(format!(
+                                    "memory or chunk {asked}; check the id returned by recall"
+                                ))
+                            })?;
+                            let before = gl::get(c, t, &own)?
+                                .and_then(|l| gl::ItemLevel::parse(&l.level));
+                            Ok((t, own, slug, before))
+                        })
+                        .await?;
+                    let after = match change {
+                        ItemChange::Set(l) => Some(l),
+                        ItemChange::Clear => None,
+                    };
+                    (
+                        t,
+                        own,
+                        Some(project),
+                        before.map(|l| l.as_str().to_string()),
+                        after.map(|l| l.as_str().to_string()),
+                        item_rank(after) < item_rank(before),
+                        after.map(|l| l.as_str().to_string()),
+                    )
+                }
+            };
+        if downgrade && !lowering_ok {
+            return Err(AliceError::invalid(format!(
+                "lowering a mark ({} → {}) is done by a person: run `alice label …` yourself in a terminal; an agent or a script cannot",
+                mark_name(before.as_deref()),
+                mark_name(after.as_deref())
+            )));
+        }
+        self.writer
+            .submit(WriteOp::GateLabel {
+                owner_type,
+                owner_id: owner_id.clone(),
+                level,
+                label: req.label.clone(),
+            })
+            .await?;
+        let outcome = if downgrade {
+            Outcome::Downgrade
+        } else {
+            Outcome::Mark
+        };
+        if downgrade {
+            tracing::warn!(id = %owner_id, kind = owner_type.as_str(), before = ?before, after = ?after, "a gate mark was lowered");
+        } else {
+            tracing::info!(id = %owner_id, kind = owner_type.as_str(), before = ?before, after = ?after, "a gate mark was set");
+        }
+        // Logged even when the read log is off for reads, and for Alice's own calls: a mark's
+        // change is never silent.
+        let row_aud = if aud.logged() {
+            aud.clone()
+        } else {
+            Audience::new(crate::gate::Channel::Cli)
+        };
+        self.gate.record(
+            &row_aud,
+            None,
+            vec![Item {
+                path: GatePath::Label,
+                id: Some(owner_id.clone()),
+                project: project.clone(),
+                project_id: None,
+                outcome,
+                bytes: 0,
+                category: Some(format!(
+                    "{}→{}",
+                    mark_name(before.as_deref()),
+                    mark_name(after.as_deref())
+                )),
+            }],
+        );
+        let what = match owner_type {
+            OwnerType::Project => format!("project {}", project.clone().unwrap_or_default()),
+            t => format!("{} {owner_id}", t.as_str()),
+        };
+        Ok(LabelAnswer {
+            owner_type,
+            owner_id,
+            project,
+            message: format!(
+                "{what}: {} → {}{}",
+                mark_name(before.as_deref()),
+                mark_name(after.as_deref()),
+                if downgrade { " (lowered; logged)" } else { "" }
+            ),
+            before: mark_name(before.as_deref()),
+            after: mark_name(after.as_deref()),
+            downgrade,
+        })
+    }
+
+    /// Every gate mark (`alice label list`).
+    pub async fn labels(&self) -> Result<Vec<alice_core::store::gate_labels::LabelRow>> {
+        let _busy = self.activity.enter();
+        self.read(alice_core::store::gate_labels::list).await
+    }
+
+    /// Why the gate holds a memory or chunk, or not (`alice gate why <id>`).
+    pub async fn gate_why(&self, id: String) -> Result<crate::gate::labels::GateWhy> {
+        use alice_core::store::gate_labels::{self as gl, OwnerType};
+        let _busy = self.activity.enter();
+        let asked = id.clone();
+        let (t, own, info, marks) = self
+            .read(move |c| {
+                let marks = gl::load(c);
+                if let Some(own) = memories::id_of(c, &asked)? {
+                    let info = subjects_of(c, std::slice::from_ref(&own))?
+                        .remove(&own)
+                        .unwrap_or_default();
+                    return Ok((OwnerType::Memory, own, info, marks));
+                }
+                let found: Option<(String, String, String)> = c
+                    .query_row(
+                        "SELECT c.id, p.slug, c.text FROM chunks c JOIN projects p ON p.id = c.project_id
+                         WHERE c.id = ?1 OR c.legacy_id = ?1 ORDER BY c.seq LIMIT 1",
+                        [&asked],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                let (own, project, text) = found.ok_or_else(|| {
+                    AliceError::NotFound(format!("memory or chunk {asked}; check the id returned by recall"))
+                })?;
+                Ok((
+                    OwnerType::Chunk,
+                    own,
+                    SubjectInfo {
+                        project,
+                        body: text,
+                        ..Default::default()
+                    },
+                    marks,
+                ))
+            })
+            .await?;
+        let mode = self.settings().gate.mode;
+        let marks = marks.map_err(|e| e.to_string());
+        let person = marks.as_ref().ok().and_then(|m| m.items.get(&own).cloned());
+        let project_mark = marks
+            .as_ref()
+            .ok()
+            .and_then(|m| m.projects.get(&info.project).copied());
+        let aud = Audience::new(crate::gate::Channel::Mcp);
+        let say = |chat: Option<String>| -> String {
+            let g = Guard::new(mode, &aud, chat, marks.clone());
+            match g.decide(&info.subject(&own)) {
+                crate::gate::Verdict::Hold(h) => format!("held ({})", h.category),
+                crate::gate::Verdict::Shadow(h) => format!("full (shadow mode: would be held, {})", h.category),
+                _ => "full".into(),
+            }
+        };
+        let own_chat = say(Some(info.project.clone()));
+        let other_chat = say(None);
+        let explanation = match (&marks, &person, project_mark) {
+            (Err(e), _, _) => format!("the marks cannot be read ({e}): every item is held with a minimal label"),
+            (_, Some(p), _) if p.level == gl::ItemLevel::Sensitive => {
+                "a person marked it sensitive (alice label set): held from every chat's general reads; get_memory opens it".into()
+            }
+            (_, Some(_), _) => "a person marked it normal: released whatever its project's mark".into(),
+            (_, None, Some(gl::ProjectLevel::Outside)) => format!(
+                "its project {} is marked outside: held from chats of other projects (and of none), released in its own",
+                info.project
+            ),
+            (_, None, Some(gl::ProjectLevel::Always)) => format!(
+                "its project {} is marked always: held from every chat, its own included, without its title",
+                info.project
+            ),
+            (_, None, None) => "no mark: released as stored".into(),
+        };
+        Ok(crate::gate::labels::GateWhy {
+            id: own.clone(),
+            owner_type: t,
+            project: info.project.clone(),
+            mode: mode.as_str().into(),
+            person: person.as_ref().map(|p| p.level.as_str().to_string()),
+            label: person.and_then(|p| p.label),
+            project_mark: project_mark.map(|l| l.as_str().to_string()),
+            own_chat,
+            other_chat,
+            explanation,
+        })
+    }
+
+    /// Reads the gate's marks now (`alice doctor`): why they cannot be read, if they cannot.
+    pub async fn check_gate_marks(&self) -> Option<String> {
+        if self.settings().gate.mode == GateMode::Off {
+            return None;
+        }
+        let e = self
+            .marks_for(&Audience::new(crate::gate::Channel::Http))
+            .await
+            .err();
+        e.or_else(|| self.gate_marks_error())
+    }
+
     /// Why the gate's marks could not be read the last time they were asked for (`doctor`).
     pub fn gate_marks_error(&self) -> Option<String> {
         self.gate_marks_error.lock().clone()
@@ -5399,6 +5672,7 @@ impl Service {
         self.health_reads
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let settings_warnings = self.settings.warnings();
+        let gate_mode = self.settings().gate.mode;
         let settings_errors = self.settings.errors();
         let config_degraded = self.settings.config_degraded();
         let instance = self.instance.clone();
@@ -5444,6 +5718,10 @@ impl Service {
                 Ok(c.query_row(sql, [], |r| r.get::<_, i64>(0))? as u64)
             };
             Ok(Health {
+                read_gate: Some(ReadGate {
+                    mode: gate_mode.as_str().into(),
+                    levels: crate::gate::LEVELS.iter().map(|l| l.to_string()).collect(),
+                }),
                 service: "alice".into(),
                 instance,
                 version: env!("CARGO_PKG_VERSION").into(),

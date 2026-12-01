@@ -711,6 +711,23 @@ impl DaemonClient {
     pub async fn stats(&self) -> Result<crate::gate::Released<Stats>> {
         self.get_json("/api/v1/stats").await.map(released)
     }
+    /// Sets, lowers or removes a gate mark (read guard A2).
+    pub async fn label(
+        &self,
+        r: &crate::gate::labels::LabelRequest,
+    ) -> Result<crate::gate::labels::LabelAnswer> {
+        self.call("/api/v1/gate/labels", r, Duration::from_secs(10))
+            .await
+    }
+    /// Every gate mark.
+    pub async fn labels(&self) -> Result<Vec<alice_core::store::gate_labels::LabelRow>> {
+        self.get_json("/api/v1/gate/labels").await
+    }
+    /// Why the gate holds a memory or chunk, or not.
+    pub async fn gate_why(&self, id: &str) -> Result<crate::gate::labels::GateWhy> {
+        self.get_json(&format!("/api/v1/gate/why/{}", path_segment(id)))
+            .await
+    }
     /// The read log's rows (read guard A1), newest first.
     pub async fn gate_log(
         &self,

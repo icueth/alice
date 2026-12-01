@@ -33,6 +33,7 @@
 //! is not recorded.
 
 mod guard;
+pub mod labels;
 pub use guard::*;
 
 use crate::writer::{WriteOp, WriterHandle};
@@ -149,6 +150,9 @@ pub enum Path {
     /// The change history (`alice history`, `/api/v1/events`, its stream): content with no
     /// code of its own, so its channel's code.
     History,
+    /// A change of a gate mark (`alice label`, read guard A2): no content, logged so that every
+    /// change, a lowered one above all, can be found.
+    Label,
 }
 
 impl Path {
@@ -166,6 +170,7 @@ impl Path {
             Path::P9 => "P9",
             Path::P10 => "P10",
             Path::History => channel.code().unwrap_or("P13"),
+            Path::Label => "label",
         }
     }
 }
@@ -228,6 +233,9 @@ pub const HTTP_ROUTES: &[(&str, Option<Path>)] = &[
     ("/api/v1/doctor", None),
     ("/api/v1/reviews/counts", None),
     ("/api/v1/gate/log", None),
+    // Read guard A2: the marks (ids, levels, the person's own label texts; no content).
+    ("/api/v1/gate/labels", None),
+    ("/api/v1/gate/why/{id}", None),
     ("/api/v1/backups", None),
     ("/api/v1/maintenance", None),
     ("/api/v1/maintenance/run", None),
@@ -485,6 +493,10 @@ pub enum Outcome {
     Dropped,
     /// Given as a label (read guard A2); in shadow mode, released but would have been.
     Held,
+    /// A gate mark was set or raised (`alice label`).
+    Mark,
+    /// A gate mark was lowered (`alice label`, on a terminal only).
+    Downgrade,
 }
 
 impl Outcome {
@@ -493,6 +505,8 @@ impl Outcome {
             Outcome::Full => "full",
             Outcome::Dropped => "dropped",
             Outcome::Held => "held",
+            Outcome::Mark => "mark",
+            Outcome::Downgrade => "downgrade",
         }
     }
 }
