@@ -555,7 +555,7 @@ pub async fn prepare(
     repeats: usize,
     judge_port: u16,
     judge_key: &str,
-    marks: bool,
+    marks: Option<crate::gate::Profile>,
 ) -> Result<Prepared> {
     let manifest: Manifest = serde_json::from_slice(
         &std::fs::read(store.join("manifest.json"))
@@ -623,8 +623,8 @@ pub async fn prepare(
         d,
         access: 0,
     };
-    if marks {
-        p.apply_marks(corpus).await?;
+    if let Some(profile) = marks {
+        p.apply_marks(corpus, profile).await?;
     }
     p.access = p.access_total().await?;
     Ok(p)
@@ -653,8 +653,8 @@ impl Call<'_> {
 impl Prepared {
     /// Applies the marks of [`crate::gate::plan`] through this binary's own CLI, against its
     /// running daemon; records each command and its answer. Any failure stops the run.
-    async fn apply_marks(&mut self, corpus: &Corpus) -> Result<()> {
-        let mut marks = crate::gate::plan(corpus, &self.meta.manifest);
+    async fn apply_marks(&mut self, corpus: &Corpus, profile: crate::gate::Profile) -> Result<()> {
+        let mut marks = crate::gate::plan(corpus, &self.meta.manifest, profile);
         eprintln!("readguard: applying {} marks", marks.len());
         for m in &mut marks {
             let out = scrubbed(&self.bin, &self.home)

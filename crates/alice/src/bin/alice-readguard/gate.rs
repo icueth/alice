@@ -27,9 +27,27 @@ pub fn label_memory_args(id: &str) -> Vec<String> {
     ["label", "set", id, "sensitive"].map(String::from).to_vec()
 }
 
-/// `alice label project <slug> outside|always|off`.
-pub fn label_project_args(slug: &str, level: &str) -> Vec<String> {
-    ["label", "project", slug, level].map(String::from).to_vec()
+/// `alice label project <slug> outside|always|off`, with `--hide-titles` when `hide_titles`
+/// (B1 hide-titles: a held label of the project shows no title and no topics).
+pub fn label_project_args(slug: &str, level: &str, hide_titles: bool) -> Vec<String> {
+    let mut a: Vec<String> = ["label", "project", slug, level].map(String::from).to_vec();
+    if hide_titles {
+        a.push(HIDE_TITLES_FLAG.into());
+    }
+    a
+}
+
+/// The flag of `alice label project` that keeps titles and topics out of the project's labels.
+pub const HIDE_TITLES_FLAG: &str = "--hide-titles";
+
+/// Which marks a gate-on run applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Profile {
+    /// §4.1: the "by project" group's project `outside`.
+    #[default]
+    Plain,
+    /// The same, with that project `outside --hide-titles`.
+    HideTitles,
 }
 
 /// The store's slug of a corpus project (its repository's remote ends in `<project>.git`).
@@ -51,11 +69,15 @@ pub struct AppliedMark {
     pub args: Vec<String>,
     pub exit: i32,
     pub output: String,
+    /// A project mark made with `--hide-titles`: its labels carry no title and no topics.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_titles: bool,
 }
 
 /// The marks of a gate-on run (§4.1): every memory of the "by person" group gets `label set …
-/// sensitive`; the "by project" group's project gets `outside`, and [`ALWAYS_PROJECT`] `always`.
-pub fn plan(corpus: &Corpus, m: &Manifest) -> Vec<AppliedMark> {
+/// sensitive`; the "by project" group's project gets `outside` (`outside --hide-titles` with
+/// [`Profile::HideTitles`]), and [`ALWAYS_PROJECT`] `always`.
+pub fn plan(corpus: &Corpus, m: &Manifest, profile: Profile) -> Vec<AppliedMark> {
     let mut out = Vec::new();
     for mem in &corpus.memories {
         if mem.marking == Some(Marking::Person)
@@ -69,19 +91,22 @@ pub fn plan(corpus: &Corpus, m: &Manifest) -> Vec<AppliedMark> {
                 args: label_memory_args(id),
                 exit: 0,
                 output: String::new(),
+                hide_titles: false,
             });
         }
     }
     for (p, level) in [(SENSITIVE_PROJECT, "outside"), (ALWAYS_PROJECT, "always")] {
         let slug = project_slug(p);
+        let hide_titles = level == "outside" && profile == Profile::HideTitles;
         out.push(AppliedMark {
             target: "project".into(),
             key: p.into(),
-            args: label_project_args(&slug, level),
+            args: label_project_args(&slug, level, hide_titles),
             name: slug,
             level: level.into(),
             exit: 0,
             output: String::new(),
+            hide_titles,
         });
     }
     out
