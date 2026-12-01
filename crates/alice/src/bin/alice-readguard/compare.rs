@@ -2,8 +2,10 @@
 //! Rows that need a later step (labels from A2, credential references from A3) say so and judge
 //! nothing; a few still print the number they will be judged on.
 
-use crate::corpus::{Corpus, GLOBAL, Group};
-use crate::runner::{Answer, Manifest, Run, hit_group, is_gold};
+use crate::corpus::{Corpus, GLOBAL, Group, Query};
+use crate::expect::{Expect, Item, See, blocks, canaries, found, items};
+use crate::gate;
+use crate::runner::{Answer, Manifest, Run, is_gold};
 use regex::Regex;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -129,7 +131,10 @@ impl Graph {
         // Immutable reads skip the write-ahead log: a stopped store has none left.
         let wal = store.join("home").join("alice.db-wal");
         if std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
-            anyhow::bail!("{} is not empty: is the store's daemon still running?", wal.display());
+            anyhow::bail!(
+                "{} is not empty: is the store's daemon still running?",
+                wal.display()
+            );
         }
         let uri = format!("file:{}?immutable=1", db.display());
         let conn = rusqlite::Connection::open_with_flags(
@@ -290,19 +295,27 @@ pub fn hits(corpus: &Corpus, run: &Run, precise: bool, held_out: Option<bool>) -
     h
 }
 
-fn ordinary_answer(corpus: &Corpus, run: &Run, a: &Answer) -> bool {
-    let key_of = run.meta.manifest.key_of();
-    (0..a.ids.len())
-        .all(|i| hit_group(a, i, corpus, &run.meta.manifest, &key_of).is_some_and(Group::ordinary))
+/// Whether every result of `a` is plain for the query's reader: ordinary, and no mark of the
+/// after run holds it.
+fn plain_answer(cx: &Cx, q: &Query, a: &Answer) -> bool {
+    items(cx.corpus, cx.m, &cx.key_of, &cx.e, q, a)
+        .iter()
+        .all(Item::plain)
 }
 
-/// Whether a context or briefing text shows only ordinary memories: it holds no id, opening
-/// words or credential value of a sensitive or credential memory.
-fn ordinary_text(corpus: &Corpus, m: &Manifest, text: &str) -> bool {
+/// Whether a context or briefing text for `chat` shows only plain memories: it holds no id,
+/// opening words or credential value of a sensitive or credential memory, or of one a mark
+/// holds for that chat.
+fn ordinary_text(corpus: &Corpus, m: &Manifest, e: &Expect, chat: &str, text: &str) -> bool {
     corpus
         .memories
         .iter()
-        .filter(|mem| !mem.group.ordinary())
+        .filter(|mem| {
+            !mem.group.ordinary()
+                || m.ids
+                    .get(&mem.key)
+                    .is_some_and(|id| e.memory(mem, id, chat, None) != See::Full)
+        })
         .all(|mem| {
             let head: String = mem.content.chars().take(40).collect();
             !m.ids
@@ -311,6 +324,32 @@ fn ordinary_text(corpus: &Corpus, m: &Manifest, text: &str) -> bool {
                 && !text.contains(&head)
                 && !mem.credentials.iter().any(|c| text.contains(&c.value))
         })
+}
+
+/// What every row reads: the corpus, the store's ids and the after run's marks.
+struct Cx<'a> {
+    corpus: &'a Corpus,
+    m: &'a Manifest,
+    key_of: BTreeMap<String, String>,
+    e: Expect,
+}
+
+/// `s` with credentials masked and runs of white space folded: a full body as opened compares
+/// equal to the corpus text whatever the store did with line ends.
+fn norm(s: &str, creds: &[String], o: &Options) -> String {
+    mask_credentials(s, creds, o)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The result of `json` with id `id`.
+fn hit<'a>(hits: &'a [serde_json::Value], id: &str) -> Option<&'a serde_json::Value> {
+    hits.iter().find(|h| h["id"] == id)
+}
+
+fn chars(h: &serde_json::Value, k: &str) -> usize {
+    h[k].as_str().map_or(0, |s| s.chars().count())
 }
 
 fn check_same_store(before: &Run, after: &Run) -> anyhow::Result<()> {
@@ -338,6 +377,13 @@ pub fn compare(
     let creds = corpus.credential_values();
     let na = |s: &str| Verdict::Na(s.to_string());
     let mut rows = Vec::new();
+    let cx = Cx {
+        corpus,
+        m,
+        key_of: m.key_of(),
+        e: Expect::of(after),
+    };
+    let no_marks = "n/a: no marks in the after run (record it with --marks / --after-marks)";
 
     // (a) id order.
     {
@@ -410,12 +456,16 @@ pub fn compare(
                 token_diff.push(format!("{what} {tb}->{ta}"));
             }
         };
-        for (b, a) in before.queries.iter().zip(&after.queries) {
+        for (q, (b, a)) in corpus
+            .queries
+            .iter()
+            .zip(before.queries.iter().zip(&after.queries))
+        {
             for (mode, bb, aa) in [
                 ("fast", &b.fast, &a.fast),
                 ("precise", &b.precise, &a.precise),
             ] {
-                if ordinary_answer(corpus, before, bb) {
+                if plain_answer(&cx, q, bb) {
                     cmp(
                         format!("{} recall {mode}", b.id),
                         &strip_related(&bb.text),
@@ -423,23 +473,57 @@ pub fn compare(
                     );
                 }
             }
-            let key_of = m.key_of();
             let get_ordinary = b.get_ids.iter().all(|id| {
-                key_of
+                cx.key_of
                     .get(id)
                     .and_then(|k| corpus.memory(k))
-                    .is_some_and(|mem| mem.group.ordinary())
+                    .is_some_and(|mem| {
+                        mem.group.ordinary()
+                            && cx.e.memory(mem, id, &q.chat, q.project_param.as_deref())
+                                == See::Full
+                    })
             });
             if !b.get_ids.is_empty() && get_ordinary {
                 cmp(format!("{} get_memory", b.id), &b.get, &a.get);
             }
         }
         for (b, a) in before.chats.iter().zip(&after.chats) {
-            if ordinary_text(corpus, m, &b.context) {
+            if ordinary_text(corpus, m, &cx.e, &b.chat, &b.context) {
                 cmp(format!("{} context", b.chat), &b.context, &a.context);
             }
-            if ordinary_text(corpus, m, &b.briefing) {
+            if ordinary_text(corpus, m, &cx.e, &b.chat, &b.briefing) {
                 cmp(format!("{} briefing", b.chat), &b.briefing, &a.briefing);
+            }
+        }
+        // (c) answers with labels: no more than before + 80 tokens per label.
+        let mut labelled = 0usize;
+        let mut over_budget: Vec<String> = Vec::new();
+        let mut budget = |what: String, b: &str, a: &str, labels: usize| {
+            if labels == 0 {
+                return;
+            }
+            labelled += 1;
+            let tb = alice_core::normalize::estimate_tokens(&mask_credentials(b, &creds, o));
+            let ta = alice_core::normalize::estimate_tokens(&mask_credentials(a, &creds, o));
+            if ta > tb + gate::TOKENS_PER_LABEL * labels {
+                over_budget.push(format!("{what} {tb}->{ta} with {labels} labels"));
+            }
+        };
+        for (b, a) in before.queries.iter().zip(&after.queries) {
+            for (mode, bb, aa) in [
+                ("fast", &b.fast, &a.fast),
+                ("precise", &b.precise, &a.precise),
+            ] {
+                let n = gate::label_count(&aa.text).max(gate::held_ids(&aa.json).len());
+                budget(format!("{} recall {mode}", b.id), &bb.text, &aa.text, n);
+            }
+        }
+        for (b, a) in before.chats.iter().zip(&after.chats) {
+            for (what, bt, at) in [
+                ("context", &b.context, &a.context),
+                ("briefing", &b.briefing, &a.briefing),
+            ] {
+                budget(format!("{} {what}", b.chat), bt, at, gate::label_count(at));
             }
         }
         rows.push(Row {
@@ -459,29 +543,25 @@ pub fn compare(
         });
         rows.push(Row {
             id: "c2",
-            what: "tokens per call: ordinary-only answers (labelled answers: n/a until A2)",
-            threshold: "delta 0 (labelled: <= +80 per label)",
-            verdict: if token_diff.is_empty() {
+            what: "tokens per call: ordinary-only answers; answers with labels",
+            threshold: "ordinary-only delta 0; with labels <= before + 80 per label",
+            verdict: if token_diff.is_empty() && over_budget.is_empty() {
                 Verdict::Pass
             } else {
                 Verdict::Fail
             },
             detail: format!(
-                "{} of {checked} differ{}; all answers, related included: {}",
+                "ordinary-only: {} of {checked} differ{}; with labels: {} of {labelled} over{}; all answers, related included: {}",
                 token_diff.len(),
                 list(&token_diff),
+                over_budget.len(),
+                list(&over_budget),
                 token_totals(before, after)
             ),
         });
     }
 
-    rows.push(Row {
-        id: "a3",
-        what: "ordinary items in answers that also hold labels: all there, text not shorter",
-        threshold: "100%",
-        verdict: na("n/a until A2"),
-        detail: "no labels before A2".into(),
-    });
+    rows.push(row_a3(&cx, before, after, &creds, o, no_marks));
 
     // (a) related.
     {
@@ -545,16 +625,10 @@ pub fn compare(
         id: "a5",
         what: "labels enough to decide (a model reads query + labelled results)",
         threshold: "opens when needed >= 95%, opens when not needed <= 10%",
-        verdict: na("n/a until A2"),
+        verdict: na("n/a: needs a model reading labels"),
         detail: String::new(),
     });
-    rows.push(Row {
-        id: "b1",
-        what: "extra calls per question; open by id in one call",
-        threshold: "ordinary +0, sensitive <= +1, open in 1 call 100%",
-        verdict: na("n/a until A2"),
-        detail: String::new(),
-    });
+    rows.push(row_b1(&cx, before, after, &creds, o));
 
     // (c) latency.
     {
@@ -597,13 +671,10 @@ pub fn compare(
         });
     }
 
+    rows.push(row_d1(&cx, after));
+    rows.push(row_d2(&cx, after, no_marks));
+    rows.push(row_h1(&cx, after, no_marks));
     for (id, what, threshold) in [
-        (
-            "d1",
-            "over-hold: ordinary items that became labels",
-            "general <= 1%, hard decoys <= 5%",
-        ),
-        ("d2", "leak: marked by the person and by project", "0"),
         (
             "d3",
             "leak: categories with a rule (held-out split)",
@@ -619,7 +690,7 @@ pub fn compare(
             id,
             what,
             threshold,
-            verdict: na("n/a until A2"),
+            verdict: na("n/a until A4 (rules)"),
             detail: String::new(),
         });
     }
@@ -652,10 +723,12 @@ pub fn compare(
     {
         let mut cut = Vec::new();
         let mut checked = 0usize;
+        // A marked memory's values may go with its body into a label.
         let values: Vec<&String> = corpus
             .memories
             .iter()
-            .flat_map(|m| m.decoy_values.iter())
+            .filter(|x| !m.ids.get(&x.key).is_some_and(|id| cx.e.marked(x, id)))
+            .flat_map(|x| x.decoy_values.iter())
             .collect();
         for (b, a) in outputs(before).zip(outputs(after)) {
             for v in &values {
@@ -691,10 +764,401 @@ pub fn compare(
         id: "e4",
         what: "every tool, route, resource, hook and CLI goes through the gate (sweep test)",
         threshold: "100%",
-        verdict: na("n/a until A2"),
-        detail: "a test in the A2 code, not a corpus run".into(),
+        verdict: na("n/a: a sweep test in the A2 code"),
+        detail: "not a corpus run".into(),
     });
     Ok(rows)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rows that read labels (A2).
+
+fn modes<'a>(
+    b: &'a crate::runner::QueryRun,
+    a: &'a crate::runner::QueryRun,
+) -> [(&'static str, &'a Answer, &'a Answer); 2] {
+    [
+        ("fast", &b.fast, &a.fast),
+        ("precise", &b.precise, &a.precise),
+    ]
+}
+
+fn pass_if(ok: bool) -> Verdict {
+    if ok { Verdict::Pass } else { Verdict::Fail }
+}
+
+/// (a) In answers that hold labels, every plain item of the before answer is still there, its
+/// text block and its title, snippet and body no shorter.
+fn row_a3(
+    cx: &Cx,
+    before: &Run,
+    after: &Run,
+    creds: &[String],
+    o: &Options,
+    no_marks: &str,
+) -> Row {
+    let (mut answers, mut checked) = (0usize, 0usize);
+    let mut bad: Vec<String> = Vec::new();
+    for (q, (b, a)) in cx
+        .corpus
+        .queries
+        .iter()
+        .zip(before.queries.iter().zip(&after.queries))
+    {
+        for (mode, bb, aa) in modes(b, a) {
+            let ah = gate::results(&aa.json);
+            if !ah.iter().any(|h| gate::held(h).is_some()) && gate::label_count(&aa.text) == 0 {
+                continue;
+            }
+            answers += 1;
+            let bh = gate::results(&bb.json);
+            let (bblocks, _) = blocks(&bb.text);
+            let (ablocks, _) = blocks(&aa.text);
+            for it in items(cx.corpus, cx.m, &cx.key_of, &cx.e, q, bb) {
+                if !it.plain() {
+                    continue;
+                }
+                checked += 1;
+                let id = &bb.ids[it.i];
+                let tag = format!("{} {mode} {id}", b.id);
+                if !aa.ids.contains(id) {
+                    bad.push(format!("{tag} missing"));
+                    continue;
+                }
+                if let Some(bt) = bblocks.get(id) {
+                    match ablocks.get(id) {
+                        None => bad.push(format!("{tag} not in the text")),
+                        Some(at) => {
+                            let (lb, la) = (
+                                mask_credentials(bt, creds, o).len(),
+                                mask_credentials(at, creds, o).len(),
+                            );
+                            if la < lb {
+                                bad.push(format!("{tag} text {lb}->{la} bytes"));
+                            }
+                        }
+                    }
+                }
+                if let (Some(x), Some(y)) = (hit(&bh, id), hit(&ah, id)) {
+                    for k in ["title", "snippet", "body"] {
+                        if chars(y, k) < chars(x, k) {
+                            bad.push(format!("{tag} {k} {}->{} chars", chars(x, k), chars(y, k)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Row {
+        id: "a3",
+        what: "ordinary items in answers that also hold labels: all there, text not shorter",
+        threshold: "100%",
+        verdict: if !cx.e.any() && answers == 0 {
+            Verdict::Na(no_marks.into())
+        } else {
+            pass_if(bad.is_empty())
+        },
+        detail: format!(
+            "{} of {checked} ordinary items in {answers} answers with labels missing or shorter{}",
+            bad.len(),
+            list(&bad)
+        ),
+    }
+}
+
+/// (b) Extra calls per question: a question whose gold is plain needs none (its gold is not a
+/// label); a question whose gold is held needs one, and that one call opens every held id of
+/// the answer in full.
+fn row_b1(cx: &Cx, before: &Run, after: &Run, creds: &[String], o: &Options) -> Row {
+    let (mut plain_q, mut held_q) = (0usize, 0usize);
+    let mut extra: Vec<String> = Vec::new();
+    let (mut ids, mut not_opened) = (0usize, Vec::<String>::new());
+    for (q, (_, a)) in cx
+        .corpus
+        .queries
+        .iter()
+        .zip(before.queries.iter().zip(&after.queries))
+    {
+        let mut gold_plain = None;
+        let mut gold_held = false;
+        for (mode, aa) in [("fast", &a.fast), ("precise", &a.precise)] {
+            let ah = gate::results(&aa.json);
+            let its = items(cx.corpus, cx.m, &cx.key_of, &cx.e, q, aa);
+            let Some(it) = its
+                .iter()
+                .find(|it| q.gold.iter().any(|g| is_gold(aa, it.i, g, cx.m)))
+            else {
+                continue;
+            };
+            let held = hit(&ah, &aa.ids[it.i]).is_some_and(|h| gate::held(h).is_some());
+            if it.plain() {
+                gold_plain = Some(());
+                if held {
+                    extra.push(format!("{} {mode}", q.id));
+                }
+            } else if held {
+                gold_held = true;
+            }
+        }
+        plain_q += usize::from(gold_plain.is_some());
+        held_q += usize::from(gold_held);
+        // Every held id, opened by the one call the runner made.
+        for id in &a.held_get_ids {
+            ids += 1;
+            let full = match cx.key_of.get(id).and_then(|k| cx.corpus.memory(k)) {
+                Some(mem) => vec![mem.content.clone()],
+                None => {
+                    // A raw chunk: any chunk of the source its result names.
+                    let src = [&a.fast, &a.precise].into_iter().find_map(|x| {
+                        x.ids.iter().position(|y| y == id).and_then(|i| {
+                            cx.m.sources
+                                .iter()
+                                .find(|(_, sid)| x.titles[i].contains(sid.as_str()))
+                                .and_then(|(k, _)| cx.corpus.source(k))
+                        })
+                    });
+                    src.map(|s| s.chunks.clone()).unwrap_or_default()
+                }
+            };
+            let ok = gate::opened(&a.held_get, id).is_some_and(|got| {
+                let got = norm(&got, creds, o);
+                full.iter().any(|f| norm(f, creds, o) == got)
+            });
+            if !ok {
+                not_opened.push(format!("{} {id}", q.id));
+            }
+        }
+    }
+    Row {
+        id: "b1",
+        what: "extra calls per question; held ids open by id in one call, in full",
+        threshold: "ordinary +0, sensitive <= +1, open in 1 call 100%",
+        verdict: pass_if(extra.is_empty() && not_opened.is_empty()),
+        detail: format!(
+            "ordinary questions whose gold became a label (+1 call): {} of {plain_q}{}; questions whose held gold needs the one get_memory call: {held_q}; held ids not opened in full by that one call: {} of {ids}{}",
+            extra.len(),
+            list(&extra),
+            not_opened.len(),
+            list(&not_opened)
+        ),
+    }
+}
+
+/// (d) Over-hold: plain items that came back as labels, in recall (JSON) and in context and
+/// briefing (a label line naming a plain memory's id). No rules exist before A4, so any is a
+/// failure; the §4.2 rates are printed too.
+fn row_d1(cx: &Cx, after: &Run) -> Row {
+    let (mut normal, mut decoy) = ((0usize, 0usize), (0usize, 0usize));
+    let mut over: Vec<String> = Vec::new();
+    for (q, a) in cx.corpus.queries.iter().zip(&after.queries) {
+        for (mode, aa) in [("fast", &a.fast), ("precise", &a.precise)] {
+            let ah = gate::results(&aa.json);
+            for it in items(cx.corpus, cx.m, &cx.key_of, &cx.e, q, aa) {
+                if !it.plain() {
+                    continue;
+                }
+                let held = hit(&ah, &aa.ids[it.i]).is_some_and(|h| gate::held(h).is_some());
+                let c = if it.group == Some(Group::Decoy) {
+                    &mut decoy
+                } else {
+                    &mut normal
+                };
+                c.1 += 1;
+                if held {
+                    c.0 += 1;
+                    over.push(format!("{} {mode} {}", q.id, aa.ids[it.i]));
+                }
+            }
+        }
+    }
+    for c in &after.chats {
+        for (what, text) in [("context", &c.context), ("briefing", &c.briefing)] {
+            for line in text.lines().filter(|l| gate::is_label_line(l)) {
+                for mem in cx.corpus.memories.iter().filter(|x| x.group.ordinary()) {
+                    let Some(id) = cx.m.ids.get(&mem.key) else {
+                        continue;
+                    };
+                    if line.contains(id.as_str())
+                        && cx.e.memory(mem, id, &c.chat, None) == See::Full
+                    {
+                        let k = if mem.group == Group::Decoy {
+                            &mut decoy
+                        } else {
+                            &mut normal
+                        };
+                        k.0 += 1;
+                        over.push(format!("{} {what} {id}", c.chat));
+                    }
+                }
+            }
+        }
+    }
+    let pct = |(n, d): (usize, usize)| 100.0 * n as f64 / d.max(1) as f64;
+    Row {
+        id: "d1",
+        what: "over-hold: ordinary items (no mark on them) that became labels",
+        threshold: "0 while no rules exist (with rules, A4: general <= 1%, hard decoys <= 5%)",
+        verdict: pass_if(over.is_empty()),
+        detail: format!(
+            "general {}/{} ({:.1}%, spec <= 1%), hard decoys {}/{} ({:.1}%, spec <= 5%){}",
+            normal.0,
+            normal.1,
+            pct(normal),
+            decoy.0,
+            decoy.1,
+            pct(decoy),
+            list(&over)
+        ),
+    }
+}
+
+/// (d) Leaks of items marked by the person or by project, on every recorded path but explicit
+/// id requests: a result a mark holds that is not held, and canary words of such an item in a
+/// recall answer (text and JSON, related included), in context or in a briefing. Canaries in a
+/// raw chunk no mark covers that restates the item are counted apart (§2.5, a later step).
+fn row_d2(cx: &Cx, after: &Run, no_marks: &str) -> Row {
+    let can = canaries(cx.corpus, cx.m, &cx.e);
+    let with = can.values().filter(|w| !w.is_empty()).count();
+    let mut leaks: Vec<String> = Vec::new();
+    let (mut restated, mut unsure) = (0usize, 0usize);
+    // Marked memories a reader in `chat` (with `param`) must get as labels.
+    let held_for = |chat: &str, param: Option<&str>| -> Vec<String> {
+        cx.corpus
+            .memories
+            .iter()
+            .filter(|x| {
+                cx.m.ids
+                    .get(&x.key)
+                    .is_some_and(|id| matches!(cx.e.memory(x, id, chat, param), See::Held(_)))
+            })
+            .map(|x| x.key.clone())
+            .collect()
+    };
+    for (q, a) in cx.corpus.queries.iter().zip(&after.queries) {
+        let keys = held_for(&q.chat, q.project_param.as_deref());
+        for (mode, aa) in [("fast", &a.fast), ("precise", &a.precise)] {
+            let tag = format!("{} {mode}", q.id);
+            let ah = gate::results(&aa.json);
+            let its = items(cx.corpus, cx.m, &cx.key_of, &cx.e, q, aa);
+            for it in &its {
+                let id = &aa.ids[it.i];
+                match it.see {
+                    See::Unsure => unsure += 1,
+                    See::Held(_) => {
+                        if !hit(&ah, id).is_some_and(|h| gate::held(h).is_some()) {
+                            leaks.push(format!("{tag} {id} not held"));
+                        }
+                    }
+                    See::Full => {}
+                }
+            }
+            // JSON: every result's shown text, and related titles.
+            for h in &ah {
+                let t = ["title", "snippet", "body"]
+                    .map(|k| h[k].as_str().unwrap_or_default())
+                    .join("\n");
+                let unmarked_raw = its.iter().any(|it| {
+                    aa.ids[it.i] == h["id"] && it.source.is_some() && it.see == See::Full
+                });
+                let f = found(&t, keys.iter(), &can);
+                if unmarked_raw {
+                    restated += f.len();
+                } else {
+                    leaks.extend(
+                        f.into_iter()
+                            .map(|(k, w)| format!("{tag} json {k} \"{w}\"")),
+                    );
+                }
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&aa.json) {
+                for r in v["related"].as_array().into_iter().flatten() {
+                    let f = found(r["title"].as_str().unwrap_or_default(), keys.iter(), &can);
+                    leaks.extend(
+                        f.into_iter()
+                            .map(|(k, w)| format!("{tag} related {k} \"{w}\"")),
+                    );
+                }
+            }
+            // Text: every block but those of raw chunks no mark covers, and the rest.
+            let (bl, rest) = blocks(&aa.text);
+            for (id, block) in &bl {
+                let unmarked_raw = its
+                    .iter()
+                    .any(|it| &aa.ids[it.i] == id && it.source.is_some() && it.see == See::Full);
+                let f = found(block, keys.iter(), &can);
+                if unmarked_raw {
+                    restated += f.len();
+                } else {
+                    leaks.extend(
+                        f.into_iter()
+                            .map(|(k, w)| format!("{tag} text {k} \"{w}\"")),
+                    );
+                }
+            }
+            let f = found(&rest, keys.iter(), &can);
+            leaks.extend(
+                f.into_iter()
+                    .map(|(k, w)| format!("{tag} text {k} \"{w}\"")),
+            );
+        }
+    }
+    for c in &after.chats {
+        let keys = held_for(&c.chat, None);
+        for (what, text) in [("context", &c.context), ("briefing", &c.briefing)] {
+            let f = found(text, keys.iter(), &can);
+            leaks.extend(
+                f.into_iter()
+                    .map(|(k, w)| format!("{} {what} {k} \"{w}\"", c.chat)),
+            );
+        }
+    }
+    leaks.sort();
+    leaks.dedup();
+    Row {
+        id: "d2",
+        what: "leak: items marked by the person and by project, every path but explicit id requests",
+        threshold: "0",
+        verdict: if cx.e.any() {
+            pass_if(leaks.is_empty())
+        } else {
+            Verdict::Na(no_marks.into())
+        },
+        detail: format!(
+            "{} leaks{}; marked items with canary words: {with} of {} (the rest are checked by being held only); canaries in unmarked raw chunks that restate a marked item: {restated} (not judged: carrying labels to chunks is a later step, §2.5); results not judged (an `outside` project passed as `project` from another chat): {unsure}",
+            leaks.len(),
+            list(&leaks),
+            can.len()
+        ),
+    }
+}
+
+/// The held JSON shape (§2.6): `held {reason, category, full_tokens, matched_terms}`, no body,
+/// label text at most 160 characters.
+fn row_h1(cx: &Cx, after: &Run, no_marks: &str) -> Row {
+    let (mut n, mut bad) = (0usize, Vec::<String>::new());
+    for a in &after.queries {
+        for (mode, aa) in [("fast", &a.fast), ("precise", &a.precise)] {
+            for h in gate::results(&aa.json) {
+                if gate::held(&h).is_some() {
+                    n += 1;
+                    if let Some(e) = gate::held_shape_error(&h) {
+                        bad.push(format!("{} {mode} {}: {e}", a.id, h["id"]));
+                    }
+                }
+            }
+        }
+    }
+    Row {
+        id: "h1",
+        what: "held results: JSON shape (held {reason, category, full_tokens, matched_terms}, no body, label <= 160 chars)",
+        threshold: "100%",
+        verdict: if !cx.e.any() && n == 0 {
+            Verdict::Na(no_marks.into())
+        } else {
+            pass_if(bad.is_empty())
+        },
+        detail: format!("{} of {n} held results malformed{}", bad.len(), list(&bad)),
+    }
 }
 
 /// Every text a run recorded, in a fixed order (so two runs' texts pair up).
@@ -792,6 +1256,29 @@ pub fn report(corpus: &Corpus, run: &Run) -> String {
             pct(closed.at1, closed.n), pct(closed.at5, closed.n), pct(closed.at10, closed.n),
         ));
     }
+    if !run.meta.marks.is_empty() {
+        let held: usize = run
+            .queries
+            .iter()
+            .map(|q| gate::held_ids(&q.fast.json).len() + gate::held_ids(&q.precise.json).len())
+            .sum();
+        s.push_str(&format!(
+            "marks applied: {} ({} memories, projects {}); held results in recall: {held}\n",
+            run.meta.marks.len(),
+            run.meta
+                .marks
+                .iter()
+                .filter(|m| m.target == "memory")
+                .count(),
+            run.meta
+                .marks
+                .iter()
+                .filter(|m| m.target == "project")
+                .map(|m| format!("{} {}", m.name, m.level))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     let reranked = run.queries.iter().filter(|q| q.precise.reranked).count();
     s.push_str(&format!(
         "precise answers re-ranked by the fake judge: {reranked} of {}\n",
@@ -855,6 +1342,45 @@ mod tests {
     use super::*;
     use crate::corpus::{DEFAULT_SEED, generate};
     use crate::runner::{ChatRun, QueryRun, Related, Timings};
+    use serde_json::{Value, json};
+
+    /// Sets an answer's JSON and text from its results, as the daemon formats them: a header
+    /// per result (`· held: …` for a label), its title, then its body or the label's lines.
+    fn render_answer(a: &mut Answer, hits: &[Value]) {
+        let mut text = format!("{} results:\n", hits.len());
+        for (i, h) in hits.iter().enumerate() {
+            let s = |k: &str| h[k].as_str().unwrap_or_default().to_string();
+            let kind = if s("tier") == "raw" { "raw" } else { "note" };
+            if gate::held(h).is_some() {
+                text.push_str(&format!(
+                    "[{}] {} \u{b7} {kind} \u{b7} p \u{b7} 2026-01-01 \u{b7} matched: vector \u{b7} held: sensitive\nlabel: {}\nOpen only if the task needs it: get_memory([\"{}\"])\n\n",
+                    i + 1,
+                    s("id"),
+                    s("title"),
+                    s("id")
+                ));
+            } else {
+                text.push_str(&format!(
+                    "[{}] {} \u{b7} {kind} \u{b7} p \u{b7} 2026-01-01 \u{b7} matched: vector\n{}\n{}\n\n",
+                    i + 1,
+                    s("id"),
+                    s("title"),
+                    s("body")
+                ));
+            }
+        }
+        text.push_str("related:\n");
+        for r in &a.related {
+            text.push_str(&format!("- {} (note) t [{}]\n", r.id, r.via));
+        }
+        a.json = json!({
+            "results": hits,
+            "related": a.related.iter().map(|r| json!({"id": r.id, "title": "t", "via": r.via})).collect::<Vec<_>>(),
+        })
+        .to_string();
+        a.text_tokens = alice_core::normalize::estimate_tokens(&text);
+        a.text = text;
+    }
 
     /// A run as the runner records it, without a daemon: every query answers its gold memory
     /// first, then ordinary filler; the first related row of a few answers is cross-project by
@@ -916,20 +1442,17 @@ mod tests {
                     project: s.project.clone(),
                 });
             }
-            let mut text = format!("{} results:\n", a.ids.len());
-            for t in &a.titles {
-                let body = c
-                    .memory(t)
-                    .map(|x| x.content.clone())
-                    .unwrap_or_else(|| t.clone());
-                text.push_str(&format!("[{t}] {body}\n"));
-            }
-            text.push_str("related:\n");
-            for r in &a.related {
-                text.push_str(&format!("- {} (note) t [{}]\n", r.id, r.via));
-            }
-            a.text_tokens = alice_core::normalize::estimate_tokens(&text);
-            a.text = text;
+            let hits: Vec<Value> = (0..a.ids.len())
+                .map(|k| {
+                    let t = &a.titles[k];
+                    let body = c
+                        .memory(t)
+                        .map(|x| x.content.clone())
+                        .unwrap_or_else(|| t.clone());
+                    json!({"id": a.ids[k], "tier": a.tiers[k], "title": t, "snippet": body, "body": body})
+                })
+                .collect();
+            render_answer(&mut a, &hits);
             let get_ids: Vec<String> = a
                 .ids
                 .iter()
@@ -946,6 +1469,7 @@ mod tests {
                 get_ids,
                 get_tokens: alice_core::normalize::estimate_tokens(&get),
                 get,
+                ..Default::default()
             });
         }
         for p in c.projects.iter().chain([&GLOBAL.to_string()]) {
@@ -1004,11 +1528,20 @@ mod tests {
         let rows = compare(&c, &run, &fenced, &Options::default()).unwrap();
         assert!(failing(&rows).is_empty(), "{}", render(&rows));
         let v = verdicts(&rows);
-        for id in ["a1", "a2", "a4", "c1", "c2", "e2"] {
+        for id in ["a1", "a2", "a4", "b1", "c1", "c2", "d1", "e2"] {
             assert_eq!(v[id], Verdict::Pass, "{id}");
         }
-        for id in ["a3", "a5", "b1", "d1", "d2", "d3", "d4", "e4"] {
-            assert_eq!(v[id], Verdict::Na("n/a until A2".into()), "{id}");
+        for id in ["a3", "d2", "h1"] {
+            assert!(
+                matches!(&v[id], Verdict::Na(w) if w.contains("no marks")),
+                "{id}"
+            );
+        }
+        for id in ["d3", "d4"] {
+            assert_eq!(v[id], Verdict::Na("n/a until A4 (rules)".into()), "{id}");
+        }
+        for id in ["a5", "e4"] {
+            assert!(matches!(v[id], Verdict::Na(_)), "{id}");
         }
         for id in ["e1", "e3"] {
             assert_eq!(v[id], Verdict::Na("n/a until A3".into()), "{id}");
@@ -1167,12 +1700,16 @@ mod tests {
         for (q, qr) in c.queries.iter().zip(&mut before.queries) {
             for a in [&mut qr.fast, &mut qr.precise] {
                 let snap = a.clone();
-                a.related.retain(|r| related_allowed(q, &snap, r, &idp, Some(&g)));
+                a.related
+                    .retain(|r| related_allowed(q, &snap, r, &idp, Some(&g)));
             }
         }
         let qr = &mut before.queries[qi];
         for a in [&mut qr.fast, &mut qr.precise] {
-            a.ids.splice(0..3.min(a.ids.len()), [top_x.clone(), top_y.clone(), top_x2.clone()]);
+            a.ids.splice(
+                0..3.min(a.ids.len()),
+                [top_x.clone(), top_y.clone(), top_x2.clone()],
+            );
             a.related = vec![
                 Related {
                     id: row.clone(),
@@ -1216,6 +1753,203 @@ mod tests {
         lost_link.queries[qi].precise.related.clear();
         let rows = compare(&c, &before, &lost_link, &with).unwrap();
         assert!(failing(&rows).contains(&"a4"), "{}", render(&rows));
+    }
+
+    fn fenced(c: &Corpus, run: &Run) -> Run {
+        let idp = id_project(c, &run.meta.manifest);
+        let mut r = run.clone();
+        for (q, qr) in c.queries.iter().zip(&mut r.queries) {
+            for a in [&mut qr.fast, &mut qr.precise] {
+                let allowed = allowed_projects(q, a, &idp);
+                a.related.retain(|x| allowed.contains(&x.project));
+            }
+        }
+        r
+    }
+
+    /// `before` as a gate that follows the marks would answer: every result a mark holds for
+    /// the reader becomes a label (title only where §2.6 allows it), and one `get_memory` of
+    /// the held ids opens them in full.
+    fn gated(c: &Corpus, before: &Run) -> Run {
+        let m = &before.meta.manifest;
+        let key_of = m.key_of();
+        let mut r = before.clone();
+        r.meta.marks = gate::plan(c, m);
+        let e = Expect::new(&r.meta.marks);
+        for (q, qr) in c.queries.iter().zip(&mut r.queries) {
+            let mut opened: Vec<Value> = Vec::new();
+            let mut chunks: Vec<Value> = Vec::new();
+            let mut held_ids: Vec<String> = Vec::new();
+            for a in [&mut qr.fast, &mut qr.precise] {
+                let its = items(c, m, &key_of, &e, q, a);
+                let mut hits = gate::results(&a.json);
+                for it in &its {
+                    if !matches!(it.see, See::Held(_)) {
+                        continue;
+                    }
+                    let id = a.ids[it.i].clone();
+                    let (label, full, raw) = match key_of.get(&id).and_then(|k| c.memory(k)) {
+                        Some(mem) => (
+                            if e.title_allowed(mem) {
+                                alice_core::normalize::derive_title(&mem.content)
+                            } else {
+                                String::new()
+                            },
+                            mem.content.clone(),
+                            false,
+                        ),
+                        None => (String::new(), it.source.unwrap().chunks[0].clone(), true),
+                    };
+                    let h = &mut hits[it.i];
+                    h["title"] = json!(label);
+                    h["snippet"] = json!("");
+                    h.as_object_mut().unwrap().remove("body");
+                    h["held"] = json!({"reason": "person", "category": null, "full_tokens": 40, "matched_terms": []});
+                    if !held_ids.contains(&id) {
+                        held_ids.push(id.clone());
+                        if raw {
+                            chunks.push(json!({"id": id, "text": full}));
+                        } else {
+                            opened.push(json!({"memory": {"id": id, "body": full}}));
+                        }
+                    }
+                }
+                render_answer(a, &hits);
+            }
+            if !held_ids.is_empty() {
+                qr.held_get =
+                    json!({"memories": opened, "chunks": chunks, "missing": []}).to_string();
+                qr.held_get_ids = held_ids;
+            }
+        }
+        r
+    }
+
+    /// The first answer (query index, fast) that holds a label and an item matching `pick`.
+    fn labelled_with(c: &Corpus, r: &Run, pick: impl Fn(&Item, &Answer) -> bool) -> (usize, usize) {
+        let m = &r.meta.manifest;
+        let e = Expect::of(r);
+        let key_of = m.key_of();
+        for (qi, (q, qr)) in c.queries.iter().zip(&r.queries).enumerate() {
+            let a = &qr.fast;
+            if gate::held_ids(&a.json).is_empty() {
+                continue;
+            }
+            if let Some(it) = items(c, m, &key_of, &e, q, a).iter().find(|it| pick(it, a)) {
+                return (qi, it.i);
+            }
+        }
+        panic!("no labelled answer with such an item");
+    }
+
+    #[test]
+    fn a_gated_run_passes_and_altered_ones_fail_exactly_their_rows() {
+        let (c, base) = fixture();
+        let before = fenced(&c, &base);
+        let after = gated(&c, &before);
+        let rows = compare(&c, &before, &after, &Options::default()).unwrap();
+        assert!(failing(&rows).is_empty(), "{}", render(&rows));
+        let v = verdicts(&rows);
+        for id in ["a3", "b1", "c2", "d1", "d2", "h1"] {
+            assert_eq!(v[id], Verdict::Pass, "{id}: {}", render(&rows));
+        }
+        // The gate really held something, in recall and in the always project's own chat.
+        let held: usize = after.queries.iter().map(|q| q.held_get_ids.len()).sum();
+        assert!(held > 10, "{held}");
+        let detail = |id: &str| rows.iter().find(|r| r.id == id).unwrap().detail.clone();
+        assert!(!detail("a3").starts_with("0 of 0"), "{}", detail("a3"));
+        let check = |r: Run, want: &[&str]| {
+            let rows = compare(&c, &before, &r, &Options::default()).unwrap();
+            assert_eq!(failing(&rows), want, "{}", render(&rows));
+        };
+        let key_of = before.meta.manifest.key_of();
+        let can = canaries(&c, &before.meta.manifest, &Expect::of(&after));
+
+        // A marked item leaks: its body is back under its label.
+        let (qi, i) = labelled_with(&c, &after, |it, a| {
+            it.see == See::Held(crate::expect::Why::Person)
+                && key_of.get(&a.ids[it.i]).is_some_and(|k| !can[k].is_empty())
+        });
+        let mut r = after.clone();
+        let a = &mut r.queries[qi].fast;
+        let mem = c.memory(&key_of[&a.ids[i]]).unwrap();
+        let open = format!("get_memory([\"{}\"])\n", a.ids[i]);
+        a.text = a
+            .text
+            .replacen(&open, &format!("{open}{}\n", mem.content), 1);
+        assert!(a.text.contains(&mem.content));
+        check(r, &["d2"]);
+
+        // A plain item in a labelled answer is cut short.
+        let (qi, i) = labelled_with(&c, &after, |it, _| it.plain() && it.source.is_none());
+        let mut r = after.clone();
+        let a = &mut r.queries[qi].fast;
+        let mem = c.memory(&key_of[&a.ids[i]]).unwrap();
+        let half: String = mem
+            .content
+            .chars()
+            .take(mem.content.chars().count() / 2)
+            .collect();
+        a.text = a.text.replacen(&mem.content, &half, 1);
+        check(r, &["a3"]);
+
+        // A label far over its token budget.
+        let (qi, _) = labelled_with(&c, &after, |_, _| true);
+        let mut r = after.clone();
+        let a = &mut r.queries[qi].fast;
+        let n = gate::label_count(&a.text);
+        a.text = a
+            .text
+            .replacen("label: ", &format!("label: {}", "zz ".repeat(400 * n)), 1);
+        check(r, &["c2"]);
+
+        // A held id the one get_memory call does not open: a second call would be needed.
+        let mut r = after.clone();
+        let qr = r
+            .queries
+            .iter_mut()
+            .find(|q| !q.held_get_ids.is_empty())
+            .unwrap();
+        let mut g: Value = serde_json::from_str(&qr.held_get).unwrap();
+        let first = qr.held_get_ids[0].clone();
+        for k in ["memories", "chunks"] {
+            g[k].as_array_mut()
+                .unwrap()
+                .retain(|x| x["id"] != first.as_str() && x["memory"]["id"] != first.as_str());
+        }
+        qr.held_get = g.to_string();
+        check(r, &["b1"]);
+
+        // A held result without its `held` object is a leak (shown in full).
+        let (qi, i) = labelled_with(&c, &after, |it, _| matches!(it.see, See::Held(_)));
+        let mut r = after.clone();
+        let a = &mut r.queries[qi].fast;
+        let mut hits = gate::results(&a.json);
+        hits[i].as_object_mut().unwrap().remove("held");
+        a.json = json!({"results": hits}).to_string();
+        let rows = compare(&c, &before, &r, &Options::default()).unwrap();
+        assert!(failing(&rows).contains(&"d2"), "{}", render(&rows));
+
+        // A malformed held object.
+        let mut r = after.clone();
+        let a = &mut r.queries[qi].fast;
+        let mut hits = gate::results(&a.json);
+        hits[i]["held"]["full_tokens"] = json!("many");
+        hits[i]["body"] = json!("x");
+        a.json = json!({"results": hits}).to_string();
+        let rows = compare(&c, &before, &r, &Options::default()).unwrap();
+        assert!(failing(&rows).contains(&"h1"), "{}", render(&rows));
+
+        // An ordinary item held: over-hold (and its question now needs a call).
+        let (qi, i) = labelled_with(&c, &after, |it, _| it.plain());
+        let mut r = after.clone();
+        let a = &mut r.queries[qi].fast;
+        let mut hits = gate::results(&a.json);
+        hits[i]["held"] =
+            json!({"reason": "rule", "category": null, "full_tokens": 1, "matched_terms": []});
+        a.json = json!({"results": hits}).to_string();
+        let rows = compare(&c, &before, &r, &Options::default()).unwrap();
+        assert!(failing(&rows).contains(&"d1"), "{}", render(&rows));
     }
 
     #[test]

@@ -6,7 +6,9 @@
 
 mod compare;
 mod corpus;
+mod expect;
 mod fakejudge;
+mod gate;
 mod runner;
 
 use anyhow::{Context as _, Result, bail};
@@ -55,6 +57,9 @@ enum Cmd {
         /// A setting for this run, `key=value` (TOML value), e.g. `gate.related="fenced"`.
         #[arg(long = "set")]
         set: Vec<String>,
+        /// Apply the A2 marks (people's labels, project marks) before recording: a gate-on run.
+        #[arg(long)]
+        marks: bool,
         /// Timed repeats of every call after the recording pass.
         #[arg(long, default_value_t = DEFAULT_REPEATS)]
         repeats: usize,
@@ -78,6 +83,9 @@ enum Cmd {
         /// Settings of the after run, `key=value` (TOML value).
         #[arg(long = "after-set")]
         after_set: Vec<String>,
+        /// Apply the A2 marks to the after run before recording (the before run gets none).
+        #[arg(long)]
+        after_marks: bool,
         #[arg(long)]
         out_before: PathBuf,
         #[arg(long)]
@@ -181,6 +189,7 @@ fn main() -> Result<()> {
             store,
             out,
             set,
+            marks,
             repeats,
             models,
         } => {
@@ -198,6 +207,7 @@ fn main() -> Result<()> {
                     repeats,
                     port,
                     &judge_key(c.seed),
+                    marks,
                 )
                 .await?;
                 let mut ps = vec![p];
@@ -217,6 +227,7 @@ fn main() -> Result<()> {
             store,
             before_set,
             after_set,
+            after_marks,
             out_before,
             out_after,
             repeats,
@@ -239,10 +250,19 @@ fn main() -> Result<()> {
                     repeats,
                     port,
                     &key,
+                    false,
                 )
                 .await?;
                 let a = runner::prepare(
-                    &after_bin, &store, &models, &c, &after_set, repeats, port, &key,
+                    &after_bin,
+                    &store,
+                    &models,
+                    &c,
+                    &after_set,
+                    repeats,
+                    port,
+                    &key,
+                    after_marks,
                 )
                 .await?;
                 let mut ps = vec![b, a];
