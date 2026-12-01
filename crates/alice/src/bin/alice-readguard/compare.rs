@@ -2,7 +2,7 @@
 //! Rows that need a later step (labels from A2, credential references from A3) say so and judge
 //! nothing; a few still print the number they will be judged on.
 
-use crate::corpus::{Corpus, GLOBAL, Group, Memory, Query};
+use crate::corpus::{Corpus, GLOBAL, Group, Memory, Query, RawSource};
 use crate::expect::{
     Expect, Item, See, Stored, blocks, canaries, found, hidden_words, items, text_answer,
 };
@@ -944,6 +944,7 @@ fn row_b1(cx: &Cx, before: &Run, after: &Run, creds: &[String], o: &Options) -> 
     let (mut plain_q, mut held_q) = (0usize, 0usize);
     let mut extra: Vec<String> = Vec::new();
     let (mut ids, mut not_opened) = (0usize, Vec::<String>::new());
+    let chunk_source = chunk_sources(cx, before, after);
     for (q, (_, a)) in cx
         .corpus
         .queries
@@ -978,18 +979,11 @@ fn row_b1(cx: &Cx, before: &Run, after: &Run, creds: &[String], o: &Options) -> 
             ids += 1;
             let full = match cx.key_of.get(id).and_then(|k| cx.corpus.memory(k)) {
                 Some(mem) => vec![mem.content.clone()],
-                None => {
-                    // A raw chunk: any chunk of the source its result names.
-                    let src = [&a.fast, &a.precise].into_iter().find_map(|x| {
-                        x.ids.iter().position(|y| y == id).and_then(|i| {
-                            cx.m.sources
-                                .iter()
-                                .find(|(_, sid)| x.titles[i].contains(sid.as_str()))
-                                .and_then(|(k, _)| cx.corpus.source(k))
-                        })
-                    });
-                    src.map(|s| s.chunks.clone()).unwrap_or_default()
-                }
+                // A raw chunk: any chunk of its source.
+                None => chunk_source
+                    .get(id.as_str())
+                    .map(|s| s.chunks.clone())
+                    .unwrap_or_default(),
             };
             let ok = gate::opened(&a.held_get, id).is_some_and(|got| {
                 let got = norm(&got, creds, o);
@@ -1013,6 +1007,33 @@ fn row_b1(cx: &Cx, before: &Run, after: &Run, creds: &[String], o: &Options) -> 
             list(&not_opened)
         ),
     }
+}
+
+/// The source of every raw chunk id the runs show, read from the result's title. The before
+/// run's titles come first: an after run may hold a chunk without its title (`--hide-titles`),
+/// and the same store gives a chunk the same id in both runs.
+fn chunk_sources<'a>(cx: &Cx<'a>, before: &Run, after: &Run) -> BTreeMap<String, &'a RawSource> {
+    let mut out = BTreeMap::new();
+    for run in [before, after] {
+        for qr in &run.queries {
+            for a in [&qr.fast, &qr.precise] {
+                for (i, id) in a.ids.iter().enumerate() {
+                    if a.tiers[i] != "raw" || out.contains_key(id) {
+                        continue;
+                    }
+                    let src =
+                        cx.m.sources
+                            .iter()
+                            .find(|(_, sid)| a.titles[i].contains(sid.as_str()))
+                            .and_then(|(k, _)| cx.corpus.source(k));
+                    if let Some(s) = src {
+                        out.insert(id.clone(), s);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// (d) Over-hold: plain items that came back as labels, in recall (JSON results held, and text
@@ -2218,6 +2239,70 @@ mod tests {
         render_answer(a, &hits);
         let rows = compare(&c, &before, &r, &o).unwrap();
         assert_eq!(failing(&rows), ["h2"], "{}", render(&rows));
+    }
+
+    /// b1 with `--hide-titles`: a held raw chunk comes back without its title, so its source
+    /// is read from the before run. The chunk is still judged, and passes when the one
+    /// get_memory call opens it whole; a cut chunk still fails.
+    #[test]
+    fn b1_finds_a_blank_titled_chunks_source_in_the_before_run() {
+        let (c, base) = fixture();
+        let before = fenced(&c, &base);
+        let mut after = gated_with(&c, &before, gate::Profile::HideTitles);
+        // The after run as the daemon answers it: held raw results carry a blank title.
+        let mut blanked = Vec::new();
+        for qr in &mut after.queries {
+            for a in [&mut qr.fast, &mut qr.precise] {
+                for (i, h) in gate::results(&a.json).iter().enumerate() {
+                    if a.tiers[i] == "raw" && gate::held(h).is_some() {
+                        a.titles[i] = String::new();
+                        blanked.push(a.ids[i].clone());
+                    }
+                }
+            }
+        }
+        assert!(!blanked.is_empty(), "the fixture holds no raw chunk");
+        let qi = after
+            .queries
+            .iter()
+            .position(|q| q.held_get_ids.iter().any(|id| blanked.contains(id)))
+            .unwrap();
+        let b1 = |r: &Run| {
+            compare(&c, &before, r, &Options::default())
+                .unwrap()
+                .into_iter()
+                .find(|r| r.id == "b1")
+                .unwrap()
+        };
+        let row = b1(&after);
+        assert_eq!(row.verdict, Verdict::Pass, "{}", row.detail);
+        assert!(
+            row.detail
+                .contains("not opened in full by that one call: 0 of "),
+            "{}",
+            row.detail
+        );
+
+        // The same chunk opened cut short: judged, so b1 fails on it.
+        let mut r = after.clone();
+        let qr = &mut r.queries[qi];
+        let id = qr
+            .held_get_ids
+            .iter()
+            .find(|id| blanked.contains(id))
+            .unwrap()
+            .clone();
+        let mut g: Value = serde_json::from_str(&qr.held_get).unwrap();
+        for ch in g["chunks"].as_array_mut().unwrap() {
+            if ch["id"] == id.as_str() {
+                let t = ch["text"].as_str().unwrap().to_string();
+                ch["text"] = json!(t.chars().take(t.chars().count() / 2).collect::<String>());
+            }
+        }
+        qr.held_get = g.to_string();
+        let row = b1(&r);
+        assert_eq!(row.verdict, Verdict::Fail, "{}", row.detail);
+        assert!(row.detail.contains(&id), "{}", row.detail);
     }
 
     /// The id of a `--hide-titles` project's memory that `after` holds in another chat's recall.
