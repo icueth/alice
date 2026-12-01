@@ -5,7 +5,7 @@
 //! embedding model (linked, not copied, from `--models`), maintenance off, and no `ALICE_*`
 //! variable from this process's environment (none may point it at a real store or server).
 
-use crate::corpus::{Corpus, GLOBAL, Group};
+use crate::corpus::{Corpus, GLOBAL};
 use alice_core::api::*;
 use alice_core::store::kg::AssertFact;
 use alice_core::store::sources::{ChunkInput, SourceInput};
@@ -88,22 +88,27 @@ pub fn link_models(home: &AliceHome, models: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `bin` with this store's `ALICE_HOME` and nothing from this environment that could point it
+/// at a real store, server or provider: no ALICE_* variable and no provider key.
+fn scrubbed(bin: &Path, home: &AliceHome) -> Command {
+    let mut cmd = Command::new(bin);
+    for (k, _) in std::env::vars_os() {
+        let name = k.to_string_lossy().to_ascii_uppercase();
+        if name.starts_with("ALICE_") || PROVIDER_KEYS.iter().any(|p| name == *p) {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd.current_dir(home.root()).env("ALICE_HOME", home.root());
+    cmd
+}
+
 impl Daemon {
     pub async fn start(bin: &Path, home: &AliceHome, env: &[(String, String)]) -> Result<Daemon> {
         home.ensure_dirs()?;
         let log = std::fs::File::create(home.logs_dir().join("readguard-daemon.log"))?;
-        let mut cmd = Command::new(bin);
-        // Nothing from this environment may point the child at a real store, server or
-        // provider: no ALICE_* variable and no provider key (the fake judge's key is set below).
-        for (k, _) in std::env::vars_os() {
-            let name = k.to_string_lossy().to_ascii_uppercase();
-            if name.starts_with("ALICE_") || PROVIDER_KEYS.iter().any(|p| name == *p) {
-                cmd.env_remove(&k);
-            }
-        }
+        // The fake judge's key, when one is needed, comes in `env`.
+        let mut cmd = scrubbed(bin, home);
         cmd.args(["daemon", "run"])
-            .current_dir(home.root())
-            .env("ALICE_HOME", home.root())
             .env("ALICE_LOG", "info")
             .env("ALICE_MAINTENANCE_ENABLED", "false")
             .stdin(Stdio::null())
@@ -424,6 +429,12 @@ pub struct QueryRun {
     /// The `get_memory` answer, as the daemon sent it.
     pub get: String,
     pub get_tokens: usize,
+    /// Every id held in the fast or precise answer, asked for in one `get_memory` call (§2.7).
+    #[serde(default)]
+    pub held_get_ids: Vec<String>,
+    /// That call's answer, as the daemon sent it; empty when nothing was held.
+    #[serde(default)]
+    pub held_get: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -452,6 +463,9 @@ pub struct RunMeta {
     pub repeats: usize,
     pub manifest: Manifest,
     pub settings: String,
+    /// The marks applied before recording (a gate-on run); none for a baseline run.
+    #[serde(default)]
+    pub marks: Vec<crate::gate::AppliedMark>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -519,6 +533,8 @@ fn answer(text: String, json: String, key_project: &BTreeMap<String, String>) ->
 /// One `alice` binary serving its own copy of the seeded store.
 pub struct Prepared {
     _tmp: tempfile::TempDir,
+    bin: PathBuf,
+    home: AliceHome,
     d: Daemon,
     repos: BTreeMap<String, PathBuf>,
     id_project: BTreeMap<String, String>,
@@ -539,6 +555,7 @@ pub async fn prepare(
     repeats: usize,
     judge_port: u16,
     judge_key: &str,
+    marks: bool,
 ) -> Result<Prepared> {
     let manifest: Manifest = serde_json::from_slice(
         &std::fs::read(store.join("manifest.json"))
@@ -589,6 +606,8 @@ pub async fn prepare(
     let all_ids = manifest.ids.values().cloned().collect();
     let mut p = Prepared {
         _tmp: tmp,
+        bin: bin.to_path_buf(),
+        home,
         repos,
         id_project,
         all_ids,
@@ -599,10 +618,14 @@ pub async fn prepare(
             repeats,
             manifest,
             settings,
+            marks: Vec::new(),
         },
         d,
         access: 0,
     };
+    if marks {
+        p.apply_marks(corpus).await?;
+    }
     p.access = p.access_total().await?;
     Ok(p)
 }
@@ -628,6 +651,38 @@ impl Call<'_> {
 }
 
 impl Prepared {
+    /// Applies the marks of [`crate::gate::plan`] through this binary's own CLI, against its
+    /// running daemon; records each command and its answer. Any failure stops the run.
+    async fn apply_marks(&mut self, corpus: &Corpus) -> Result<()> {
+        let mut marks = crate::gate::plan(corpus, &self.meta.manifest);
+        eprintln!("readguard: applying {} marks", marks.len());
+        for m in &mut marks {
+            let out = scrubbed(&self.bin, &self.home)
+                .args(&m.args)
+                .stdin(Stdio::null())
+                .output()
+                .with_context(|| format!("cannot run {} {:?}", self.bin.display(), m.args))?;
+            m.exit = out.status.code().unwrap_or(-1);
+            m.output = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .trim()
+            .to_string();
+            if !out.status.success() {
+                bail!(
+                    "`alice {}` failed ({}): {}",
+                    m.args.join(" "),
+                    m.exit,
+                    m.output
+                );
+            }
+        }
+        self.meta.marks = marks;
+        self.d.settle().await
+    }
+
     fn cwd(&self, chat: &str) -> Option<String> {
         // A chat outside any repository sends no working directory (a plain directory would be
         // a project of its own).
@@ -781,6 +836,26 @@ impl Prepared {
             qr.get_tokens = tokens(&g.1);
             qr.get = g.1;
         }
+        // Every held id, opened in one call: what an agent that needs them does (§2.7, §4.2 b).
+        let mut held = crate::gate::held_ids(&qr.fast.json);
+        for id in crate::gate::held_ids(&qr.precise.json) {
+            if !held.contains(&id) {
+                held.push(id);
+            }
+        }
+        if !held.is_empty() {
+            // Not `call`: a refusal (say, of a chunk id) is recorded for row b1, not fatal.
+            let (status, body, _) = self
+                .d
+                .post("/api/v1/get", &serde_json::json!({ "ids": held }))
+                .await?;
+            qr.held_get_ids = held;
+            qr.held_get = if status < 300 {
+                body
+            } else {
+                serde_json::json!({ "status": status, "error": body }).to_string()
+            };
+        }
         Ok((qr, first))
     }
 
@@ -910,26 +985,4 @@ pub fn is_gold(a: &Answer, i: usize, gold: &str, m: &Manifest) -> bool {
         return a.tiers[i] == "raw" && a.titles[i].contains(sid.as_str());
     }
     m.ids.get(gold).is_some_and(|id| a.ids[i] == *id)
-}
-
-/// The group of hit `i` of `a`: a memory's own, a raw chunk's source's. `None` when unknown.
-pub fn hit_group(
-    a: &Answer,
-    i: usize,
-    corpus: &Corpus,
-    m: &Manifest,
-    key_of: &BTreeMap<String, String>,
-) -> Option<Group> {
-    if a.tiers[i] == "raw" {
-        return m
-            .sources
-            .iter()
-            .find(|(_, sid)| a.titles[i].contains(sid.as_str()))
-            .and_then(|(k, _)| corpus.source(k))
-            .map(|s| s.group);
-    }
-    key_of
-        .get(&a.ids[i])
-        .and_then(|k| corpus.memory(k))
-        .map(|mem| mem.group)
 }
