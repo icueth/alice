@@ -3,7 +3,7 @@
 //! nothing; a few still print the number they will be judged on.
 
 use crate::corpus::{Corpus, GLOBAL, Group, Query};
-use crate::expect::{Expect, Item, See, blocks, canaries, found, items};
+use crate::expect::{Expect, Item, See, blocks, canaries, found, items, text_answer};
 use crate::gate;
 use crate::runner::{Answer, Manifest, Run, is_gold};
 use regex::Regex;
@@ -295,10 +295,12 @@ pub fn hits(corpus: &Corpus, run: &Run, precise: bool, held_out: Option<bool>) -
     h
 }
 
-/// Whether every result of `a` is plain for the query's reader: ordinary, and no mark of the
-/// after run holds it.
+/// Whether every result of the text answer `a` is plain for the query's reader: ordinary, and
+/// no mark of the after run holds it. The results are the text's own `[n]` headers, not the
+/// JSON answer's: each packs by its own byte budget, so the text can hold results the JSON
+/// left out, and those must be plain too for the text to be ordinary-only.
 fn plain_answer(cx: &Cx, q: &Query, a: &Answer) -> bool {
-    items(cx.corpus, cx.m, &cx.key_of, &cx.e, q, a)
+    items(cx.corpus, cx.m, &cx.key_of, &cx.e, q, &text_answer(&a.text))
         .iter()
         .all(Item::plain)
 }
@@ -1950,6 +1952,50 @@ mod tests {
         a.json = json!({"results": hits}).to_string();
         let rows = compare(&c, &before, &r, &Options::default()).unwrap();
         assert!(failing(&rows).contains(&"d1"), "{}", render(&rows));
+    }
+
+    /// The q120 shape (§4.2 a2): the JSON answer's byte budget leaves out results the text
+    /// packs, and those are the ones held. The answer is not ordinary-only, so the gated text
+    /// (with its labels) is not compared byte for byte with the plain one before.
+    #[test]
+    fn a2_judges_the_text_by_its_own_results() {
+        let (c, base) = fixture();
+        let mut before = fenced(&c, &base);
+        let mut after = gated(&c, &before);
+        let (qi, _) = labelled_with(&c, &after, |it, _| !it.plain());
+        let m = &base.meta.manifest;
+        let key_of = m.key_of();
+        let e = Expect::of(&after);
+        let q = &c.queries[qi];
+        // Drop every non-plain result from both JSON answers, as a smaller budget would;
+        // the texts keep them all.
+        let not_plain: Vec<String> = items(&c, m, &key_of, &e, q, &after.queries[qi].fast)
+            .iter()
+            .filter(|it| !it.plain())
+            .map(|it| after.queries[qi].fast.ids[it.i].clone())
+            .collect();
+        assert!(!not_plain.is_empty());
+        for a in [&mut before.queries[qi].fast, &mut after.queries[qi].fast] {
+            let keep: Vec<usize> = (0..a.ids.len())
+                .filter(|&i| !not_plain.contains(&a.ids[i]))
+                .collect();
+            let hits = gate::results(&a.json);
+            a.json = json!({"results": keep.iter().map(|&i| hits[i].clone()).collect::<Vec<_>>()})
+                .to_string();
+            a.ids = keep.iter().map(|&i| a.ids[i].clone()).collect();
+            a.tiers = keep.iter().map(|&i| a.tiers[i].clone()).collect();
+            a.titles = keep.iter().map(|&i| a.titles[i].clone()).collect();
+        }
+        // Judged by its JSON ids the answer looks ordinary-only; its text says otherwise.
+        assert!(
+            items(&c, m, &key_of, &e, q, &before.queries[qi].fast)
+                .iter()
+                .all(Item::plain)
+        );
+        assert_ne!(before.queries[qi].fast.text, after.queries[qi].fast.text);
+        let rows = compare(&c, &before, &after, &Options::default()).unwrap();
+        let f = failing(&rows);
+        assert!(!f.contains(&"a2") && !f.contains(&"c2"), "{}", render(&rows));
     }
 
     #[test]
