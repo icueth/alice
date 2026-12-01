@@ -328,7 +328,9 @@ pub fn set_project(
     Ok(())
 }
 
-/// The project mark of `project_id`, if any.
+/// The project mark of `project_id`, if any. A stored level this build does not know (a newer
+/// build's) is an error, never "no mark": a change or a merge must not overwrite or drop a
+/// stricter mark it cannot rank (fail closed, T-17).
 pub fn project_level(conn: &Connection, project_id: &str) -> Result<Option<ProjectLevel>> {
     let l: Option<String> = conn
         .query_row(
@@ -337,7 +339,41 @@ pub fn project_level(conn: &Connection, project_id: &str) -> Result<Option<Proje
             |r| r.get(0),
         )
         .optional()?;
-    Ok(l.as_deref().and_then(ProjectLevel::parse))
+    l.as_deref().map(parse_project_level).transpose()
+}
+
+/// A stored project level; an unknown one is an error (see [`project_level`]).
+pub fn parse_project_level(level: &str) -> Result<ProjectLevel> {
+    ProjectLevel::parse(level).ok_or_else(|| {
+        AliceError::Other(format!(
+            "gate_labels: a project mark has level {level}, which this build does not know (a newer build set it); change it with that build"
+        ))
+    })
+}
+
+/// A person's mark on a memory or chunk, if any. An unknown stored level is an error, as for
+/// [`project_level`].
+pub fn item_level(
+    conn: &Connection,
+    owner_type: OwnerType,
+    owner_id: &str,
+) -> Result<Option<ItemLevel>> {
+    let l: Option<String> = conn
+        .query_row(
+            "SELECT level FROM gate_labels WHERE owner_type = ?1 AND owner_id = ?2 AND source = 'person'",
+            params![owner_type.as_str(), owner_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    l.map(|l| {
+        ItemLevel::parse(&l).ok_or_else(|| {
+            AliceError::Other(format!(
+                "gate_labels: {} {owner_id} has level {l}, which this build does not know (a newer build set it); change it with that build",
+                owner_type.as_str()
+            ))
+        })
+    })
+    .transpose()
 }
 
 #[cfg(test)]
@@ -443,6 +479,25 @@ mod tests {
         )
         .unwrap();
         assert!(load(&c).is_err());
+        // Every reader of one mark fails on it too, never "no mark" (T-17).
+        assert!(project_level(&c, &p.id).is_err());
+        set_item(
+            &c,
+            OwnerType::Memory,
+            "M1",
+            ItemLevel::Sensitive,
+            None,
+            None,
+            "t",
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE gate_labels SET level = 'secret' WHERE owner_type = 'memory'",
+            [],
+        )
+        .unwrap();
+        assert!(item_level(&c, OwnerType::Memory, "M1").is_err());
+        assert_eq!(item_level(&c, OwnerType::Memory, "M2").unwrap(), None);
     }
 
     /// A table that cannot be read is an error, never "no marks" (the gate fails closed).

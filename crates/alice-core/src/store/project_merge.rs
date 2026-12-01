@@ -642,7 +642,11 @@ pub fn unmerge(conn: &Connection, before: &serde_json::Value, hlc: &str) -> Resu
         use crate::store::gate_labels as gl;
         let now = gl::project_level(conn, &b.into_id)?;
         if now.map(|l| l.as_str()) == Some(g.level.as_str()) {
-            let before = g.before.as_deref().and_then(gl::ProjectLevel::parse);
+            let before = g
+                .before
+                .as_deref()
+                .map(gl::parse_project_level)
+                .transpose()?;
             gl::set_project(conn, &b.into_id, before, &crate::ids::now_rfc3339())?;
         }
     }
@@ -1091,6 +1095,30 @@ mod tests {
         let (done, _) = t.merge("alice", "project-alice");
         assert!(done.before.get("gate_mark").is_none(), "{}", done.before);
         assert_eq!(slugs(&t).get("project-alice"), Some(&ProjectLevel::Always));
+    }
+
+    /// A project mark this build does not know (a newer build's) stops a merge: it is never read
+    /// as "no mark" and dropped (T-17).
+    #[test]
+    fn a_merge_refuses_a_mark_it_does_not_know() {
+        use crate::store::gate_labels::{self as gl, ProjectLevel};
+        let (mut t, a, _b) = two_projects();
+        gl::set_project(&t.c, &a.id, Some(ProjectLevel::Outside), "t").unwrap();
+        let h = t.hlc();
+        t.c.execute(
+            "UPDATE gate_labels SET level = 'outside-from-the-future' WHERE owner_id = ?1",
+            [&a.id],
+        )
+        .unwrap();
+        let e = merge(
+            &t.c,
+            "alice",
+            "project-alice",
+            &h,
+            &ProjectSettings::default(),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("does not know"), "{e}");
     }
 
     fn cell(t: &T, id: &str, col: &str) -> String {

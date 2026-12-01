@@ -691,21 +691,29 @@ impl Service {
             .read(move |c| store::hit_details(c, &memory_ids, &chunk_ids))
             .await
             .map_err(safe_error)?;
-        let best = response
-            .results
-            .iter()
-            .map(|h| h.score)
-            .fold(0.0_f64, f64::max);
-        let results = response
+        let kept: Vec<(&Hit, _, Option<Held>)> = response
             .results
             .iter()
             .filter(|h| match &room_topic {
                 Some(t) => details.get(&h.id).is_some_and(|d| d.topics.contains(t)),
                 None => true,
             })
-            .map(|h| {
+            .filter_map(|h| {
                 let d = details.get(&h.id).cloned().unwrap_or_default();
-                let held = g.decide(h, &d.topics, &query);
+                let held = g.decide(h, &query);
+                // A held row whose project hides its topics never matches a room filter: the
+                // filter would tell another chat which topics it has (T-17).
+                if room_topic.is_some() && held.as_ref().is_some_and(|x| x.bare) {
+                    g.forget(&h.id);
+                    return None;
+                }
+                Some((h, d, held))
+            })
+            .collect();
+        let best = kept.iter().map(|(h, ..)| h.score).fold(0.0_f64, f64::max);
+        let results = kept
+            .into_iter()
+            .map(|(h, d, held)| {
                 let similarity = if best > 0.0 {
                     round((h.score / best).clamp(0.0, 1.0), 3)
                 } else {
@@ -1251,7 +1259,7 @@ impl Service {
         let mut cut = false;
         let mut entries: Vec<Value> = Vec::new();
         for m in &rows {
-            let held = g.general(&m.id, &m.project, &m.title, &m.topics, &m.body);
+            let held = g.general(&m.id, &m.project, &m.title, &m.body);
             let content: String = match &held {
                 Some(h) => h.label.clone(),
                 None => m.body.chars().take(DIARY_ENTRY_CHARS).collect(),
@@ -1666,14 +1674,14 @@ impl CompatGate<'_> {
     }
 
     /// A search result: its label when it is held.
-    fn decide(&self, h: &Hit, topics: &[String], query: &str) -> Option<Held> {
+    fn decide(&self, h: &Hit, query: &str) -> Option<Held> {
         if self.guard.passes_all() {
             return None;
         }
         let content = h.body.as_deref().unwrap_or(&h.snippet);
         let v = self
             .guard
-            .decide(&Subject::new(&h.id, &h.project, &h.title, content).topics(topics));
+            .decide(&Subject::new(&h.id, &h.project, &h.title, content));
         self.verdicts.lock().insert(h.id.clone(), v.log());
         let mut held = v.held()?;
         if h.matched
@@ -1687,22 +1695,18 @@ impl CompatGate<'_> {
     }
 
     /// A memory read in general (a diary entry).
-    fn general(
-        &self,
-        id: &str,
-        project: &str,
-        title: &str,
-        topics: &[String],
-        body: &str,
-    ) -> Option<Held> {
+    fn general(&self, id: &str, project: &str, title: &str, body: &str) -> Option<Held> {
         if self.guard.passes_all() {
             return None;
         }
-        let v = self
-            .guard
-            .decide(&Subject::new(id, project, title, body).topics(topics));
+        let v = self.guard.decide(&Subject::new(id, project, title, body));
         self.verdicts.lock().insert(id.to_string(), v.log());
         v.held()
+    }
+
+    /// An item decided but left out of the answer: not in the read log.
+    fn forget(&self, id: &str) {
+        self.verdicts.lock().remove(id);
     }
 
     /// An item asked for by id: whole, unless the gate fails on it.

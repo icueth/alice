@@ -183,7 +183,7 @@ then decides nothing: it checks one in-memory flag per call.
 | `alice label clear <id>` | Removes your mark from the item. |
 | `alice label project <slug> outside` | The project's memories and raw chunks are held from chats of **other** projects. A chat in `global`, or one that does not say where it is, counts as another project. |
 | `alice label project <slug> outside --hide-titles` | As `outside`, and its labels show **no title and no topics** (see [Hidden titles](#hidden-titles)). Its own chat still gets everything whole. |
-| `alice label project <slug> always` | Held from **every** chat, the project's own included, and its labels show no titles (category and topics only). |
+| `alice label project <slug> always` | Held from **every** chat, the project's own included, and its labels show no title and no topics (as hidden titles, below). |
 | `alice label project <slug> off` | Removes the project's mark. |
 | `alice label list` | Every mark (a hidden-titles project shows `outside (titles hidden)`). |
 | `alice gate why <id>` | The item's marks (`project mark: outside (titles hidden)`), and what a chat of its own project and of another project get. |
@@ -245,7 +245,7 @@ In text answers a held item keeps its place, its number, its id and its kind:
 
 ```
 [2] 01JEXAMPLE0000000000000002 · howto · demo-shop · 2026-01-05 · matched: vector+words · held: sensitive
-label: <your label, else the title, else category + topics>
+label: <your label, else the title; no label line for a hidden-titles or `always` project>
 category: person · query terms found: "ลูกค้า", "อีเมล" · full ~320 tokens
 Open only if the task needs it: get_memory(["01JEXAMPLE0000000000000002"])
 ```
@@ -281,15 +281,24 @@ project like `outside`, and its labels show **nothing of the item's own words bu
   sensitive`; review subjects without titles), and the topics (a JSON memory's `topics`, a diary entry's `topic`
   is `general`, a held `mempalace_search` row's `room`). `mempalace_status` and `mempalace_list_rooms` leave the
   project's topics out of `rooms` for chats of other projects (and list no rooms at all when the marks cannot be
-  read).
+  read). A `mempalace_search` room filter never matches such a held row, so another chat cannot test topic
+  guesses by trying room names.
 
 It holds in every chat: a person-marked item of the project, or one read at level `titles`, also gets a bare label
-in the project's own chat. A person's own label text (`alice label set <id> sensitive --label …`) still wins.
-Asking by id still gives the item whole. `always` already hides titles (its labels show category and topics).
+in the project's own chat. A person's own label text (`alice label set <id> sensitive --label …`) replaces the
+title, but the topics stay hidden whatever it says. Asking by id still gives the item whole.
+
+**`always` labels are bare too.** Its labels show no title and no topics, in every chat (its own included), and its
+topics are left out of `rooms` in every chat. So raising hidden titles to `always`, or merging a hidden-titles
+project into an `always` one, never shows more. This departs from the design's §2.6 step 4 (a label with no text
+showed the category and the topics): for a hidden-titles or `always` project there is no step 4, only the
+person's own label or no label line.
 
 The mark is stored as its own level value, `outside-hide-titles`, in `gate_labels.level` (no schema change).
 Going from hidden titles back to `outside` (or `off`) is a lowering; `outside` → hidden titles, and hidden titles
-→ `always`, are raises.
+→ `always`, are raises. A stored level this build does not know (one a newer build set) is an error wherever it is
+read, never "no mark": the gate holds every item, and a mark change or a project merge that meets it is refused,
+so a stricter mark is never overwritten or dropped unranked.
 
 **Packing (§2.1).** The packer decides what fits using the items' original sizes, then swaps labels in. So ranking is
 unchanged, held items still count as accessed, an item that showed before still shows with no less text, and a label
@@ -361,9 +370,11 @@ responder could still call an ungated read and send what it got. Two tests catch
   line as the title, so a one-line memory's label is its whole text. For a project whose titles or first lines are
   themselves sensitive, mark it `outside --hide-titles` (labels show neither title nor topics) or `always`, or
   give its memories titles.
-* **`mempalace_status` / `mempalace_list_rooms`** count topics over all memories: a person-marked memory's topics,
-  and an `always` project's, are counted there (as its labels show them). Only hidden-titles projects are left
-  out.
+* **`mempalace_status` / `mempalace_list_rooms`** count topics over all memories: a person-marked memory's topics
+  are counted there (its labels show its title). Hidden-titles projects (from other chats) and `always` projects
+  (from every chat) are left out.
+* **A fact with no `source_memory_id`** belongs to no project and takes no mark, so it is never gated: a fact
+  asserted from a hidden-titles project's chat without a source shows in every chat. Rules (A4) will cover facts.
 * In the corpus comparator, rows a2/c2 pick "ordinary-only" answers by the ids of the **JSON** answer, but compare the
   **text** answer, which packs more results (JSON has a smaller byte budget). With marks, 3 of 105 text answers held
   a marked item past the JSON's cut and were counted as "ordinary-only answers that differ"; each was a correct label
@@ -388,6 +399,11 @@ own chat too, and `alice doctor` reports FAIL on its `read gate` line until you 
 the project back to `outside` or `off` with the new build. Builds before A2 (0d7fc3c, fe7ca19) have no gate and
 release everything, as above. An older A2 build reads the unknown level as no mark when it changes a mark or
 merges projects, so do not change marks or merge projects with it.
+
+3aff021 also has no gating of topics outside the items themselves: its `mempalace_status` and
+`mempalace_list_rooms` still list the hidden project's topics in `rooms`, and its `mempalace_diary_read` shows
+an entry's real `topic` (the entry's text is held). On a rollback to it, those topics reach every chat; prefer
+`ALICE_GATE_MODE` and staying on this build.
 
 Checked 2026-12-01 with real release builds: a store made by this build with a project marked `outside
 --hide-titles` was opened by 0d7fc3c (recalled whole, no gate; wrote a memory; doctor database OK) and by 3aff021

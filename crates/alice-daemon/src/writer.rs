@@ -2317,8 +2317,7 @@ fn apply(
                     (before, down)
                 }
                 (t, None) => {
-                    let before =
-                        gl::get(conn, t, &owner_id)?.and_then(|r| gl::ItemLevel::parse(&r.level));
+                    let before = gl::item_level(conn, t, &owner_id)?;
                     let down = item_rank(None) < item_rank(before);
                     let before = before.map(|b| b.as_str().to_string());
                     if down && !lowering_ok {
@@ -2333,8 +2332,7 @@ fn apply(
                             "a memory or chunk takes normal or sensitive, not {l}"
                         ))
                     })?;
-                    let before =
-                        gl::get(conn, t, &owner_id)?.and_then(|r| gl::ItemLevel::parse(&r.level));
+                    let before = gl::item_level(conn, t, &owner_id)?;
                     let down = item_rank(Some(l)) < item_rank(before);
                     let before = before.map(|b| b.as_str().to_string());
                     if down && !lowering_ok {

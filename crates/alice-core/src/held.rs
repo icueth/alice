@@ -54,14 +54,15 @@ pub struct Held {
     /// only).
     #[serde(default)]
     pub matched_terms: Vec<String>,
-    /// The label text: the person's label, else the title (not for an `always` project), else
-    /// the category and topics. Empty for a gate error and for a project marked `outside
-    /// --hide-titles`. In JSON it is the item's title.
+    /// The label text: the person's label, else the title (not for a project marked `outside
+    /// --hide-titles` or `always`: empty). Empty for a gate error. In JSON it is the item's
+    /// title.
     #[serde(skip)]
     pub label: String,
-    /// Nothing of the item's own words besides its id: no title and no topics (a project marked
-    /// `outside --hide-titles`, or a gate error). A renderer that would show the item's topics
-    /// (a JSON memory's `topics`, a diary entry's `topic`) leaves them out.
+    /// Its project hides its titles and topics (`outside --hide-titles`, `always`), or the gate
+    /// failed on it: the label shows no title (unless a person wrote one) and a renderer that
+    /// would show the item's topics (a JSON memory's `topics`, a diary entry's `topic`) leaves
+    /// them out, whatever the person's label says.
     #[serde(skip)]
     pub bare: bool,
 }
@@ -71,10 +72,10 @@ impl Held {
         self.reason == reason::GATE_ERROR
     }
 
-    /// Whether the item's topics stay out of the answer too: a gate error, an `always`
-    /// project's label (its topics are in the label already) or a bare label.
+    /// Whether the item's topics stay out of the answer too: a gate error, or a project that
+    /// hides its titles and topics.
     pub fn hides_topics(&self) -> bool {
-        self.bare || self.is_error() || self.category == category::PROJECT_ALWAYS
+        self.bare || self.is_error()
     }
 
     /// `query terms found: "a", "b"`, or `none`.
@@ -102,7 +103,7 @@ impl Held {
     }
 }
 
-/// A label text from the person's label, a title or the category and topics, at most
+/// A label text from the person's label or a title, at most
 /// [`LABEL_CHARS`] characters on one line.
 pub fn label_text(text: &str) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");

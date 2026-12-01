@@ -123,8 +123,6 @@ pub struct Subject<'a> {
     /// Its project's slug.
     pub project: &'a str,
     pub title: &'a str,
-    /// Its topics (a label without a title shows them), if known.
-    pub topics: &'a [String],
     /// The size of its full content, in tokens.
     pub full_tokens: usize,
 }
@@ -135,14 +133,8 @@ impl<'a> Subject<'a> {
             id,
             project,
             title,
-            topics: &[],
             full_tokens: estimate_tokens(content),
         }
-    }
-
-    pub fn topics(mut self, topics: &'a [String]) -> Self {
-        self.topics = topics;
-        self
     }
 }
 
@@ -274,14 +266,9 @@ impl Guard {
         matches!(&self.inner.marks, Ok(m) if !m.projects.is_empty())
     }
 
-    /// Whether `project` is marked `always` (its labels show no title).
-    pub fn is_always(&self, project: &str) -> bool {
-        matches!(&self.inner.marks, Ok(m) if m.projects.get(project) == Some(&ProjectLevel::Always))
-    }
-
     /// The projects whose topics this call may not show in an overview (`mempalace_status` and
-    /// `mempalace_list_rooms` rooms): those marked `outside --hide-titles`, unless the chat is
-    /// theirs. `None` when the marks could not be read: no topic may be shown (fail closed).
+    /// `mempalace_list_rooms` rooms): those marked `outside --hide-titles` unless the chat is
+    /// theirs, and those marked `always` (held from every chat). `None` when the marks could not be read: no topic may be shown (fail closed).
     /// Empty when nothing is held (the gate is off, shadow mode, the CLI asked for whole
     /// answers).
     pub fn hidden_topic_projects(&self) -> Option<Vec<String>> {
@@ -293,8 +280,10 @@ impl Guard {
         Some(
             m.projects
                 .iter()
-                .filter(|(p, l)| {
-                    **l == ProjectLevel::OutsideHidden && i.chat.as_deref() != Some(p.as_str())
+                .filter(|(p, l)| match l {
+                    ProjectLevel::Always => true,
+                    ProjectLevel::OutsideHidden => i.chat.as_deref() != Some(p.as_str()),
+                    ProjectLevel::Outside => false,
                 })
                 .map(|(p, _)| p.clone())
                 .collect(),
@@ -386,40 +375,30 @@ impl Guard {
             },
         };
         let person_label = own.and_then(|m| m.label.clone());
-        // `outside --hide-titles`: a label of the project shows neither its title nor its topics,
-        // in any chat; a person's own label text still wins.
-        let bare = person_label.is_none() && project_mark == Some(ProjectLevel::OutsideHidden);
+        // `outside --hide-titles` and `always`: a label of the project shows neither its title nor
+        // its topics, in any chat. A person's own label text replaces the title; the topics stay
+        // hidden whatever it says (T-17).
+        let bare = project_mark.is_some_and(ProjectLevel::hides_titles);
+        let label = match person_label {
+            Some(l) => held::label_text(&l),
+            None if bare => String::new(),
+            None => held::label_text(s.title),
+        };
         let held = match by_mark {
-            Some(cat) => {
-                let label = match person_label {
-                    Some(l) => held::label_text(&l),
-                    None if bare => String::new(),
-                    // `always`: the whole project is sensitive, its titles too (§2.6).
-                    None if cat == category::PROJECT_ALWAYS || self.is_always(s.project) => {
-                        topics_label(cat, s.topics)
-                    }
-                    None => held::label_text(s.title),
-                };
-                Held {
-                    reason: reason::SENSITIVE.into(),
-                    category: cat.into(),
-                    full_tokens: s.full_tokens,
-                    matched_terms: Vec::new(),
-                    label,
-                    bare,
-                }
-            }
+            Some(cat) => Held {
+                reason: reason::SENSITIVE.into(),
+                category: cat.into(),
+                full_tokens: s.full_tokens,
+                matched_terms: Vec::new(),
+                label,
+                bare,
+            },
             None if i.level == Level::Titles => Held {
                 reason: reason::TITLES.into(),
                 category: category::TITLES.into(),
                 full_tokens: s.full_tokens,
                 matched_terms: Vec::new(),
-                label: match person_label {
-                    Some(l) => held::label_text(&l),
-                    None if bare => String::new(),
-                    None if self.is_always(s.project) => topics_label(category::TITLES, s.topics),
-                    None => held::label_text(s.title),
-                },
+                label,
                 bare,
             },
             None => return Ok(Verdict::Release),
@@ -464,15 +443,6 @@ fn minimal(s: &Subject<'_>) -> Held {
         matched_terms: Vec::new(),
         label: String::new(),
         bare: true,
-    }
-}
-
-/// A label without a title: the category and the topics.
-fn topics_label(cat: &str, topics: &[String]) -> String {
-    if topics.is_empty() {
-        held::label_text(cat)
-    } else {
-        held::label_text(&format!("{cat} · topics: {}", topics.join(", ")))
     }
 }
 
@@ -578,9 +548,8 @@ mod tests {
                 label: Some("my words".into()),
             },
         );
-        let topics = vec!["credential".to_string()];
-        let subject = |id: &'static str| {
-            Subject::new(id, "kbank", "K BIZ Credential Extraction", "body").topics(&topics)
+        let subject = |id: &'static str, project: &'static str| {
+            Subject::new(id, project, "K BIZ Credential Extraction", "body")
         };
         let at = |chat: Option<&str>, level: Level| {
             let mut a = Audience::new(Channel::Mcp);
@@ -588,37 +557,60 @@ mod tests {
             Guard::new(GateMode::Enforce, &a, chat.map(String::from), Ok(m.clone()))
         };
         for chat in [Some("app"), Some("global"), None] {
-            let h = at(chat, Level::Full).decide(&subject("X")).held().unwrap();
+            let h = at(chat, Level::Full)
+                .decide(&subject("X", "kbank"))
+                .held()
+                .unwrap();
             assert_eq!(h.category, "project-outside");
             assert_eq!(h.label, "");
             assert!(h.bare && h.hides_topics());
         }
         // Its own chat: whole; at level `titles` a label without its title.
         assert_eq!(
-            at(Some("kbank"), Level::Full).decide(&subject("X")),
+            at(Some("kbank"), Level::Full).decide(&subject("X", "kbank")),
             Verdict::Release
         );
         let h = at(Some("kbank"), Level::Titles)
-            .decide(&subject("X"))
+            .decide(&subject("X", "kbank"))
             .held()
             .unwrap();
         assert!(h.label.is_empty() && h.bare, "{h:?}");
-        // A person's own label text still wins, and the person's `normal` releases.
-        let h = at(Some("app"), Level::Full)
-            .decide(&subject("L1"))
-            .held()
-            .unwrap();
-        assert_eq!((h.label.as_str(), h.bare), ("my words", false));
+        // A person's own label text replaces the title; the topics stay hidden (T-17).
+        for project in ["kbank", "vault"] {
+            let h = at(Some("app"), Level::Full)
+                .decide(&subject("L1", project))
+                .held()
+                .unwrap();
+            assert_eq!((h.label.as_str(), h.bare), ("my words", true));
+            assert!(h.hides_topics());
+        }
+        // The person's `normal` releases.
         assert_eq!(
-            at(Some("app"), Level::Full).decide(&subject("N1")),
+            at(Some("app"), Level::Full).decide(&subject("N1", "kbank")),
             Verdict::Release
         );
-        // Plain `outside` keeps its title.
+        // `always` labels are bare too, in its own chat as well (T-17).
+        let h = at(Some("vault"), Level::Full)
+            .decide(&subject("X", "vault"))
+            .held()
+            .unwrap();
+        assert!(h.label.is_empty() && h.bare, "{h:?}");
+        // Plain `outside` keeps its title, and its topics.
         let h = guard(GateMode::Enforce, Some("app"))
             .decide(&s("X", "bank"))
             .held()
             .unwrap();
-        assert!(!h.bare && h.label == "the title");
+        assert!(!h.bare && !h.hides_topics() && h.label == "the title");
+        // Rooms: hidden-titles projects from other chats, `always` projects from every chat.
+        let mut hidden = at(Some("app"), Level::Full)
+            .hidden_topic_projects()
+            .unwrap();
+        hidden.sort();
+        assert_eq!(hidden, vec!["kbank".to_string(), "vault".to_string()]);
+        assert_eq!(
+            at(Some("kbank"), Level::Full).hidden_topic_projects(),
+            Some(vec!["vault".to_string()])
+        );
     }
 
     #[test]

@@ -47,7 +47,9 @@ const FACT_PREDICATE: &str = "canarypredicate";
 const HIDE_TITLE: &str = "CANARYHIDETITLE";
 const HIDE_TOPIC: &str = "canaryhidetopic";
 const HIDE_BODY: &str = "CANARYHIDEBODY";
-const ALL: [&str; 14] = [
+/// The `always` project's topic: its labels show no topics either (T-17).
+const VAULT_TOPIC: &str = "canaryvaulttopic";
+const ALL: [&str; 15] = [
     PERSON,
     BANK,
     BANK_WARN,
@@ -62,6 +64,7 @@ const ALL: [&str; 14] = [
     HIDE_TITLE,
     HIDE_TOPIC,
     HIDE_BODY,
+    VAULT_TOPIC,
 ];
 
 fn detect(p: &std::path::Path) -> ProjectRef {
@@ -164,13 +167,20 @@ async fn fx(env: &[(&str, &str)], opts: impl FnOnce(&mut ServiceOptions)) -> Fx 
         5,
     )
     .await;
-    let vault = add(
-        &format!("{VAULT_TITLE} zebrafish vault keys\n{VAULT} where they are"),
-        Fact,
-        &vault_dir,
-        5,
-    )
-    .await;
+    // An `always` project's topic is a canary too: its labels are bare (T-17).
+    let vault = svc
+        .remember(RememberRequest {
+            content: format!("{VAULT_TITLE} zebrafish vault keys\n{VAULT} where they are"),
+            kind: Some(Fact),
+            importance: Some(5),
+            topics: vec![VAULT_TOPIC.into()],
+            cwd: Some(vault_dir.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+        .unwrap();
     let diary = svc
         .remember(RememberRequest {
             content: format!("zebrafish diary of the bank work\n{DIARY} today"),
@@ -882,6 +892,140 @@ async fn hidden_titles_leave_labels_bare() {
         .unwrap();
     assert!(text.contains("label: kbiz runbook"), "{text}");
     none_of("recall with a person's label", &text);
+    // ... but the topics stay hidden whatever the person's label (T-17): the update answer and
+    // the diary entry of labelled kbiz items.
+    let diary_id: String = rusqlite::Connection::open(f.svc.home().db())
+        .unwrap()
+        .query_row(
+            "SELECT m.id FROM memories m JOIN projects p ON p.id = m.project_id
+             WHERE p.slug = 'kbiz' AND m.kind = 'diary'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    f.svc
+        .label(
+            LabelRequest {
+                id: Some(diary_id),
+                level: "sensitive".into(),
+                label: Some("kbiz diary".into()),
+                ..Default::default()
+            },
+            &cli,
+        )
+        .await
+        .unwrap();
+    let req: UpdateRequest = serde_json::from_value(
+        serde_json::json!({"id": f.kbiz, "action": "edit", "importance": 2}),
+    )
+    .unwrap();
+    let up = f
+        .svc
+        .update_for(req, &place(&f.alpha))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(up.memory.title, "kbiz runbook");
+    assert!(up.memory.topics.is_empty(), "{:?}", up.memory.topics);
+    none_of("update, labelled", &serde_json::to_string(&up).unwrap());
+    let diary = compat(
+        "mempalace_diary_read",
+        serde_json::json!({"agent_name": "tester", "wing": "kbiz"}),
+        &f.alpha,
+    )
+    .await;
+    none_of("diary, labelled", &diary);
+    assert!(
+        diary.contains("kbiz diary") && diary.contains("\"topic\":\"general\""),
+        "{diary}"
+    );
+    // A room filter never matches a held row of a project that hides its topics (T-17): no
+    // topic-guess oracle from another chat; in its own chat the filter works.
+    for guess in [HIDE_TOPIC, VAULT_TOPIC] {
+        let rows = compat(
+            "mempalace_search",
+            serde_json::json!({"query": "zebrafish", "room": guess, "limit": 30}),
+            &f.alpha,
+        )
+        .await;
+        assert!(
+            !rows.contains(f.kbiz.as_str()) && !rows.contains(f.vault.as_str()),
+            "{guess}: {rows}"
+        );
+        assert!(
+            !rows.contains("drawer_id"),
+            "{guess}: no row at all\n{rows}"
+        );
+    }
+    let own = compat(
+        "mempalace_search",
+        serde_json::json!({"query": "zebrafish", "room": HIDE_TOPIC, "limit": 30}),
+        &f.kbiz_dir,
+    )
+    .await;
+    assert!(
+        own.contains("\"wing\":\"kbiz\"") && own.contains(HIDE_BODY),
+        "{own}"
+    );
+}
+
+/// `always` labels are bare too (lead decision, T-17): no title and no topics in any chat, its
+/// own included, and no rooms in `mempalace_status` / `mempalace_list_rooms`; so raising
+/// hidden titles to `always`, or merging into an `always` project, never shows more.
+#[tokio::test(flavor = "multi_thread")]
+async fn always_labels_are_bare_too() {
+    let f = fx(&[], |_| {}).await;
+    let a = mcp_aud();
+    for dir in [&f.alpha, &f.vault_dir] {
+        let j = f
+            .svc
+            .recall_for(recall("zebrafish", dir, OutputFormat::Json), &a)
+            .await
+            .unwrap()
+            .into_inner();
+        let h = j
+            .results
+            .iter()
+            .find(|h| h.id == f.vault)
+            .expect("vault held");
+        assert!(h.title.is_empty() && h.held.as_ref().unwrap().category == "project-always");
+        let v = serde_json::to_string(&j).unwrap();
+        assert!(!v.contains(VAULT_TOPIC) && !v.contains(VAULT_TITLE), "{v}");
+        let req: UpdateRequest = serde_json::from_value(
+            serde_json::json!({"id": f.vault, "action": "edit", "importance": 4}),
+        )
+        .unwrap();
+        let up = f
+            .svc
+            .update_for(
+                req,
+                &a.clone()
+                    .at(alice_daemon::gate::ChatPlace::new(Some(dir.clone()), None)),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(up.memory.title.is_empty() && up.memory.topics.is_empty());
+    }
+    for dir in [&f.alpha, &f.vault_dir] {
+        for (tool, args) in [
+            ("mempalace_status", serde_json::json!({})),
+            ("mempalace_list_rooms", serde_json::json!({})),
+            ("mempalace_list_rooms", serde_json::json!({"wing": "vault"})),
+        ] {
+            let call = alice_daemon::compat::CompatCall {
+                tool: tool.into(),
+                arguments: args,
+                cwd: Some(dir.clone()),
+                agent: Some("sweep".into()),
+                project_hint: None,
+            };
+            let v =
+                serde_json::to_string(&f.svc.compat_call_for(call, &a).await.unwrap().into_inner())
+                    .unwrap();
+            assert!(!v.contains(VAULT_TOPIC), "{tool}: {v}");
+        }
+    }
 }
 
 /// Showing titles again is a lowering (T-15): refused without the CLI's terminal (MCP, HTTP,
@@ -968,6 +1112,34 @@ async fn showing_titles_again_is_a_lowering() {
             && r.category.as_deref() == Some("outside (titles hidden)→outside")),
         "{log:?}"
     );
+    // A mark this build does not know (a newer build's) is never "no mark": changing it, even
+    // as a raise, is refused, for a project and for an item (T-17).
+    let c = rusqlite::Connection::open(f.svc.home().db()).unwrap();
+    c.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    c.execute(
+        "UPDATE gate_labels SET level = 'outside-from-the-future' WHERE owner_type = 'project'
+           AND owner_id = (SELECT id FROM projects WHERE slug = 'kbiz')",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE gate_labels SET level = 'secret' WHERE owner_id = ?1",
+        [&f.person],
+    )
+    .unwrap();
+    for r in [
+        req("always", false, true),
+        req("outside", true, true),
+        LabelRequest {
+            id: Some(f.person.clone()),
+            level: "sensitive".into(),
+            tty: true,
+            ..Default::default()
+        },
+    ] {
+        let e = f.svc.label(r, &cli).await.unwrap_err();
+        assert!(e.to_string().contains("does not know"), "{e}");
+    }
 }
 
 /// Asking by id is the request (§2.7): get_memory gives memories and chunks whole in one call,
