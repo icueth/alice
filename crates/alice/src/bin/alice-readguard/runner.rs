@@ -466,6 +466,13 @@ pub struct RunMeta {
     /// The marks applied before recording (a gate-on run); none for a baseline run.
     #[serde(default)]
     pub marks: Vec<crate::gate::AppliedMark>,
+    /// How a pair ordered its calls (empty for a single run, and in runs recorded before it).
+    #[serde(default)]
+    pub order: String,
+    /// Per path and kind (`recall_precise cached`, `context first`, ...): how many of its calls
+    /// this run made before the other run, and how many it made.
+    #[serde(default)]
+    pub went_first: BTreeMap<String, (usize, usize)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -619,6 +626,8 @@ pub async fn prepare(
             manifest,
             settings,
             marks: Vec::new(),
+            order: String::new(),
+            went_first: BTreeMap::new(),
         },
         d,
         access: 0,
@@ -904,8 +913,11 @@ pub fn chats(corpus: &Corpus) -> Vec<String> {
 }
 
 /// Records and times every query and path on each prepared binary. With two, every call is
-/// made on both, one after the other, the order alternating, so a load on the machine falls on
-/// both runs alike.
+/// made on both, one after the other, so a load on the machine falls on both runs alike. Which
+/// run goes first alternates per path: the n-th call of a path (each kind, recording and timed
+/// repeats, counted on its own) goes to run 0 first when n is even. A call that goes second
+/// can be slower (T-15: about +50 ms on `recall_precise` cached p99), so no path may always
+/// see the same run second; each run's `meta.went_first` records the split.
 pub async fn run_all(ps: &mut [Prepared], corpus: &Corpus, repeats: usize) -> Result<Vec<Run>> {
     let mut runs: Vec<Run> = ps
         .iter()
@@ -915,16 +927,10 @@ pub async fn run_all(ps: &mut [Prepared], corpus: &Corpus, repeats: usize) -> Re
         })
         .collect();
     let n = ps.len();
-    let order = |i: usize| -> Vec<usize> {
-        if i.is_multiple_of(2) {
-            (0..n).collect()
-        } else {
-            (0..n).rev().collect()
-        }
-    };
+    let mut turns = Turns::new(n);
     eprintln!("readguard: recording {} queries", corpus.queries.len());
-    for (i, q) in corpus.queries.iter().enumerate() {
-        for k in order(i) {
+    for q in &corpus.queries {
+        for k in turns.next("record query") {
             let (qr, first) = ps[k].record_query(q).await?;
             runs[k].queries.push(qr);
             for (path, t) in first {
@@ -933,8 +939,8 @@ pub async fn run_all(ps: &mut [Prepared], corpus: &Corpus, repeats: usize) -> Re
         }
     }
     let chats = chats(corpus);
-    for (i, chat) in chats.iter().enumerate() {
-        for k in order(i) {
+    for chat in &chats {
+        for k in turns.next("record chat") {
             let (cr, first) = ps[k].record_chat(chat).await?;
             runs[k].chats.push(cr);
             for (path, t) in first {
@@ -959,17 +965,64 @@ pub async fn run_all(ps: &mut [Prepared], corpus: &Corpus, repeats: usize) -> Re
             calls.push(Call::Briefing(chat));
         }
     }
-    let mut i = 0usize;
     for _ in 0..repeats {
         for c in &calls {
-            for k in order(i) {
+            for k in turns.next(&format!("{} cached", c.path())) {
                 let (_, _, ms) = ps[k].call(c).await?;
                 runs[k].latency.entry(c.path()).or_default().cached.push(ms);
             }
-            i += 1;
+        }
+    }
+    if n > 1 {
+        for (k, r) in runs.iter_mut().enumerate() {
+            r.meta.order = ORDER.to_string();
+            r.meta.went_first = turns.split(k);
         }
     }
     Ok(runs)
+}
+
+const ORDER: &str =
+    "alternating per path: the n-th call of each path goes to the before run first when n is even";
+
+/// Which run goes first, alternating per path; counts each run's turns first.
+struct Turns {
+    n: usize,
+    seen: BTreeMap<String, usize>,
+    first: BTreeMap<String, Vec<usize>>,
+}
+
+impl Turns {
+    fn new(n: usize) -> Self {
+        Self {
+            n,
+            seen: BTreeMap::new(),
+            first: BTreeMap::new(),
+        }
+    }
+
+    /// The order of the next call of `path`.
+    fn next(&mut self, path: &str) -> Vec<usize> {
+        let seen = self.seen.entry(path.to_string()).or_default();
+        let order: Vec<usize> = if seen.is_multiple_of(2) {
+            (0..self.n).collect()
+        } else {
+            (0..self.n).rev().collect()
+        };
+        *seen += 1;
+        self.first
+            .entry(path.to_string())
+            .or_insert_with(|| vec![0; self.n])[order[0]] += 1;
+        order
+    }
+
+    /// Per path: (calls run `k` made first, calls of the path).
+    fn split(&self, k: usize) -> BTreeMap<String, (usize, usize)> {
+        self.seen
+            .iter()
+            .map(|(p, &all)| (p.clone(), (self.first[p][k], all)))
+            .collect()
+    }
 }
 
 fn url_escape(s: &str) -> String {
@@ -985,4 +1038,33 @@ pub fn is_gold(a: &Answer, i: usize, gold: &str, m: &Manifest) -> bool {
         return a.tiers[i] == "raw" && a.titles[i].contains(sid.as_str());
     }
     m.ids.get(gold).is_some_and(|id| a.ids[i] == *id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The T-15 shape: fast and precise calls interleave, so alternating on the overall call
+    /// index gave every precise call the same order. Per path, each run goes first half the time.
+    #[test]
+    fn turns_alternate_per_path() {
+        let mut t = Turns::new(2);
+        for _ in 0..5 {
+            for _ in 0..120 {
+                t.next("recall_fast cached");
+                t.next("recall_precise cached");
+            }
+            t.next("get_memory cached");
+        }
+        for k in 0..2 {
+            let s = t.split(k);
+            assert_eq!(s["recall_fast cached"], (300, 600));
+            assert_eq!(s["recall_precise cached"], (300, 600));
+            // An odd count per repeat still flips across repeats.
+            assert_eq!(s["get_memory cached"], (if k == 0 { 3 } else { 2 }, 5));
+        }
+        assert_eq!(t.next("x"), vec![0, 1]);
+        assert_eq!(t.next("x"), vec![1, 0]);
+        assert_eq!(Turns::new(1).next("x"), vec![0]);
+    }
 }
