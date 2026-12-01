@@ -213,6 +213,8 @@ pub const HTTP_ROUTES: &[(&str, Option<Path>)] = &[
     ("/api/v1/update", Some(Path::P8)),
     ("/api/v1/reviews", Some(Path::P9)),
     ("/api/v1/reviews/{id}", Some(Path::P9)),
+    // A write whose answer is the review item it closed (its subjects' titles, its payload).
+    ("/api/v1/reviews/{id}/resolve", Some(Path::P9)),
     ("/api/v1/stats", Some(Path::P9)),
     ("/api/v1/projects", Some(Path::P9)),
     ("/api/v1/compat/call", Some(Path::P10)),
@@ -224,7 +226,6 @@ pub const HTTP_ROUTES: &[(&str, Option<Path>)] = &[
     ("/api/v1/ingest", None),
     ("/api/v1/undo", None),
     ("/api/v1/reviews/dismiss", None),
-    ("/api/v1/reviews/{id}/resolve", None),
     ("/api/v1/memories/merge", None),
     ("/api/v1/projects/merge", None),
     ("/api/v1/capture/notify", None),

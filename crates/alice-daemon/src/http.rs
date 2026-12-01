@@ -611,18 +611,21 @@ struct ResolveBody {
 
 async fn resolve_review(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     ApiJson(body): ApiJson<ResolveBody>,
-) -> ApiResult<ResolveResponse> {
-    Ok(Json(
-        st.svc
-            .resolve_review(ResolveRequest {
+) -> Gated<ResolveResponse> {
+    Ok(st
+        .svc
+        .resolve_review_for(
+            ResolveRequest {
                 id,
                 choice: body.choice,
                 author: body.author,
-            })
-            .await?,
-    ))
+            },
+            &Audience::from_headers(&headers),
+        )
+        .await?)
 }
 async fn merge(
     State(st): State<AppState>,

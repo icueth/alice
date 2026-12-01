@@ -665,10 +665,14 @@ async fn every_logged_route_writes_its_row() {
     // P3 for recall's memory, P13 for history asked over plain HTTP, P12 over the CLI.
     assert_eq!(expect("/api/v1/events").0, "P12");
     assert_eq!(expect("/api/v1/events/stream").0, "P13");
-    // Every logged route was called, except a review item, which needs a review to exist
-    // (its handler records through the same `record_json` as the list).
+    // Every logged route was called, except a review item and its resolution, which need a
+    // review to exist (their handlers record through the same `record_json` as the list; the
+    // A2 sweep calls both with a real one).
     for (route, path) in HTTP_ROUTES {
-        if path.is_some() && *route != "/api/v1/reviews/{id}" {
+        if path.is_some()
+            && *route != "/api/v1/reviews/{id}"
+            && *route != "/api/v1/reviews/{id}/resolve"
+        {
             assert!(covered.contains(route), "{route} not exercised");
         }
     }

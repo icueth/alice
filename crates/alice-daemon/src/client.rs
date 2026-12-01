@@ -698,13 +698,17 @@ impl DaemonClient {
             .await
             .map(released)
     }
-    pub async fn resolve_review(&self, r: &ResolveRequest) -> Result<ResolveResponse> {
+    pub async fn resolve_review(
+        &self,
+        r: &ResolveRequest,
+    ) -> Result<crate::gate::Released<ResolveResponse>> {
         self.call(
             &format!("/api/v1/reviews/{}/resolve", path_segment(&r.id)),
             &serde_json::json!({"choice": r.choice, "author": r.author}),
             Duration::from_secs(10),
         )
         .await
+        .map(released)
     }
     pub async fn merge(&self, r: &MergeRequest) -> Result<crate::gate::Released<MergeResponse>> {
         self.call("/api/v1/memories/merge", r, Duration::from_secs(10))

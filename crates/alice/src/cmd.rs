@@ -1839,7 +1839,8 @@ async fn review(home: &AliceHome, c: Option<ReviewCmd>, json: bool) -> Result<()
                     choice,
                     author: author("cli"),
                 })
-                .await?;
+                .await?
+                .into_inner();
             print(json, &r, || format!("{}\n", r.message))
         }
     }

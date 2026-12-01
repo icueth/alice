@@ -286,10 +286,14 @@ impl Backend {
             Backend::Remote(b) => b.client_for(aud).await?.reviews(&q).await,
         }
     }
-    async fn resolve_review(&self, r: ResolveRequest) -> AliceResult<ResolveResponse> {
+    async fn resolve_review(
+        &self,
+        r: ResolveRequest,
+        aud: &Audience,
+    ) -> AliceResult<Released<ResolveResponse>> {
         match self {
-            Backend::Local(s) => s.resolve_review(r).await,
-            Backend::Remote(b) => b.client(READ_WAIT).await?.resolve_review(&r).await,
+            Backend::Local(s) => s.resolve_review_for(r, aud).await,
+            Backend::Remote(b) => b.client_for(aud).await?.resolve_review(&r).await,
         }
     }
     async fn merge(&self, r: MergeRequest, aud: &Audience) -> AliceResult<Released<MergeResponse>> {
@@ -900,17 +904,21 @@ impl AliceMcp {
             agent: Self::agent(&ctx),
             ..Default::default()
         };
+        let aud = self.placed_audience(&ctx, Channel::Mcp).await?;
         Ok(
             match self
                 .backend
-                .resolve_review(ResolveRequest {
-                    id: a.id,
-                    choice: a.choice,
-                    author,
-                })
+                .resolve_review(
+                    ResolveRequest {
+                        id: a.id,
+                        choice: a.choice,
+                        author,
+                    },
+                    &aud,
+                )
                 .await
             {
-                Ok(r) => text(r.message),
+                Ok(r) => text(r.into_inner().message),
                 Err(e) => tool_err(e),
             },
         )

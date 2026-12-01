@@ -3995,6 +3995,24 @@ impl Service {
         Ok(guard.release(item))
     }
 
+    /// [`resolve_review`](Self::resolve_review) for `aud`: the review item it answers with goes
+    /// through the gate (P9), as `review_for`'s does.
+    pub async fn resolve_review_for(
+        &self,
+        req: ResolveRequest,
+        aud: &Audience,
+    ) -> Result<Released<ResolveResponse>> {
+        let guard = self.guard_for(aud, None).await?;
+        let ResolveResponse { review, message } = self.resolve_review(req).await?;
+        let mut one = vec![review];
+        let verdicts = self.gate_reviews(&guard, &mut one).await;
+        let review = one
+            .pop()
+            .unwrap_or_else(|| unreachable!("one item in, one out"));
+        self.record_json_with(aud, None, GatePath::P9, &review, verdicts);
+        Ok(guard.release(ResolveResponse { review, message }))
+    }
+
     /// A review item about a held memory keeps its id, type and choices; its payload (texts of
     /// the memories) is left out and its subjects show labels.
     async fn gate_reviews(&self, guard: &Guard, items: &mut [ReviewItem]) -> Verdicts {

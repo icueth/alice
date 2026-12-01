@@ -241,6 +241,16 @@ async fn fx(env: &[(&str, &str)], opts: impl FnOnce(&mut ServiceOptions)) -> Fx 
         ],
     )
     .unwrap();
+    // One for the sweep to resolve (`keep` changes nothing): its answer is the item (S3).
+    c.execute(
+        "INSERT INTO review_items (id, type, payload_json, confidence, status, created_at)
+         VALUES ('RGATE2', 'project', ?1, 0.5, 'open', '2026-11-30T00:00:01.000Z')",
+        [
+            serde_json::json!({"memory_id": vault, "text": REVIEW, "suggested": "alpha"})
+                .to_string(),
+        ],
+    )
+    .unwrap();
     let chunk: String = c
         .query_row(
             "SELECT id FROM chunks WHERE text LIKE '%CANARYCHUNK%'",
@@ -1259,8 +1269,8 @@ async fn every_path_holds_the_canaries() {
         (
             "/api/v1/reviews/{id}/resolve",
             post.clone(),
-            "/api/v1/reviews/NOPE/resolve".into(),
-            Some(serde_json::json!({"choice": "dismiss"})),
+            "/api/v1/reviews/RGATE2/resolve".into(),
+            Some(serde_json::json!({"choice": "keep"})),
             vec![],
         ),
         (
