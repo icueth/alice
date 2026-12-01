@@ -1,9 +1,10 @@
 //! Read guard A2 (design §2.11): what `alice label …` and `alice gate why` send and get back.
 //!
 //! A person marks a memory or chunk (`normal` / `sensitive`, or clears the mark) or a project
-//! (`outside` / `always` / `off`). Lowering a mark (sensitive → normal or none, a project to a
-//! looser level or off) is done only by the `alice` CLI on a terminal, never over MCP (no tool
-//! has it), and every change of a mark is in the read log (path `label`).
+//! (`outside`, `outside --hide-titles`, `always`, `off`). Lowering a mark (sensitive → normal or
+//! none, a project to a looser level or off, titles hidden → shown) is done only by the `alice`
+//! CLI on a terminal, never over MCP (no tool has it), and every change of a mark is in the read
+//! log (path `label`).
 
 use alice_core::store::gate_labels::{ItemLevel, OwnerType, ProjectLevel};
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,10 @@ pub struct LabelRequest {
     #[serde(default)]
     pub project: Option<String>,
     pub level: String,
+    /// With a project's `outside`: its labels show no title and no topics (`alice label project
+    /// <slug> outside --hide-titles`). Absent (false) is plain `outside`, titles shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_titles: bool,
     /// The person's label text for a memory or chunk (one line, at most 160 characters): shown
     /// instead of its title when it is held.
     #[serde(default)]
@@ -58,7 +63,7 @@ pub struct GateWhy {
     /// The person's label text, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Its project's mark (`outside`, `always`), if any.
+    /// Its project's mark (`outside`, `outside (titles hidden)`, `always`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_mark: Option<String>,
     /// What a chat of the item's own project gets: `full`, or `held (<category>)`.
@@ -82,11 +87,14 @@ pub fn item_change(level: &str) -> Option<ItemChange> {
     }
 }
 
-/// The parsed level of a [`LabelRequest`] for a project: `off` is `None`.
-pub fn project_change(level: &str) -> Option<Option<ProjectLevel>> {
-    match level.trim() {
-        "off" | "none" => Some(None),
-        l => ProjectLevel::parse(l).map(Some),
+/// The parsed level of a [`LabelRequest`] for a project: `off` is `None`. `hide_titles` goes
+/// with `outside` only (`always` hides titles already); with another level it is an error.
+pub fn project_change(level: &str, hide_titles: bool) -> Option<Option<ProjectLevel>> {
+    match (level.trim(), hide_titles) {
+        ("off" | "none", false) => Some(None),
+        ("outside", true) => Some(Some(ProjectLevel::OutsideHidden)),
+        (l, false) => ProjectLevel::parse(l).map(Some),
+        (_, true) => None,
     }
 }
 
@@ -100,16 +108,25 @@ pub fn item_rank(level: Option<ItemLevel>) -> u8 {
     }
 }
 
-/// How strict a project's mark is: none, `outside`, `always`.
+/// How strict a project's mark is: none, `outside`, `outside` with titles hidden, `always`.
+/// Showing titles again (titles hidden → `outside` or off) is a lowering.
 pub fn project_rank(level: Option<ProjectLevel>) -> u8 {
     match level {
         None => 0,
         Some(ProjectLevel::Outside) => 1,
-        Some(ProjectLevel::Always) => 2,
+        Some(ProjectLevel::OutsideHidden) => 2,
+        Some(ProjectLevel::Always) => 3,
     }
 }
 
-/// A mark as text (`none` for no mark).
+/// A mark as text (`none` for no mark); a project's stored level as people read it
+/// (`outside (titles hidden)`).
 pub fn mark_name(level: Option<&str>) -> String {
-    level.unwrap_or("none").to_string()
+    match level {
+        None => "none".to_string(),
+        Some(l) => match ProjectLevel::parse(l) {
+            Some(p) => p.display().to_string(),
+            None => l.to_string(),
+        },
+    }
 }

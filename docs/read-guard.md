@@ -182,10 +182,11 @@ then decides nothing: it checks one in-memory flag per call.
 | `alice label set <id> normal` | Never held, whatever its project's mark (a person's mark beats a project's). |
 | `alice label clear <id>` | Removes your mark from the item. |
 | `alice label project <slug> outside` | The project's memories and raw chunks are held from chats of **other** projects. A chat in `global`, or one that does not say where it is, counts as another project. |
-| `alice label project <slug> always` | Held from **every** chat, the project's own included, and its labels show no titles (category and topics only). |
+| `alice label project <slug> outside --hide-titles` | As `outside`, and its labels show **no title and no topics** (see [Hidden titles](#hidden-titles)). Its own chat still gets everything whole. |
+| `alice label project <slug> always` | Held from **every** chat, the project's own included, and its labels show no title and no topics (as hidden titles, below). |
 | `alice label project <slug> off` | Removes the project's mark. |
-| `alice label list` | Every mark. |
-| `alice gate why <id>` | The item's marks, and what a chat of its own project and of another project get. |
+| `alice label list` | Every mark (a hidden-titles project shows `outside (titles hidden)`). |
+| `alice gate why <id>` | The item's marks (`project mark: outside (titles hidden)`), and what a chat of its own project and of another project get. |
 
 Only positive evidence holds an item: a mark. Top wins: the person's mark on the item, then its project's mark. A fact
 takes the mark of the memory it cites as its source (`source_memory_id`); a raw chunk takes its own mark, else its
@@ -193,10 +194,10 @@ session's project mark; team results are gated in the personal daemon after the 
 
 Marks are stored in the database (`gate_labels`), never in `.alice.toml`. A mark stays across edits of the item. When
 `alice projects merge` merges a marked project, the target takes the **stricter** of the two project marks (`always` >
-`outside` > none), so merged rows stay held; `alice undo` of the merge puts the target's own mark back.
+`outside --hide-titles` > `outside` > none), so merged rows stay held; `alice undo` of the merge puts the target's own mark back.
 
-**Lowering a mark** (sensitive → normal or cleared, a project to a looser level or `off`) works only from the `alice`
-CLI on a terminal; over MCP there is no tool for it, and without a terminal it is refused. Every mark change is in the
+**Lowering a mark** (sensitive → normal or cleared, a project to a looser level or `off`, hidden titles → shown,
+`always` → `outside --hide-titles`) works only from the `alice` CLI on a terminal; over MCP there is no tool for it, and without a terminal it is refused. Every mark change is in the
 read log (path `label`, outcome `mark` or `downgrade`) and in the daemon's log. The writer checks the change against
 the mark as it is when the change is written, so a mark raised by another change in between is never lowered
 unchecked.
@@ -209,6 +210,16 @@ terminals **and** none of the variables agents and launchers set in their shells
 (`alice_daemon::gate::AGENT_MARKERS`). A shell with one of them set is gated like an agent and cannot lower a mark, even
 in a terminal window. `--full` still gives whole answers there, and is logged as `full`. `ALICE_AUDIENCE_LEVEL` is not
 a marker: a person may set it to see less. This is a guess, not proof: a process can unset variables.
+
+To lower a mark yourself while working in an Alula, Claude Code or other agent pane (whose shell carries
+`ALULA_PANE` or another marker), run the command in a plain terminal window, or clear the markers for that one
+command: `env -u ALULA_PANE alice label project <slug> outside` (add `-u NAME` for each marker that shell sets;
+`env | grep -E '^(ALULA|AGENTSPACE|CLAUDE|CODEX|ALICE_AUDIENCE|OPENRIG|GEMINI|CURSOR|AIDER|AI_AGENT)'` lists them).
+Do this only for a command you type yourself.
+
+Codex may export no `CODEX_*` variable at all in its shell (for example without its sandbox), so its marker is not
+guaranteed. Under Alula a Codex pane still carries `ALULA_PANE`, and a launcher that sets the `ALICE_AUDIENCE_*`
+variables marks it too.
 
 **Declarations over HTTP.** The HTTP API cannot see a terminal. Its label request's `tty: true` (with the CLI's client
 header) and the `X-Alice-Full: 1` header are declarations the `alice` CLI makes: any caller holding the daemon's token
@@ -234,7 +245,7 @@ In text answers a held item keeps its place, its number, its id and its kind:
 
 ```
 [2] 01JEXAMPLE0000000000000002 · howto · demo-shop · 2026-01-05 · matched: vector+words · held: sensitive
-label: <your label, else the title, else category + topics>
+label: <your label, else the title; no label line for a hidden-titles or `always` project>
 category: person · query terms found: "ลูกค้า", "อีเมล" · full ~320 tokens
 Open only if the task needs it: get_memory(["01JEXAMPLE0000000000000002"])
 ```
@@ -251,9 +262,43 @@ its content fields are empty, and it gains
 "held": {"reason": "sensitive", "category": "person", "full_tokens": 320, "matched_terms": ["ลูกค้า"]}
 ```
 
+A label of a project marked `outside --hide-titles` (below) has no `label:` line and an empty JSON `title`.
+
 `reason` is `sensitive`, `titles` or `gate-error`; `category` is `person`, `project-outside`, `project-always`, `titles`
 or `gate-error`. A held fact keeps its id, subject and predicate; its object is the label. History events of a held
 memory keep their fields but not their texts.
+
+### Hidden titles
+
+A memory's title can itself be sensitive: a title such as "… K BIZ Credential Extraction …" in another project's
+chat can be enough for a provider to flag the chat. `alice label project <slug> outside --hide-titles` holds the
+project like `outside`, and its labels show **nothing of the item's own words but its id**:
+
+* kept: id, kind, project slug, date, `matched`, `held: sensitive`, category (`project-outside`), `query terms
+  found` (words of the reader's own query), `full ~N tokens` and the open line;
+* gone: the title (no `label:` line in recall; JSON `title` and `snippet` empty; context and briefing lines
+  `- [kind] · held: sensitive (<id>)`; a related line without the label; a held fact's other end `held:
+  sensitive`; review subjects without titles), and the topics (a JSON memory's `topics`, a diary entry's `topic`
+  is `general`, a held `mempalace_search` row's `room`). `mempalace_status` and `mempalace_list_rooms` leave the
+  project's topics out of `rooms` for chats of other projects (and list no rooms at all when the marks cannot be
+  read). A `mempalace_search` room filter never matches such a held row, so another chat cannot test topic
+  guesses by trying room names.
+
+It holds in every chat: a person-marked item of the project, or one read at level `titles`, also gets a bare label
+in the project's own chat. A person's own label text (`alice label set <id> sensitive --label …`) replaces the
+title, but the topics stay hidden whatever it says. Asking by id still gives the item whole.
+
+**`always` labels are bare too.** Its labels show no title and no topics, in every chat (its own included), and its
+topics are left out of `rooms` in every chat. So raising hidden titles to `always`, or merging a hidden-titles
+project into an `always` one, never shows more. This departs from the design's §2.6 step 4 (a label with no text
+showed the category and the topics): for a hidden-titles or `always` project there is no step 4, only the
+person's own label or no label line.
+
+The mark is stored as its own level value, `outside-hide-titles`, in `gate_labels.level` (no schema change).
+Going from hidden titles back to `outside` (or `off`) is a lowering; `outside` → hidden titles, and hidden titles
+→ `always`, are raises. A stored level this build does not know (one a newer build set) is an error wherever it is
+read, never "no mark": the gate holds every item, and a mark change or a project merge that meets it is refused,
+so a stricter mark is never overwritten or dropped unranked.
 
 **Packing (§2.1).** The packer decides what fits using the items' original sizes, then swaps labels in. So ranking is
 unchanged, held items still count as accessed, an item that showed before still shows with no less text, and a label
@@ -322,8 +367,14 @@ responder could still call an ungated read and send what it got. Two tests catch
   own query, but it confirms that such a word is in the item. A3 (credential references) must compute it on the
   masked text, so a query that guesses a secret is never told it guessed right.
 * **A label shows the title** of a person-marked or `outside` item. A memory saved without a title takes its first
-  line as the title, so a one-line memory's label is its whole text. For a project whose first lines are themselves
-  sensitive, mark it `always` (labels show only category and topics), or give its memories titles.
+  line as the title, so a one-line memory's label is its whole text. For a project whose titles or first lines are
+  themselves sensitive, mark it `outside --hide-titles` (labels show neither title nor topics) or `always`, or
+  give its memories titles.
+* **`mempalace_status` / `mempalace_list_rooms`** count topics over all memories: a person-marked memory's topics
+  are counted there (its labels show its title). Hidden-titles projects (from other chats) and `always` projects
+  (from every chat) are left out.
+* **A fact with no `source_memory_id`** belongs to no project and takes no mark, so it is never gated: a fact
+  asserted from a hidden-titles project's chat without a source shows in every chat. Rules (A4) will cover facts.
 * In the corpus comparator, rows a2/c2 pick "ordinary-only" answers by the ids of the **JSON** answer, but compare the
   **text** answer, which packs more results (JSON has a smaller byte budget). With marks, 3 of 105 text answers held
   a marked item past the JSON's cut and were counted as "ordinary-only answers that differ"; each was a correct label
@@ -340,6 +391,26 @@ was opened in turn by 0d7fc3c and fe7ca19. Each recalled (whole, no gate), wrote
 `alice doctor` reported the database OK and `PRAGMA integrity_check` was `ok`. The A2 build then opened it again: both
 marks were there, the marked items were labels again from another project's chat, whole from the `outside` project's
 own chat, and the memories the old binaries wrote were found.
+
+**Hidden titles and older builds.** `outside --hide-titles` is stored as the level `outside-hide-titles`, a
+value only this build knows. An A2 build without it (3aff021) cannot read the marks, so its gate fails closed:
+every item of every general read is a minimal `gate-error` label (no title, no topics, no body), in the project's
+own chat too, and `alice doctor` reports FAIL on its `read gate` line until you go forward again or a person sets
+the project back to `outside` or `off` with the new build. Builds before A2 (0d7fc3c, fe7ca19) have no gate and
+release everything, as above. An older A2 build reads the unknown level as no mark when it changes a mark or
+merges projects, so do not change marks or merge projects with it.
+
+3aff021 also has no gating of topics outside the items themselves: its `mempalace_status` and
+`mempalace_list_rooms` still list the hidden project's topics in `rooms`, and its `mempalace_diary_read` shows
+an entry's real `topic` (the entry's text is held). On a rollback to it, those topics reach every chat; prefer
+`ALICE_GATE_MODE` and staying on this build.
+
+Checked 2026-12-01 with real release builds: a store made by this build with a project marked `outside
+--hide-titles` was opened by 0d7fc3c (recalled whole, no gate; wrote a memory; doctor database OK) and by 3aff021
+(recall, JSON recall and context from another chat and from the project's own chat: no title, topic or body; 3
+items, all `held: gate-error`; it wrote a memory and opened one by id whole; `alice label list` showed the raw
+level; doctor FAIL `read gate`, database OK). `PRAGMA integrity_check` was `ok` after each. This build then read
+the mark back: bare labels from another chat, whole in the project's own chat, and both old builds' memories found.
 
 To switch the gate off without going back, set `ALICE_GATE_MODE=off` in the daemon's environment (prefer it to
 `config.toml`, which an older binary refuses when it holds a section it does not know). Marks stay in the table and

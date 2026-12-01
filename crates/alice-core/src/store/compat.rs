@@ -72,6 +72,37 @@ pub fn rooms(conn: &Connection, project_id: Option<&str>) -> Result<BTreeMap<Str
     Ok(out)
 }
 
+/// [`rooms`] without the topics of the projects in `hidden` (by slug): read guard, a project
+/// marked `outside --hide-titles` shows no topics to the chats of other projects.
+pub fn rooms_without(
+    conn: &Connection,
+    project_id: Option<&str>,
+    hidden: &[String],
+) -> Result<BTreeMap<String, u64>> {
+    if hidden.is_empty() {
+        return rooms(conn, project_id);
+    }
+    let hidden = serde_json::to_string(hidden)
+        .map_err(|e| crate::error::AliceError::Other(format!("rooms: {e}")))?;
+    let mut stmt = conn.prepare(
+        "SELECT t.topic, count(*) AS n FROM memory_topics t JOIN memories m ON m.id = t.memory_id
+           JOIN projects p ON p.id = m.project_id
+         WHERE m.status <> 'trashed' AND (?1 IS NULL OR m.project_id = ?1)
+           AND p.slug NOT IN (SELECT value FROM json_each(?3))
+         GROUP BY t.topic ORDER BY n DESC, t.topic LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(
+        rusqlite::params![project_id, MAX_ROOMS as i64, hidden],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+    )?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let (topic, n) = row?;
+        out.insert(topic, n as u64);
+    }
+    Ok(out)
+}
+
 /// Alias to project slug (an old wing name and what it became), at most [`MAX_ALIASES`].
 pub fn wing_aliases(conn: &Connection) -> Result<BTreeMap<String, String>> {
     let mut stmt = conn.prepare(

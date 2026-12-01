@@ -389,11 +389,11 @@ impl Service {
         match call.tool.as_str() {
             "mempalace_status" => self.compat_status(call, g).await.map_err(internal),
             "mempalace_list_wings" => self.compat_list_wings().await.map_err(internal),
-            "mempalace_list_rooms" => self.compat_list_rooms(args).await,
+            "mempalace_list_rooms" => self.compat_list_rooms(args, g).await,
             "mempalace_search" => self.compat_search(call, args, g).await,
             "mempalace_get_drawer" => self.compat_get_drawer(args, g).await,
             "mempalace_add_drawer" => self.compat_add_drawer(call, args).await,
-            "mempalace_update_drawer" => self.compat_update_drawer(call, args).await,
+            "mempalace_update_drawer" => self.compat_update_drawer(call, args, g).await,
             "mempalace_delete_drawer" => self.compat_delete_drawer(call, args).await,
             "mempalace_diary_write" => self.compat_diary_write(call, args).await,
             "mempalace_diary_read" => self.compat_diary_read(args, g).await,
@@ -437,6 +437,7 @@ impl Service {
     async fn compat_status(&self, call: &CompatCall, g: &CompatGate<'_>) -> Result<Value> {
         let snap = self.snapshot().await?;
         let o = &snap.overview;
+        let rooms = self.gated_rooms(g, None, &o.rooms).await?;
         let top = |m: &BTreeMap<String, u64>, n: usize| -> BTreeMap<String, u64> {
             let mut v: Vec<(&String, &u64)> = m.iter().collect();
             v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
@@ -450,7 +451,7 @@ impl Service {
         let mut out = json!({
             "total_drawers": o.memories + o.chunks,
             "wings": top(&o.wings, STATUS_WINGS),
-            "rooms": top(&o.rooms, STATUS_ROOMS),
+            "rooms": top(&rooms, STATUS_ROOMS),
             "protocol": PROTOCOL,
             "aaak_dialect": "",
             "backend": "alice",
@@ -460,7 +461,7 @@ impl Service {
             "wing_project_map": aliases,
             "context": "",
         });
-        if o.wings.len() > STATUS_WINGS || o.rooms.len() > STATUS_ROOMS {
+        if o.wings.len() > STATUS_WINGS || rooms.len() > STATUS_ROOMS {
             out["note"] = json!(
                 "wings and rooms show the largest only; mempalace_list_wings and mempalace_list_rooms list them"
             );
@@ -506,19 +507,51 @@ impl Service {
         Ok(json!({ "wings": snap.overview.wings }))
     }
 
-    async fn compat_list_rooms(&self, args: &Args) -> std::result::Result<Value, String> {
+    /// The rooms (topics) an overview may show this call: `all` (the cached overview's) without
+    /// the topics of projects marked `outside --hide-titles` from another project's chat, or
+    /// none when the marks could not be read (read guard, T-15). Read again only when some
+    /// project hides its topics from this chat.
+    async fn gated_rooms(
+        &self,
+        g: &CompatGate<'_>,
+        project_id: Option<String>,
+        all: &BTreeMap<String, u64>,
+    ) -> Result<BTreeMap<String, u64>> {
+        match g.guard.hidden_topic_projects() {
+            None => Ok(BTreeMap::new()),
+            Some(h) if h.is_empty() => Ok(all.clone()),
+            Some(h) => {
+                self.read(move |c| store::rooms_without(c, project_id.as_deref(), &h))
+                    .await
+            }
+        }
+    }
+
+    async fn compat_list_rooms(
+        &self,
+        args: &Args,
+        g: &CompatGate<'_>,
+    ) -> std::result::Result<Value, String> {
         let wing = args.opt_str("wing")?;
         let Some(wing) = wing else {
             let snap = self.snapshot().await.map_err(safe_error)?;
-            return Ok(json!({ "wing": "all", "rooms": snap.overview.rooms }));
+            let rooms = self
+                .gated_rooms(g, None, &snap.overview.rooms)
+                .await
+                .map_err(safe_error)?;
+            return Ok(json!({ "wing": "all", "rooms": rooms }));
         };
         let asked = wing.clone();
+        let hidden = g.guard.hidden_topic_projects();
         let found = self
             .read(move |c| {
                 let Some(p) = projects::resolve_slug(c, &asked)? else {
                     return Ok(None);
                 };
-                let rooms = store::rooms(c, Some(&p.id))?;
+                let rooms = match &hidden {
+                    None => BTreeMap::new(),
+                    Some(h) => store::rooms_without(c, Some(&p.id), h)?,
+                };
                 Ok(Some((p.slug, rooms)))
             })
             .await
@@ -658,21 +691,29 @@ impl Service {
             .read(move |c| store::hit_details(c, &memory_ids, &chunk_ids))
             .await
             .map_err(safe_error)?;
-        let best = response
-            .results
-            .iter()
-            .map(|h| h.score)
-            .fold(0.0_f64, f64::max);
-        let results = response
+        let kept: Vec<(&Hit, _, Option<Held>)> = response
             .results
             .iter()
             .filter(|h| match &room_topic {
                 Some(t) => details.get(&h.id).is_some_and(|d| d.topics.contains(t)),
                 None => true,
             })
-            .map(|h| {
+            .filter_map(|h| {
                 let d = details.get(&h.id).cloned().unwrap_or_default();
-                let held = g.decide(h, &d.topics, &query);
+                let held = g.decide(h, &query);
+                // A held row whose project hides its topics never matches a room filter: the
+                // filter would tell another chat which topics it has (T-17).
+                if room_topic.is_some() && held.as_ref().is_some_and(|x| x.bare) {
+                    g.forget(&h.id);
+                    return None;
+                }
+                Some((h, d, held))
+            })
+            .collect();
+        let best = kept.iter().map(|(h, ..)| h.score).fold(0.0_f64, f64::max);
+        let results = kept
+            .into_iter()
+            .map(|(h, d, held)| {
                 let similarity = if best > 0.0 {
                     round((h.score / best).clamp(0.0, 1.0), 3)
                 } else {
@@ -1002,6 +1043,7 @@ impl Service {
         &self,
         call: &CompatCall,
         args: &Args,
+        g: &CompatGate<'_>,
     ) -> std::result::Result<Value, String> {
         let drawer_id = args.required_str("drawer_id")?;
         let content = args.opt_str("content")?;
@@ -1045,11 +1087,17 @@ impl Service {
             .await
             .map_err(write_error)?;
         let m = done.memory;
+        // As `update_for` does: the updated memory is read in general, and a bare label
+        // (titles hidden, or `always`) shows none of its topics.
+        let room = match g.general(&m.id, &m.project, &m.title, &m.body) {
+            Some(h) if h.hides_topics() => String::new(),
+            _ => m.topics.first().cloned().unwrap_or_default(),
+        };
         let mut out = json!({
             "success": true,
             "drawer_id": m.id,
             "wing": m.project,
-            "room": m.topics.first().cloned().unwrap_or_default(),
+            "room": room,
             "chunks": 1,
         });
         if let Some(e) = done.event_id {
@@ -1218,7 +1266,7 @@ impl Service {
         let mut cut = false;
         let mut entries: Vec<Value> = Vec::new();
         for m in &rows {
-            let held = g.general(&m.id, &m.project, &m.title, &m.topics, &m.body);
+            let held = g.general(&m.id, &m.project, &m.title, &m.body);
             let content: String = match &held {
                 Some(h) => h.label.clone(),
                 None => m.body.chars().take(DIARY_ENTRY_CHARS).collect(),
@@ -1232,7 +1280,11 @@ impl Service {
             let mut e = json!({
                 "date": m.created_at.chars().take(10).collect::<String>(),
                 "timestamp": m.created_at,
-                "topic": m.topics.first().cloned().unwrap_or_else(|| "general".into()),
+                "topic": match &held {
+                    // A bare label (titles hidden) shows none of the item's own words.
+                    Some(h) if h.hides_topics() => "general".into(),
+                    _ => m.topics.first().cloned().unwrap_or_else(|| "general".into()),
+                },
                 "content": content,
             });
             if truncated && held.is_none() {
@@ -1629,14 +1681,14 @@ impl CompatGate<'_> {
     }
 
     /// A search result: its label when it is held.
-    fn decide(&self, h: &Hit, topics: &[String], query: &str) -> Option<Held> {
+    fn decide(&self, h: &Hit, query: &str) -> Option<Held> {
         if self.guard.passes_all() {
             return None;
         }
         let content = h.body.as_deref().unwrap_or(&h.snippet);
         let v = self
             .guard
-            .decide(&Subject::new(&h.id, &h.project, &h.title, content).topics(topics));
+            .decide(&Subject::new(&h.id, &h.project, &h.title, content));
         self.verdicts.lock().insert(h.id.clone(), v.log());
         let mut held = v.held()?;
         if h.matched
@@ -1650,22 +1702,18 @@ impl CompatGate<'_> {
     }
 
     /// A memory read in general (a diary entry).
-    fn general(
-        &self,
-        id: &str,
-        project: &str,
-        title: &str,
-        topics: &[String],
-        body: &str,
-    ) -> Option<Held> {
+    fn general(&self, id: &str, project: &str, title: &str, body: &str) -> Option<Held> {
         if self.guard.passes_all() {
             return None;
         }
-        let v = self
-            .guard
-            .decide(&Subject::new(id, project, title, body).topics(topics));
+        let v = self.guard.decide(&Subject::new(id, project, title, body));
         self.verdicts.lock().insert(id.to_string(), v.log());
         v.held()
+    }
+
+    /// An item decided but left out of the answer: not in the read log.
+    fn forget(&self, id: &str) {
+        self.verdicts.lock().remove(id);
     }
 
     /// An item asked for by id: whole, unless the gate fails on it.

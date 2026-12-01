@@ -519,6 +519,7 @@ mod tests {
             full_tokens: 99,
             matched_terms: Vec::new(),
             label: label.into(),
+            bare: false,
         }
     }
 

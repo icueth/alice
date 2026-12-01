@@ -3150,9 +3150,7 @@ impl Service {
                     if guard.passes_all() {
                         return None;
                     }
-                    let v = guard.decide(
-                        &Subject::new(&m.id, &m.project, &m.title, &m.body).topics(&m.topics),
-                    );
+                    let v = guard.decide(&Subject::new(&m.id, &m.project, &m.title, &m.body));
                     verdicts.borrow_mut().insert(m.id.clone(), v.log());
                     v.held()
                 };
@@ -3369,11 +3367,18 @@ impl Service {
                 ));
             }
             (None, Some(slug)) => {
-                let change = project_change(&req.level).ok_or_else(|| {
-                    AliceError::invalid(format!(
-                        "a project takes outside, always or off, not {}",
-                        req.level
-                    ))
+                let change = project_change(&req.level, req.hide_titles).ok_or_else(|| {
+                    AliceError::invalid(if req.hide_titles {
+                        format!(
+                            "--hide-titles goes with outside (always hides titles already), not {}",
+                            req.level
+                        )
+                    } else {
+                        format!(
+                            "a project takes outside, outside --hide-titles, always or off, not {}",
+                            req.level
+                        )
+                    })
                 })?;
                 let wanted = slug.clone();
                 let (p, before) = self
@@ -3428,8 +3433,7 @@ impl Service {
                                     "memory or chunk {asked}; check the id returned by recall"
                                 ))
                             })?;
-                            let before = gl::get(c, t, &own)?
-                                .and_then(|l| gl::ItemLevel::parse(&l.level));
+                            let before = gl::item_level(c, t, &own)?;
                             Ok((t, own, slug, before))
                         })
                         .await?;
@@ -3603,6 +3607,10 @@ impl Service {
                 "its project {} is marked outside: held from chats of other projects (and of none), released in its own",
                 info.project
             ),
+            (_, None, Some(gl::ProjectLevel::OutsideHidden)) => format!(
+                "its project {} is marked outside with titles hidden: held from chats of other projects (and of none) with a label that shows no title and no topics, released in its own",
+                info.project
+            ),
             (_, None, Some(gl::ProjectLevel::Always)) => format!(
                 "its project {} is marked always: held from every chat, its own included, without its title",
                 info.project
@@ -3616,7 +3624,7 @@ impl Service {
             mode: mode.as_str().into(),
             person: person.as_ref().map(|p| p.level.as_str().to_string()),
             label: person.and_then(|p| p.label),
-            project_mark: project_mark.map(|l| l.as_str().to_string()),
+            project_mark: project_mark.map(|l| l.display().to_string()),
             own_chat,
             other_chat,
             explanation,
@@ -3679,21 +3687,10 @@ impl Service {
         if guard.passes_all() {
             return verdicts;
         }
-        // Labels without titles (`always` projects) show topics; related memories are known by
-        // their project's id.
-        let need_topics: Vec<String> = out
-            .hits
-            .iter()
-            .filter(|h| h.tier == Tier::Knowledge && guard.is_always(&h.project))
-            .map(|h| h.id.clone())
-            .collect();
+        // Related memories are known by their project's id.
         let pids = out.related_projects.clone();
-        let side = self
-            .side_read("search", move |c| {
-                Ok((topics_of(c, &need_topics)?, slugs_of(c, &pids)?))
-            })
-            .await;
-        let Ok((topics, slugs)) = side else {
+        let side = self.side_read("search", move |c| slugs_of(c, &pids)).await;
+        let Ok(slugs) = side else {
             // What the items are is unknown: every one is held (fail closed, §2.10).
             for h in &mut out.hits {
                 let content = h.body.as_deref().unwrap_or(&h.snippet);
@@ -3710,8 +3707,7 @@ impl Service {
         };
         for h in &mut out.hits {
             let content = h.body.as_deref().unwrap_or(&h.snippet);
-            let t = topics.get(&h.id).map(Vec::as_slice).unwrap_or(&[]);
-            let v = guard.decide(&Subject::new(&h.id, &h.project, &h.title, content).topics(t));
+            let v = guard.decide(&Subject::new(&h.id, &h.project, &h.title, content));
             verdicts.insert(h.id.clone(), v.log());
             if let Some(mut held) = v.held() {
                 if h.matched
@@ -3845,7 +3841,6 @@ impl Service {
                 id: &src,
                 project: &info.project,
                 title: &info.title,
-                topics: &info.topics,
                 full_tokens: alice_core::normalize::estimate_tokens(&content),
             };
             let v = guard.decide(&s);
@@ -3869,8 +3864,7 @@ impl Service {
         let mut verdicts = Verdicts::new();
         if !guard.passes_all() {
             let m = &out.memory;
-            let v =
-                guard.decide(&Subject::new(&m.id, &m.project, &m.title, &m.body).topics(&m.topics));
+            let v = guard.decide(&Subject::new(&m.id, &m.project, &m.title, &m.body));
             verdicts.insert(m.id.clone(), v.log());
             if let Some(h) = v.held() {
                 withhold_memory(&mut out, h);
@@ -6646,7 +6640,7 @@ fn withhold_memory(f: &mut MemoryFull, h: alice_core::held::Held) {
     let m = &mut f.memory;
     m.title = h.label.clone();
     m.body = h.body_text(&m.id);
-    if h.is_error() || h.category == alice_core::held::category::PROJECT_ALWAYS {
+    if h.hides_topics() {
         m.topics.clear();
     }
     f.provenance.clear();
@@ -6669,23 +6663,6 @@ pub(crate) fn refuse_off(aud: &Audience) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-/// The topics of memories, by id.
-fn topics_of(c: &rusqlite::Connection, ids: &[String]) -> Result<HashMap<String, Vec<String>>> {
-    let mut out: HashMap<String, Vec<String>> = HashMap::new();
-    if ids.is_empty() {
-        return Ok(out);
-    }
-    let mut stmt =
-        c.prepare_cached("SELECT topic FROM memory_topics WHERE memory_id = ?1 ORDER BY topic")?;
-    for id in ids {
-        let t: Vec<String> = stmt
-            .query_map([id], |r| r.get(0))?
-            .collect::<std::result::Result<_, _>>()?;
-        out.insert(id.clone(), t);
-    }
-    Ok(out)
 }
 
 /// A held fact keeps its id, its times and the end that is the entity it was asked about
@@ -6731,13 +6708,12 @@ fn slugs_of(c: &rusqlite::Connection, ids: &[String]) -> Result<HashMap<String, 
 struct SubjectInfo {
     project: String,
     title: String,
-    topics: Vec<String>,
     body: String,
 }
 
 impl SubjectInfo {
     fn subject<'a>(&'a self, id: &'a str) -> Subject<'a> {
-        Subject::new(id, &self.project, &self.title, &self.body).topics(&self.topics)
+        Subject::new(id, &self.project, &self.title, &self.body)
     }
 }
 
@@ -6748,7 +6724,6 @@ fn subjects_of(c: &rusqlite::Connection, ids: &[String]) -> Result<HashMap<Strin
         let info = SubjectInfo {
             project: m.project.clone(),
             title: m.title.clone(),
-            topics: m.topics.clone(),
             body: m.body.clone(),
         };
         if let Some(l) = &m.legacy_id {
