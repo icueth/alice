@@ -5,6 +5,7 @@ pub mod compat;
 pub mod embeddings;
 pub mod events;
 pub mod fts;
+pub mod gate_labels;
 pub mod history;
 pub mod import;
 pub mod judge;

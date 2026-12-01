@@ -5730,6 +5730,7 @@ fn related_item(id: &str, project_id: &str, outcome: Outcome, bytes: usize) -> I
         project_id: Some(project_id.to_string()),
         outcome,
         bytes,
+        category: None,
     }
 }
 
@@ -5859,6 +5860,7 @@ fn full(
         Vec::new()
     };
     Ok(MemoryFull {
+        held: None,
         memory: m,
         links,
         provenance,
@@ -11132,6 +11134,7 @@ mod tests {
 
     fn hit_with(title: &str, body: &str) -> alice_core::api::Hit {
         alice_core::api::Hit {
+            held: None,
             id: "x".into(),
             tier: Tier::Knowledge,
             kind: None,

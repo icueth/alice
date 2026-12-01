@@ -32,6 +32,9 @@
 //! secret detector would take for a credential. Anything else (a URL, a key, an e-mail address)
 //! is not recorded.
 
+mod guard;
+pub use guard::*;
+
 use crate::writer::{WriteOp, WriterHandle};
 use alice_core::error::Result;
 use parking_lot::{Condvar, Mutex};
@@ -54,7 +57,7 @@ pub const PROVIDER_ENV: &str = "ALICE_AUDIENCE_PROVIDER";
 pub const SESSION_ENV: &str = "ALICE_AUDIENCE_SESSION";
 pub const PANE_ENV: &str = "ALICE_AUDIENCE_PANE";
 /// The audience variables (not settings: `alice config` and `doctor` leave them alone).
-pub const AUDIENCE_ENV: [&str; 4] = [CLI_ENV, PROVIDER_ENV, SESSION_ENV, PANE_ENV];
+pub const AUDIENCE_ENV: [&str; 5] = [CLI_ENV, PROVIDER_ENV, SESSION_ENV, PANE_ENV, LEVEL_ENV];
 
 /// Distinct rows waiting for the writer at most; more are dropped (and counted).
 pub const BUFFER_ROWS: usize = 10_000;
@@ -266,6 +269,11 @@ pub struct Audience {
     pub provider: Option<String>,
     pub session: Option<String>,
     pub pane: Option<String>,
+    /// How much the reader may see (read guard A2): `X-Alice-Level`, `ALICE_AUDIENCE_LEVEL`.
+    pub level: Level,
+    /// The CLI asks for whole answers (a terminal, or `--full`; `X-Alice-Full: 1`). Counts on
+    /// the CLI channel only, and is logged.
+    pub full: bool,
 }
 
 /// A declared value worth recording: a short name, or `None`.
@@ -366,6 +374,15 @@ impl Audience {
             provider: get(PROVIDER_HEADER),
             session: get(SESSION_HEADER),
             pane: get(PANE_HEADER),
+            level: h
+                .get(LEVEL_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(Level::parse)
+                .unwrap_or_default(),
+            full: h
+                .get(FULL_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim() == "1"),
         }
     }
 
@@ -384,7 +401,15 @@ impl Audience {
             provider: get(PROVIDER_ENV),
             session: get(SESSION_ENV),
             pane: get(PANE_ENV),
+            level: var(LEVEL_ENV).as_deref().map(Level::parse).unwrap_or_default(),
+            full: false,
         }
+    }
+
+    /// The same audience, asking for whole answers (the CLI on a terminal, or `--full`).
+    pub fn full(mut self, full: bool) -> Self {
+        self.full = full;
+        self
     }
 
     /// The same audience on another channel.
@@ -436,6 +461,12 @@ impl Audience {
                 out.push((h, v.clone()));
             }
         }
+        if self.level != Level::Full {
+            out.push((LEVEL_HEADER, self.level.as_str().to_string()));
+        }
+        if self.full {
+            out.push((FULL_HEADER, "1".to_string()));
+        }
         out
     }
 
@@ -452,6 +483,8 @@ pub enum Outcome {
     Full,
     /// Left out by the guard (a related memory of another project).
     Dropped,
+    /// Given as a label (read guard A2); in shadow mode, released but would have been.
+    Held,
 }
 
 impl Outcome {
@@ -459,6 +492,7 @@ impl Outcome {
         match self {
             Outcome::Full => "full",
             Outcome::Dropped => "dropped",
+            Outcome::Held => "held",
         }
     }
 }
@@ -473,6 +507,8 @@ pub struct Item {
     pub project_id: Option<String>,
     pub outcome: Outcome,
     pub bytes: usize,
+    /// What held it (read guard A2), or why a held item was released whole.
+    pub category: Option<String>,
 }
 
 impl Item {
@@ -484,7 +520,15 @@ impl Item {
             project_id: None,
             outcome: Outcome::Full,
             bytes,
+            category: None,
         }
+    }
+
+    /// The item as the gate's verdict says (held, or released whole).
+    pub fn with_verdict(mut self, (outcome, category): (Outcome, Option<String>)) -> Self {
+        self.outcome = outcome;
+        self.category = category;
+        self
     }
 
     /// A read that released no item (an empty answer, a count): the answer's size only.
@@ -496,6 +540,7 @@ impl Item {
             project_id: None,
             outcome: Outcome::Full,
             bytes,
+            category: None,
         }
     }
 }
@@ -846,7 +891,7 @@ fn record_in(s: &Shared, at: String, aud: &Audience, chat_project: Option<&str>,
         item_project: i.project,
         item_project_id: i.project_id,
         outcome: i.outcome.as_str().to_string(),
-        category: None,
+        category: i.category,
         bytes: i.bytes as u64,
         reads: 1,
     });

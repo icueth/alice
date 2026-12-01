@@ -195,11 +195,20 @@ pub fn pack_text_sized(out: &SearchOutput, project: Option<&str>, max_tokens: us
             blocks[i] = full;
         }
     }
+    // Read guard A2 (§2.1): a held result takes the place its block had, as decided above with
+    // its content, so every other result shows exactly what it would without the gate.
+    for (i, h) in out.hits.iter().enumerate().take(blocks.len()) {
+        if let Some(held) = &h.held {
+            let had = estimate_tokens(&blocks[i]);
+            blocks[i] = crate::held::recall_block(&header(i, h), &h.id, held, had);
+        }
+    }
     let mut text = heading;
     text.push_str(&blocks.concat());
     let mut related = Vec::new();
     if !out.related.is_empty() {
         let mut rel = String::from("related:\n");
+        let mut shown = String::from("related:\n");
         let mut lines = Vec::new();
         for r in &out.related {
             let line = format!(
@@ -210,11 +219,16 @@ pub fn pack_text_sized(out: &SearchOutput, project: Option<&str>, max_tokens: us
                 r.via,
                 auto_mark(r.origin.as_deref())
             );
-            lines.push(line.len());
             rel.push_str(&line);
+            let line = match &r.held {
+                Some(held) => crate::held::related_line(&r.id, r.kind.as_str(), held, &r.via),
+                None => line,
+            };
+            lines.push(line.len());
+            shown.push_str(&line);
         }
         if used + estimate_tokens(&rel) <= budget {
-            text.push_str(&rel);
+            text.push_str(&shown);
             related = lines;
         }
     }
@@ -254,11 +268,25 @@ pub fn pack_json(out: SearchOutput, project: Option<String>, max_tokens: usize) 
         }
         results.push(h);
     }
+    // Read guard A2: a held result keeps its place and its old fields, without its content.
+    for h in &mut results {
+        if let Some(held) = &h.held {
+            h.title = held.label.clone();
+            h.snippet = held.label.clone();
+            h.body = None;
+        }
+    }
+    let mut related = out.related;
+    for r in &mut related {
+        if let Some(held) = &r.held {
+            r.title = held.label.clone();
+        }
+    }
     RecallResponse {
         project,
         omitted: total - results.len(),
         results,
-        related: out.related,
+        related,
         raw_fallback: out.raw_fallback,
         reranked: false,
         low_confidence: false,
@@ -276,6 +304,7 @@ mod tests {
 
     fn hit(i: usize, body: &str) -> Hit {
         Hit {
+            held: None,
             id: format!("ID{i}"),
             tier: Tier::Knowledge,
             kind: Some(Kind::Decision),
@@ -316,6 +345,7 @@ mod tests {
             ..Default::default()
         };
         out.related = vec![RelatedRef {
+            held: None,
             id: "R1".into(),
             kind: Kind::Fact,
             title: "related title".into(),
@@ -480,6 +510,75 @@ mod tests {
         let roomy = pack_json(out, None, 100_000);
         assert_eq!(roomy.omitted, 0);
         assert!(roomy.results.iter().all(|h| h.body.is_some()));
+    }
+
+    fn held(label: &str) -> crate::held::Held {
+        crate::held::Held {
+            reason: crate::held::reason::SENSITIVE.into(),
+            category: crate::held::category::PERSON.into(),
+            full_tokens: 99,
+            matched_terms: Vec::new(),
+            label: label.into(),
+        }
+    }
+
+    /// Read guard A2 (§2.1): a held result takes its old place; every normal result shows the
+    /// same text as without the gate, for any budget; a label costs at most its block + 80.
+    #[test]
+    fn a_held_result_leaves_the_normal_ones_as_they_were() {
+        let long = format!("start CANARY {} end", "word ".repeat(120));
+        let plain = SearchOutput {
+            hits: (0..6).map(|i| hit(i, &long)).collect(),
+            related: vec![RelatedRef {
+                id: "R1".into(),
+                kind: Kind::Fact,
+                title: "CANARY related".into(),
+                via: "supersedes".into(),
+                origin: None,
+                held: None,
+            }],
+            ..Default::default()
+        };
+        let mut gated = plain.clone();
+        gated.hits[1].held = Some(held("a label"));
+        gated.hits[4].held = Some(held("another"));
+        gated.related[0].held = Some(held("rel label"));
+        for budget in [5, 60, 200, 400, 900, 1500, 5000] {
+            let a = pack_text_sized(&plain, Some("app"), budget);
+            let b = pack_text_sized(&gated, Some("app"), budget);
+            assert_eq!(a.omitted, b.omitted, "{budget}");
+            let parts = |t: &str| -> Vec<String> {
+                t.split("\n[").map(str::to_string).collect()
+            };
+            let (pa, pb) = (parts(&a.text), parts(&b.text));
+            assert_eq!(pa.len(), pb.len(), "{budget}");
+            for (i, (x, y)) in pa.iter().zip(&pb).enumerate() {
+                if y.starts_with("2] ") || y.starts_with("5] ") {
+                    assert!(y.contains("held: sensitive") && !y.contains("CANARY"), "{budget}: {y}");
+                    let cost = |s: &str| estimate_tokens(s);
+                    assert!(cost(y) <= cost(x) + crate::held::LABEL_OVERFLOW_TOKENS, "{budget}");
+                } else if !y.contains("related:") {
+                    assert_eq!(x, y, "{budget}: part {i}");
+                }
+            }
+            assert!(!b.text.contains("CANARY related"), "{}", b.text);
+            if a.text.contains("related:") {
+                assert!(b.text.contains("- R1 (fact) · held: sensitive · rel label [supersedes]"));
+            }
+            assert_eq!(b.blocks.len(), a.blocks.len());
+        }
+        let j = pack_json(gated.clone(), None, 100_000);
+        assert_eq!(j.results[1].title, "a label");
+        assert_eq!(j.results[1].snippet, "a label");
+        assert!(j.results[1].body.is_none());
+        assert_eq!(j.results[0].body, gated.hits[0].body);
+        assert_eq!(j.related[0].title, "rel label");
+        let v = serde_json::to_string(&j.results[1]).unwrap();
+        assert!(!v.contains("CANARY"), "{v}");
+        assert!(!serde_json::to_string(&j.related).unwrap().contains("CANARY"));
+        assert!(v.contains("\"held\":{\"reason\":\"sensitive\",\"category\":\"person\",\"full_tokens\":99,\"matched_terms\":[]}"), "{v}");
+        // Without a held item the JSON has no `held` at all.
+        assert!(!serde_json::to_string(&pack_json(plain, None, 100_000)).unwrap().contains("held"));
     }
 
     #[test]

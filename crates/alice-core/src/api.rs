@@ -132,6 +132,10 @@ pub struct Hit {
     /// `(auto)`); absent for any other (SP2 spec §6.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// Set when the read guard held this item back (read guard A2): the content fields are
+    /// empty and the title is the label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<crate::held::Held>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -145,6 +149,10 @@ pub struct RelatedRef {
     /// `(auto)`); absent for any other (SP2 spec §6.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// Set when the read guard held this item back (read guard A2): the content fields are
+    /// empty and the title is the label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<crate::held::Held>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -370,6 +378,10 @@ pub struct MemoryFull {
     /// For a team memory: the tenant that wrote it (the `<tenant>` part of its author).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_name: Option<String>,
+    /// Set when the read guard held this item back (read guard A2): the content fields are
+    /// empty and the title is the label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<crate::held::Held>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -1217,6 +1229,7 @@ mod tests {
         }))
         .unwrap();
         let mut full = MemoryFull {
+            held: None,
             memory: m,
             links: Vec::new(),
             provenance: Vec::new(),
@@ -1237,6 +1250,7 @@ mod tests {
     #[test]
     fn stream_items_are_tagged_by_type() {
         let event = EventRow {
+            held: None,
             id: "E".into(),
             ts: "2026-10-14T00:00:00.000Z".into(),
             hlc: "h".into(),
@@ -1292,6 +1306,7 @@ mod tests {
             "\"precise\""
         );
         let hit = Hit {
+            held: None,
             id: "A".into(),
             tier: Tier::Knowledge,
             kind: Some(Kind::Fact),

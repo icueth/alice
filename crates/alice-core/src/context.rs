@@ -144,6 +144,17 @@ struct Briefing<'c> {
     shown: Vec<i64>,
     /// What each shown memory put in the text, in order.
     items: Vec<ContextItem>,
+    /// The read guard's say on each memory before it is shown (read guard A2).
+    hold: Hold<'c>,
+}
+
+/// What the read guard says of a memory the briefing is about to show: `Some` holds it back,
+/// and the briefing shows a one-line label in its place (read guard A2, §2.6).
+pub type Hold<'a> = &'a dyn Fn(&Memory) -> Option<crate::held::Held>;
+
+/// Holds nothing back.
+pub fn hold_none(_: &Memory) -> Option<crate::held::Held> {
+    None
 }
 
 /// A memory the briefing shows: its id, its project's slug and the bytes of its entry.
@@ -152,6 +163,8 @@ pub struct ContextItem {
     pub id: String,
     pub project: String,
     pub bytes: usize,
+    /// The category of a memory shown as a held label.
+    pub held: Option<String>,
 }
 
 impl Briefing<'_> {
@@ -215,10 +228,18 @@ impl Briefing<'_> {
                 break;
             }
             cost += entry_cost;
+            // A held memory keeps its place and the budget its entry had (§2.1, §2.6), so the
+            // rest of the briefing is what it would be without the gate.
+            let held = (self.hold)(&m);
+            let entry = match &held {
+                Some(h) => crate::held::context_line(&m.id, m.kind.as_str(), h),
+                None => entry,
+            };
             self.items.push(ContextItem {
                 id: m.id.clone(),
                 project: m.project.clone(),
                 bytes: entry.len(),
+                held: held.map(|h| h.category),
             });
             body.push_str(&entry);
             self.shown.push(seq);
@@ -264,6 +285,18 @@ pub fn build_with_items(
     max_tokens: usize,
     now: DateTime<Utc>,
 ) -> Result<(String, Vec<ContextItem>)> {
+    build_gated(conn, project, max_tokens, now, &hold_none)
+}
+
+/// [`build_with_items`] with the read guard's `hold` asked about each memory before it is
+/// shown.
+pub fn build_gated(
+    conn: &Connection,
+    project: &ResolvedProject,
+    max_tokens: usize,
+    now: DateTime<Utc>,
+    hold: Hold<'_>,
+) -> Result<(String, Vec<ContextItem>)> {
     let pid = project.id.as_str();
     let is_global = pid == GLOBAL_ID;
     let mut out = format!("# Context · {}\n", project.slug);
@@ -286,6 +319,7 @@ pub fn build_with_items(
         out,
         shown: Vec::new(),
         items: Vec::new(),
+        hold,
     };
     b.section("Last handoff", LAST_HANDOFF, &[&pid], 1, handoff)?;
     b.section("Warnings", WARNINGS, &[&pid], 5, line)?;
@@ -483,6 +517,42 @@ mod tests {
     }
 
     const NOW: &str = "2026-10-13T12:00:00.000Z";
+
+    /// Read guard A2: a held memory is one line with its id in its old section and place; the
+    /// rest of the briefing is byte for byte what it is without the gate.
+    #[test]
+    fn a_held_memory_is_one_line_in_its_place() {
+        let (_d, c, p) = setup("app");
+        put(&c, &p, input(Kind::Warning, 5, "never restart the CANARY primary by hand\nit loses the queue"));
+        put(&c, &p, input(Kind::Warning, 4, "the staging token rotates on mondays"));
+        let (secret, _) = put(&c, &p, input(Kind::Fact, 5, "CANARY bank login steps\nuser and the rest"));
+        put(&c, &p, input(Kind::Fact, 4, "the build uses cargo nextest"));
+        for budget in [60, 120, 400, 1200] {
+            let (plain, _) = build_with_items(&c, &p, budget, at(NOW)).unwrap();
+            let hold = |m: &Memory| {
+                (m.id == secret || m.body.contains("restart the CANARY")).then(|| crate::held::Held {
+                    reason: crate::held::reason::SENSITIVE.into(),
+                    category: crate::held::category::PERSON.into(),
+                    label: "bank runbook".into(),
+                    ..Default::default()
+                })
+            };
+            let (gated, items) = build_gated(&c, &p, budget, at(NOW), &hold).unwrap();
+            assert!(!gated.contains("CANARY"), "{budget}: {gated}");
+            let (a, b): (Vec<&str>, Vec<&str>) = (plain.lines().collect(), gated.lines().collect());
+            assert_eq!(a.len(), b.len(), "{budget}: same lines, same places\n{plain}\n{gated}");
+            for (x, y) in a.iter().zip(&b) {
+                if x.contains("CANARY") {
+                    assert!(y.contains("· held: sensitive · bank runbook ("), "{y}");
+                } else {
+                    assert_eq!(x, y);
+                }
+            }
+            for i in &items {
+                assert_eq!(i.held.is_some(), i.id == secret || gated.contains(&format!("· held: sensitive · bank runbook ({})", i.id)));
+            }
+        }
+    }
 
     #[test]
     fn only_live_memories_appear_and_pending_counts_as_live() {

@@ -98,6 +98,10 @@ pub struct EventRow {
     pub before: Option<serde_json::Value>,
     pub after: Option<serde_json::Value>,
     pub group_id: Option<String>,
+    /// Set when the read guard held this item back (read guard A2): the content fields are
+    /// empty and the title is the label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<crate::held::Held>,
 }
 
 /// Events, newest first. `before` is an event id: only older events are returned (paging).
@@ -126,6 +130,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
             .and_then(|s| serde_json::from_str(&s).ok()))
     };
     Ok(EventRow {
+        held: None,
         id: r.get(0)?,
         ts: r.get(1)?,
         hlc: r.get(2)?,

@@ -25,7 +25,10 @@ pub const CURRENT_VERSION: i64 = 8;
 /// reads, so going back to an older binary keeps working and the table waits, untouched, for the
 /// newer one. Only `CREATE ... IF NOT EXISTS` belongs here: nothing that changes an existing
 /// table or what an older build reads.
-const ADDITIVE: &[&str] = &[include_str!("sql/additive_gate_log.sql")];
+const ADDITIVE: &[&str] = &[
+    include_str!("sql/additive_gate_log.sql"),
+    include_str!("sql/additive_gate_labels.sql"),
+];
 
 // CURRENT_VERSION must name the newest migration.
 const _: () = assert!(MIGRATIONS[MIGRATIONS.len() - 1].0 == CURRENT_VERSION);
