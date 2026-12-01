@@ -234,10 +234,10 @@ pub fn list(conn: &Connection) -> Result<Vec<LabelRow>> {
         let Some(t) = OwnerType::parse(&t) else {
             continue;
         };
-        if t == OwnerType::Project {
-            if let Some(p) = ProjectLevel::parse(&l.level) {
-                l.level = p.display().to_string();
-            }
+        if t == OwnerType::Project
+            && let Some(p) = ProjectLevel::parse(&l.level)
+        {
+            l.level = p.display().to_string();
         }
         l.owner_type = t;
         out.push(l);
