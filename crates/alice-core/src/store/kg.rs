@@ -71,6 +71,10 @@ pub struct Fact {
     pub valid_from: String,
     pub valid_to: Option<String>,
     pub source_memory_id: Option<String>,
+    /// Set when the read guard held this item back (read guard A2): the content fields are
+    /// empty and the title is the label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<crate::held::Held>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -542,6 +546,7 @@ pub fn query_facts(conn: &Connection, q: &FactsQuery) -> Result<Vec<Fact>> {
     let rows = stmt
         .query_map(params![entity_id, predicate, as_of], |r| {
             Ok(Fact {
+                held: None,
                 id: r.get(0)?,
                 subject: r.get(1)?,
                 predicate: r.get(2)?,

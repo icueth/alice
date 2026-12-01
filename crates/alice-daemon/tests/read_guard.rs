@@ -135,6 +135,7 @@ fn aud(session: &str) -> Audience {
         provider: Some("default".into()),
         session: Some(session.into()),
         pane: Some("%3".into()),
+        ..Audience::default()
     }
 }
 
@@ -278,7 +279,7 @@ async fn recall_from_global_and_with_a_named_project() {
         .recall_for(f.recall_req(None, None), &aud("s-global"))
         .await
         .unwrap();
-    let text = r.text.unwrap();
+    let text = r.text.clone().unwrap();
     assert_eq!(r.project.as_deref(), Some("global"));
     assert_eq!(
         sorted(Fx::related_in(&text)),
@@ -300,7 +301,7 @@ async fn recall_from_global_and_with_a_named_project() {
         .recall_for(f.recall_req(None, Some("alpha")), &aud("s-named"))
         .await
         .unwrap();
-    let text = r.text.unwrap();
+    let text = r.text.clone().unwrap();
     assert_eq!(
         sorted(Fx::related_in(&text)),
         sorted(vec![f.same.clone(), f.linked.clone()]),
@@ -330,7 +331,7 @@ async fn the_rollback_switches_give_the_unfenced_list_and_no_log() {
         .recall_for(f.recall_req(Some(&alpha), None), &aud("s-all"))
         .await
         .unwrap();
-    let text = r.text.unwrap();
+    let text = r.text.clone().unwrap();
     assert_eq!(
         sorted(Fx::related_in(&text)),
         sorted(vec![
@@ -664,10 +665,14 @@ async fn every_logged_route_writes_its_row() {
     // P3 for recall's memory, P13 for history asked over plain HTTP, P12 over the CLI.
     assert_eq!(expect("/api/v1/events").0, "P12");
     assert_eq!(expect("/api/v1/events/stream").0, "P13");
-    // Every logged route was called, except a review item, which needs a review to exist
-    // (its handler records through the same `record_json` as the list).
+    // Every logged route was called, except a review item and its resolution, which need a
+    // review to exist (their handlers record through the same `record_json` as the list; the
+    // A2 sweep calls both with a real one).
     for (route, path) in HTTP_ROUTES {
-        if path.is_some() && *route != "/api/v1/reviews/{id}" {
+        if path.is_some()
+            && *route != "/api/v1/reviews/{id}"
+            && *route != "/api/v1/reviews/{id}/resolve"
+        {
             assert!(covered.contains(route), "{route} not exercised");
         }
     }
@@ -783,7 +788,7 @@ async fn the_daemon_starts_and_answers_when_the_log_table_cannot_be_made() {
         )
         .await
         .unwrap();
-    assert!(r.text.unwrap().contains("still answers"));
+    assert!(r.text.clone().unwrap().contains("still answers"));
     let st = svc.gate_log_status();
     assert!(st.off.as_deref().unwrap().contains("gate_log"), "{st:?}");
     assert_eq!(st.written + st.failed, 0, "nothing was tried");

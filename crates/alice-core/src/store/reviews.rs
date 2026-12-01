@@ -233,6 +233,10 @@ pub struct ReviewItem {
     /// Memories the item is about (titles, so a person can decide without opening them).
     pub subjects: Vec<SubjectRef>,
     pub choices: Vec<ReviewChoice>,
+    /// Set when the read guard held this item back (read guard A2): the content fields are
+    /// empty and the title is the label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<crate::held::Held>,
 }
 
 /// Open items by default, newest first. `before` is a review id and `offset` a number of items
@@ -364,6 +368,7 @@ fn read(conn: &Connection, r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Rev
         })
         .collect();
     Ok(Some(ReviewItem {
+        held: None,
         id: r.get(0)?,
         review_type,
         payload,

@@ -30,12 +30,16 @@
 //! facts); `kg_add` with `valid_to` is two events (add, then end), reported honestly when the
 //! second step fails.
 
+use crate::gate::{Guard, Subject};
 use crate::service::Service;
+use crate::service::Verdicts;
 use alice_core::api::{
     ContextRequest, FactsRequest, GetRequest, OutputFormat, RecallRequest, RememberRequest,
     RememberStatus, Tier, UpdateRequest,
 };
+use alice_core::api::{Hit, MatchVia};
 use alice_core::error::Result;
+use alice_core::held::Held;
 use alice_core::import::plan::{chunk_suffix, kind_for_room};
 use alice_core::model::{Author, Kind, Memory, Status};
 use alice_core::normalize::normalize_topic;
@@ -317,51 +321,87 @@ fn round(x: f64, places: i32) -> f64 {
 
 impl Service {
     /// [`compat_call`](Self::compat_call) for `aud`, recorded in the read log (P10).
+    /// [`compat_call`](Self::compat_call) for `aud`, through the read gate (read guard A2:
+    /// `mempalace_search`, `mempalace_diary_read` and `mempalace_kg_*` give labels for held
+    /// items; `mempalace_get_drawer` asks by id and gives it whole) and recorded in the read log
+    /// (P10).
     pub async fn compat_call_for(
         &self,
         call: CompatCall,
         aud: &crate::gate::Audience,
-    ) -> Result<CompatResult> {
-        let out = self.compat_call(call).await?;
-        self.record_json(aud, None, crate::gate::Path::P10, &out.value);
-        Ok(out)
+    ) -> Result<crate::gate::Released<CompatResult>> {
+        crate::service::refuse_off(aud)?;
+        let marks = self.marks_for(aud).await;
+        let chat = if matches!(&marks, Ok(m) if !m.projects.is_empty()) {
+            self.chat_of(crate::service::Scope {
+                cwd: call.cwd.as_deref(),
+                project_hint: call.project_hint.as_deref(),
+                ..Default::default()
+            })
+            .await
+        } else {
+            None
+        };
+        let guard = self.guard_with(aud, chat, marks);
+        let (value, verdicts) = self.compat_gated(call, &guard, aud).await;
+        self.record_json_with(aud, None, crate::gate::Path::P10, &value, verdicts);
+        Ok(guard.release(CompatResult { value }))
     }
 
     /// Answers one `mempalace_*` call. Never an `Err`: a failure is `{"error": "..."}`.
     pub async fn compat_call(&self, call: CompatCall) -> Result<CompatResult> {
+        let value = self
+            .compat_gated(call, &Guard::internal(), &crate::gate::Audience::internal())
+            .await
+            .0;
+        Ok(CompatResult { value })
+    }
+
+    async fn compat_gated(
+        &self,
+        call: CompatCall,
+        guard: &Guard,
+        aud: &crate::gate::Audience,
+    ) -> (Value, Verdicts) {
         let _busy = self.activity().enter();
+        let g = CompatGate {
+            guard,
+            aud,
+            verdicts: parking_lot::Mutex::new(Verdicts::new()),
+        };
         let value = match Args::parse(call.arguments.clone()) {
-            Ok(args) => match self.compat_dispatch(&call, &args).await {
+            Ok(args) => match self.compat_dispatch(&call, &args, &g).await {
                 Ok(v) => v,
                 Err(msg) => failure(&call.tool, msg),
             },
             Err(msg) => failure(&call.tool, msg),
         };
-        Ok(CompatResult { value })
+        (value, g.verdicts.into_inner())
     }
 
     async fn compat_dispatch(
         &self,
         call: &CompatCall,
         args: &Args,
+        g: &CompatGate<'_>,
     ) -> std::result::Result<Value, String> {
         let internal = safe_error;
         match call.tool.as_str() {
-            "mempalace_status" => self.compat_status(call).await.map_err(internal),
+            "mempalace_status" => self.compat_status(call, g).await.map_err(internal),
             "mempalace_list_wings" => self.compat_list_wings().await.map_err(internal),
             "mempalace_list_rooms" => self.compat_list_rooms(args).await,
-            "mempalace_search" => self.compat_search(call, args).await,
-            "mempalace_get_drawer" => self.compat_get_drawer(args).await,
+            "mempalace_search" => self.compat_search(call, args, g).await,
+            "mempalace_get_drawer" => self.compat_get_drawer(args, g).await,
             "mempalace_add_drawer" => self.compat_add_drawer(call, args).await,
             "mempalace_update_drawer" => self.compat_update_drawer(call, args).await,
             "mempalace_delete_drawer" => self.compat_delete_drawer(call, args).await,
             "mempalace_diary_write" => self.compat_diary_write(call, args).await,
-            "mempalace_diary_read" => self.compat_diary_read(args).await,
-            "mempalace_kg_query" => self.compat_kg_query(args).await,
+            "mempalace_diary_read" => self.compat_diary_read(args, g).await,
+            "mempalace_kg_query" => self.compat_kg_query(args, g).await,
             "mempalace_kg_add" => self.compat_kg_add(call, args).await,
             "mempalace_kg_invalidate" => self.compat_kg_invalidate(call, args).await,
-            "mempalace_kg_supersede" => self.compat_kg_supersede(call, args).await,
-            "mempalace_kg_timeline" => self.compat_kg_timeline(args).await,
+            "mempalace_kg_supersede" => self.compat_kg_supersede(call, args, g).await,
+            "mempalace_kg_timeline" => self.compat_kg_timeline(args, g).await,
             name if is_compat_name(name) => Ok(unsupported(name)),
             name => Err(format!(
                 "unknown tool {name}; the compatibility tools are named mempalace_*"
@@ -394,7 +434,7 @@ impl Service {
         Ok(fresh)
     }
 
-    async fn compat_status(&self, call: &CompatCall) -> Result<Value> {
+    async fn compat_status(&self, call: &CompatCall, g: &CompatGate<'_>) -> Result<Value> {
         let snap = self.snapshot().await?;
         let o = &snap.overview;
         let top = |m: &BTreeMap<String, u64>, n: usize| -> BTreeMap<String, u64> {
@@ -425,17 +465,26 @@ impl Service {
                 "wings and rooms show the largest only; mempalace_list_wings and mempalace_list_rooms list them"
             );
         }
+        // The chat's briefing, through the gate as `context` gives it (read guard A2); what it
+        // showed is in this call's read-log row.
         let context = match self
-            .context(ContextRequest {
-                project: None,
-                max_tokens: Some(STATUS_CONTEXT_TOKENS),
-                cwd: call.cwd.clone(),
-                client_project: None,
-                project_hint: call.project_hint.clone(),
-            })
+            .context_items(
+                ContextRequest {
+                    project: None,
+                    max_tokens: Some(STATUS_CONTEXT_TOKENS),
+                    cwd: call.cwd.clone(),
+                    client_project: None,
+                    project_hint: call.project_hint.clone(),
+                },
+                crate::gate::Path::P10,
+                g.aud,
+            )
             .await
         {
-            Ok(c) => c.text,
+            Ok((c, items, _)) => {
+                g.note(items);
+                c.into_inner().text
+            }
             Err(_) => String::new(),
         };
         // The context text is what gives way when the answer would pass the budget.
@@ -491,6 +540,7 @@ impl Service {
         &self,
         call: &CompatCall,
         args: &Args,
+        g: &CompatGate<'_>,
     ) -> std::result::Result<Value, String> {
         let query = args.required_str("query")?;
         let limit = args
@@ -622,6 +672,7 @@ impl Service {
             })
             .map(|h| {
                 let d = details.get(&h.id).cloned().unwrap_or_default();
+                let held = g.decide(h, &d.topics, &query);
                 let similarity = if best > 0.0 {
                     round((h.score / best).clamp(0.0, 1.0), 3)
                 } else {
@@ -632,12 +683,29 @@ impl Service {
                     .iter()
                     .filter_map(|m| serde_json::to_value(m).ok())
                     .collect();
-                json!({
+                let text = match &held {
+                    Some(held) => held.label.clone(),
+                    None => h.body.clone().unwrap_or_else(|| h.snippet.clone()),
+                };
+                // A held row is its label only (review N4): its topic and its file's name are
+                // the item's own words, so they stay out (the caller's own room filter stays).
+                let (room, source_file) = if held.is_some() {
+                    (room_topic.clone().unwrap_or_default(), "")
+                } else {
+                    (
+                        room_topic
+                            .clone()
+                            .or_else(|| d.topics.first().cloned())
+                            .unwrap_or_default(),
+                        d.source_uri.as_deref().map(base_name).unwrap_or(""),
+                    )
+                };
+                let mut row = json!({
                     "drawer_id": d.legacy_id.clone().unwrap_or_else(|| h.id.clone()),
-                    "text": h.body.clone().unwrap_or_else(|| h.snippet.clone()),
+                    "text": text,
                     "wing": h.project,
-                    "room": room_topic.clone().or_else(|| d.topics.first().cloned()).unwrap_or_default(),
-                    "source_file": d.source_uri.as_deref().map(base_name).unwrap_or(""),
+                    "room": room,
+                    "source_file": source_file,
                     "source_path": "",
                     "created_at": h.created_at,
                     "filed_at": h.created_at,
@@ -653,13 +721,21 @@ impl Service {
                     "matched": matched,
                     "alice_id": h.id,
                     "tier": h.tier,
-                })
+                });
+                if let Some(held) = held {
+                    row["held"] = json!(held);
+                }
+                row
             })
             .collect();
         Ok(envelope(results, &notes))
     }
 
-    async fn compat_get_drawer(&self, args: &Args) -> std::result::Result<Value, String> {
+    async fn compat_get_drawer(
+        &self,
+        args: &Args,
+        g: &CompatGate<'_>,
+    ) -> std::result::Result<Value, String> {
         let id = args.required_str("drawer_id")?;
         let asked = id.clone();
         let found = self
@@ -678,7 +754,10 @@ impl Service {
                 source_uri,
                 ord,
                 created_at,
-            }) => Ok(json!({
+            }) => {
+                let held = g.explicit(&id, &project_slug, "", &text);
+                let text = if held.is_some() { String::new() } else { text };
+                let mut out = json!({
                 "drawer_id": id,
                 "content": text,
                 "wing": project_slug,
@@ -691,7 +770,12 @@ impl Service {
                     "filed_at": created_at,
                     "last_modified": created_at,
                 },
-            })),
+                });
+                if let Some(h) = held {
+                    out["held"] = json!(h);
+                }
+                Ok(out)
+            }
             Some(CompatDrawer::Memory(memory_id)) => {
                 // Through `get`, so a merged duplicate answers with its survivor.
                 let got = self
@@ -707,7 +791,14 @@ impl Service {
                         self.redact_echo(&id)
                     )));
                 };
-                let m = full.memory;
+                let mut m = full.memory;
+                let held = g.explicit(&m.id, &m.project, &m.title, &m.body);
+                if let Some(h) = &held {
+                    m.title = String::new();
+                    m.body = String::new();
+                    m.topics.clear();
+                    let _ = h;
+                }
                 let room = m.topics.first().cloned().unwrap_or_default();
                 let mut out = json!({
                     "drawer_id": m.id,
@@ -728,6 +819,9 @@ impl Service {
                         "legacy_id": m.legacy_id,
                     },
                 });
+                if let Some(h) = held {
+                    out["held"] = json!(h);
+                }
                 let mut notes: Vec<String> = Vec::new();
                 notes.extend(self.merged_note(&id, &m));
                 match m.status {
@@ -1084,7 +1178,11 @@ impl Service {
         Ok(out)
     }
 
-    async fn compat_diary_read(&self, args: &Args) -> std::result::Result<Value, String> {
+    async fn compat_diary_read(
+        &self,
+        args: &Args,
+        g: &CompatGate<'_>,
+    ) -> std::result::Result<Value, String> {
         let agent = self
             .redact_echo(&args.required_str("agent_name")?)
             .trim()
@@ -1120,7 +1218,11 @@ impl Service {
         let mut cut = false;
         let mut entries: Vec<Value> = Vec::new();
         for m in &rows {
-            let content: String = m.body.chars().take(DIARY_ENTRY_CHARS).collect();
+            let held = g.general(&m.id, &m.project, &m.title, &m.topics, &m.body);
+            let content: String = match &held {
+                Some(h) => h.label.clone(),
+                None => m.body.chars().take(DIARY_ENTRY_CHARS).collect(),
+            };
             let truncated = content.len() < m.body.len();
             bytes += content.len();
             if bytes > DIARY_READ_BYTES && !entries.is_empty() {
@@ -1133,8 +1235,11 @@ impl Service {
                 "topic": m.topics.first().cloned().unwrap_or_else(|| "general".into()),
                 "content": content,
             });
-            if truncated {
+            if truncated && held.is_none() {
                 e["truncated"] = json!(true);
+            }
+            if let Some(h) = held {
+                e["held"] = json!(h);
             }
             entries.push(e);
         }
@@ -1154,14 +1259,18 @@ impl Service {
 
     // ------------------------------------------------------------------------ knowledge graph
 
-    async fn compat_kg_query(&self, args: &Args) -> std::result::Result<Value, String> {
+    async fn compat_kg_query(
+        &self,
+        args: &Args,
+        g: &CompatGate<'_>,
+    ) -> std::result::Result<Value, String> {
         let entity = args.required_str("entity")?;
         let as_of = check_time("as_of", args.opt_str("as_of")?)?;
         let direction = args.opt_str("direction")?.unwrap_or_else(|| "both".into());
         if !["outgoing", "incoming", "both"].contains(&direction.as_str()) {
             return Err("direction must be 'outgoing', 'incoming', or 'both'".into());
         }
-        let r = self
+        let mut r = self
             .facts(FactsRequest {
                 entity: entity.clone(),
                 as_of: as_of.clone(),
@@ -1170,6 +1279,7 @@ impl Service {
             })
             .await
             .map_err(safe_error)?;
+        g.facts(self, &mut r.facts, &entity).await;
         let me = kg::alias_key(&entity);
         let now = now_millis();
         let (mut active, mut historical, mut future) = (Vec::new(), Vec::new(), Vec::new());
@@ -1373,6 +1483,7 @@ impl Service {
         &self,
         call: &CompatCall,
         args: &Args,
+        g: &CompatGate<'_>,
     ) -> std::result::Result<Value, String> {
         let subject = args.required_str("subject")?;
         let predicate = args.required_str("predicate")?;
@@ -1381,7 +1492,7 @@ impl Service {
         let at = check_time("at", args.opt_str("at")?)?;
         // Supersede closes every current value of the predicate; say so when the caller's idea
         // of the old value was not what was current.
-        let current = self
+        let mut current = self
             .facts(FactsRequest {
                 entity: subject.clone(),
                 predicate: Some(predicate.clone()),
@@ -1389,6 +1500,8 @@ impl Service {
             })
             .await
             .map_err(write_error)?;
+        // The note names the current values: a held one is its label (read guard A2).
+        g.facts(self, &mut current.facts, &subject).await;
         let (me, old) = (kg::alias_key(&subject), kg::alias_key(&old_object));
         let values: Vec<&str> = current
             .facts
@@ -1434,7 +1547,11 @@ impl Service {
         Ok(out)
     }
 
-    async fn compat_kg_timeline(&self, args: &Args) -> std::result::Result<Value, String> {
+    async fn compat_kg_timeline(
+        &self,
+        args: &Args,
+        g: &CompatGate<'_>,
+    ) -> std::result::Result<Value, String> {
         let entity = args.required_str("entity").map_err(|_| {
             "missing required argument: entity (Alice lists the timeline of one entity)".to_string()
         })?;
@@ -1443,7 +1560,7 @@ impl Service {
             .unwrap_or(TIMELINE_DEFAULT_LIMIT)
             .clamp(1, TIMELINE_MAX_LIMIT) as usize;
         let offset = args.opt_u64("offset")?.unwrap_or(0) as usize;
-        let r = self
+        let mut r = self
             .facts(FactsRequest {
                 entity: entity.clone(),
                 timeline: true,
@@ -1451,6 +1568,7 @@ impl Service {
             })
             .await
             .map_err(write_error)?;
+        g.facts(self, &mut r.facts, &entity).await;
         let total = r.facts.len();
         let timeline: Vec<Value> = r
             .facts
@@ -1484,7 +1602,88 @@ fn fact_json(f: &kg::Fact, direction: Option<&str>) -> Value {
         v["confidence"] = json!(1.0);
         v["source_closet"] = json!(f.source_memory_id);
     }
+    if let Some(h) = &f.held {
+        v["held"] = json!(h);
+    }
     v
+}
+
+/// The read gate of one `mempalace_*` call, and its verdicts for the read log.
+struct CompatGate<'a> {
+    guard: &'a Guard,
+    /// Who the call is for: a part of the answer read through another gated read (the
+    /// status's context) is read for it.
+    aud: &'a crate::gate::Audience,
+    verdicts: parking_lot::Mutex<Verdicts>,
+}
+
+impl CompatGate<'_> {
+    /// What another gated read put in this answer, for the read log.
+    fn note(&self, items: Vec<crate::gate::Item>) {
+        let mut v = self.verdicts.lock();
+        for i in items {
+            if let Some(id) = i.id {
+                v.insert(id, (i.outcome, i.category));
+            }
+        }
+    }
+
+    /// A search result: its label when it is held.
+    fn decide(&self, h: &Hit, topics: &[String], query: &str) -> Option<Held> {
+        if self.guard.passes_all() {
+            return None;
+        }
+        let content = h.body.as_deref().unwrap_or(&h.snippet);
+        let v = self
+            .guard
+            .decide(&Subject::new(&h.id, &h.project, &h.title, content).topics(topics));
+        self.verdicts.lock().insert(h.id.clone(), v.log());
+        let mut held = v.held()?;
+        if h.matched
+            .iter()
+            .any(|m| matches!(m, MatchVia::Words | MatchVia::Code))
+        {
+            held.matched_terms =
+                alice_core::held::query_terms_in(query, &format!("{} {content}", h.title));
+        }
+        Some(held)
+    }
+
+    /// A memory read in general (a diary entry).
+    fn general(
+        &self,
+        id: &str,
+        project: &str,
+        title: &str,
+        topics: &[String],
+        body: &str,
+    ) -> Option<Held> {
+        if self.guard.passes_all() {
+            return None;
+        }
+        let v = self
+            .guard
+            .decide(&Subject::new(id, project, title, body).topics(topics));
+        self.verdicts.lock().insert(id.to_string(), v.log());
+        v.held()
+    }
+
+    /// An item asked for by id: whole, unless the gate fails on it.
+    fn explicit(&self, id: &str, project: &str, title: &str, body: &str) -> Option<Held> {
+        if self.guard.passes_all() {
+            return None;
+        }
+        let v = self
+            .guard
+            .decide_explicit(&Subject::new(id, project, title, body));
+        self.verdicts.lock().insert(id.to_string(), v.log());
+        v.held()
+    }
+
+    async fn facts(&self, svc: &Service, facts: &mut [kg::Fact], asked: &str) {
+        let v = svc.gate_facts(self.guard, facts, asked).await;
+        self.verdicts.lock().extend(v);
+    }
 }
 
 /// What Alice does instead of a MemPalace tool it does not have. A normal result, not an error.

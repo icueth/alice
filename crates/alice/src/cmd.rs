@@ -203,6 +203,33 @@ pub enum GateCmd {
         #[arg(long, default_value_t = 200)]
         limit: usize,
     },
+    /// Why the gate holds a memory or raw chunk back from a chat, or does not: its marks and
+    /// what a chat of its own project and of another one get.
+    Why { id: String },
+}
+
+/// `alice label …` (read guard A2): a person's marks. Lowering a mark (sensitive → normal or
+/// clear, a project to a looser level or off) works only on a terminal, and is logged.
+#[derive(Subcommand)]
+pub enum LabelCmd {
+    /// Mark a memory or raw chunk: `sensitive` (held from chats' general reads; opened by id)
+    /// or `normal` (never held, whatever its project's mark).
+    Set {
+        id: String,
+        /// normal or sensitive.
+        level: String,
+        /// Your own label text, shown instead of the title when it is held (one line, at most
+        /// 160 characters).
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Remove your mark from a memory or raw chunk.
+    Clear { id: String },
+    /// Mark a whole project: `outside` (held from chats of other projects), `always` (held from
+    /// every chat, its own too, without titles) or `off`.
+    Project { slug: String, level: String },
+    /// Every mark.
+    List,
 }
 
 /// `alice hook <event>` (SP2 spec §4.1). Plain strings, so that no value makes clap fail: an
@@ -995,10 +1022,41 @@ fn gate_log_text(rows: &[alice_daemon::gate::GateRow]) -> String {
     out
 }
 
+/// `--full` (read guard A2), set once by `main`.
+static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records `--full` for this run.
+pub fn set_full(full: bool) {
+    FULL.store(full, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A person at a terminal (stdin and stdout): reads come whole, and a mark may be lowered.
+/// A guess, never proof: a shell an agent or a launcher started is never one, terminal or not
+/// (`alice_daemon::gate::AGENT_MARKERS`; review S4).
+fn on_terminal() -> bool {
+    use std::io::IsTerminal;
+    let vars: Vec<(String, String)> = std::env::vars_os()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    std::io::stdout().is_terminal()
+        && std::io::stdin().is_terminal()
+        && !alice_daemon::gate::agent_shell(vars.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+}
+
 /// The daemon, for a command: its reads declare the CLI and the launch's audience (read guard
-/// A1, `alice_daemon::gate`).
+/// A1, `alice_daemon::gate`), and ask for whole answers on a terminal or with `--full` (A2).
 async fn client(home: &AliceHome) -> Result<DaemonClient> {
-    let aud = alice_daemon::gate::Audience::from_env(alice_daemon::gate::Channel::Cli, "alice-cli");
+    let full = FULL.load(std::sync::atomic::Ordering::Relaxed) || on_terminal();
+    // The command's directory is its chat's place: `alice facts` in a project's checkout reads
+    // as that project's chat (read guard A2), as `alice recall` there does.
+    let aud = alice_daemon::gate::Audience::from_env(alice_daemon::gate::Channel::Cli, "alice-cli")
+        .full(full)
+        .at(alice_daemon::gate::ChatPlace::new(cwd(), None));
     Ok(
         DaemonClient::connect(home, &launcher(), Duration::from_secs(10))
             .await?
@@ -1095,7 +1153,7 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
                 client_project: None,
                 project_hint: None,
             };
-            let r = client(&home).await?.recall(&req).await?;
+            let r = client(&home).await?.recall(&req).await?.into_inner();
             print(json, &r, || recall_text(&r))
         }
         Command::Remember(a) => {
@@ -1150,7 +1208,8 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
                     client_project: None,
                     project_hint: None,
                 })
-                .await?;
+                .await?
+                .into_inner();
             print(json, &r, || r.text.clone())
         }
         Command::Get(a) => {
@@ -1160,7 +1219,8 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
                     ids: a.ids,
                     include_provenance: a.provenance,
                 })
-                .await?;
+                .await?
+                .into_inner();
             print(json, &r, || {
                 let mut s = String::new();
                 for m in &r.memories {
@@ -1240,7 +1300,8 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
                     update,
                     author: author(&a.agent),
                 })
-                .await?;
+                .await?
+                .into_inner();
             print(json, &r, || {
                 let undo = r
                     .event_id
@@ -1269,7 +1330,8 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
                     as_of: a.as_of,
                     timeline: a.timeline,
                 })
-                .await?;
+                .await?
+                .into_inner();
             print(json, &r, || r.text.clone())
         }
         Command::Fact(a) => {
@@ -1307,7 +1369,8 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
                     before: None,
                     limit: Some(a.limit),
                 })
-                .await?;
+                .await?
+                .into_inner();
             print(json, &r, || {
                 r.iter()
                     .map(|e| {
@@ -1336,7 +1399,7 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
         }
         Command::Review { cmd } => review(&home, cmd, json).await,
         Command::Stats => {
-            let r = client(&home).await?.stats().await?;
+            let r = client(&home).await?.stats().await?.into_inner();
             print(json, &r, || stats_text(&r))
         }
         Command::Gate(GateCmd::Log {
@@ -1356,6 +1419,78 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
                 .await?;
             print(json, &r, || gate_log_text(&r))
         }
+        Command::Gate(GateCmd::Why { id }) => {
+            let r = client(&home).await?.gate_why(&id).await?;
+            print(json, &r, || {
+                let mut t = format!(
+                    "{} {} · project {} · gate {}\n{}\n- a chat of {}: {}\n- a chat of another project: {}\n",
+                    r.owner_type.as_str(),
+                    r.id,
+                    r.project,
+                    r.mode,
+                    r.explanation,
+                    r.project,
+                    r.own_chat,
+                    r.other_chat
+                );
+                if let Some(l) = &r.label {
+                    t.push_str(&format!("label: {l}\n"));
+                }
+                t
+            })
+        }
+        Command::Label(c) => {
+            use alice_daemon::gate::labels::LabelRequest;
+            let tty = on_terminal();
+            let req = match c {
+                LabelCmd::List => {
+                    let rows = client(&home).await?.labels().await?;
+                    return print(json, &rows, || {
+                        if rows.is_empty() {
+                            return "No marks: every read releases what is stored.\n".into();
+                        }
+                        rows.iter()
+                            .map(|l| {
+                                let who = match &l.project {
+                                    Some(p) => format!("project {p}"),
+                                    None => format!("{} {}", l.owner_type.as_str(), l.owner_id),
+                                };
+                                let label = l
+                                    .label
+                                    .as_deref()
+                                    .map(|x| format!(" · label: {x}"))
+                                    .unwrap_or_default();
+                                format!(
+                                    "{who}: {} ({}, {}){label}\n",
+                                    l.level, l.source, l.decided_at
+                                )
+                            })
+                            .collect()
+                    });
+                }
+                LabelCmd::Set { id, level, label } => LabelRequest {
+                    id: Some(id),
+                    level,
+                    label,
+                    tty,
+                    ..Default::default()
+                },
+                LabelCmd::Clear { id } => LabelRequest {
+                    id: Some(id),
+                    level: "clear".into(),
+                    tty,
+                    ..Default::default()
+                },
+                LabelCmd::Project { slug, level } => LabelRequest {
+                    project: Some(slug),
+                    level,
+                    tty,
+                    ..Default::default()
+                },
+            };
+            let r = client(&home).await?.label(&req).await?;
+            print(json, &r, || format!("{}\n", r.message))
+        }
         Command::Backup(c) => backup(&home, c, json).await,
         Command::Maintenance(c) => maintenance(&home, c, json).await,
         Command::Projects {
@@ -1370,7 +1505,7 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
         Command::Projects {
             cmd: None | Some(ProjectsCmd::List),
         } => {
-            let r = client(&home).await?.projects().await?;
+            let r = client(&home).await?.projects().await?.into_inner();
             print(json, &r, || {
                 r.iter()
                     .map(|p| format!("{}\t{}\n", p.slug, p.name))
@@ -1603,7 +1738,8 @@ async fn review(home: &AliceHome, c: Option<ReviewCmd>, json: bool) -> Result<()
                     offset: Some((page - 1) * limit),
                     ..Default::default()
                 })
-                .await?;
+                .await?
+                .into_inner();
             let shown = items.len();
             if all {
                 items.extend(
@@ -1615,7 +1751,8 @@ async fn review(home: &AliceHome, c: Option<ReviewCmd>, json: bool) -> Result<()
                             offset: Some((page - 1) * limit),
                             ..Default::default()
                         })
-                        .await?,
+                        .await?
+                        .into_inner(),
                 );
             }
             let value = serde_json::json!({
@@ -1702,7 +1839,7 @@ async fn review(home: &AliceHome, c: Option<ReviewCmd>, json: bool) -> Result<()
             })
         }
         ReviewCmd::Show { id } => {
-            let r = client(home).await?.review(&id).await?;
+            let r = client(home).await?.review(&id).await?.into_inner();
             print(json, &r, || review_full(&r))
         }
         ReviewCmd::Resolve { id, choice } => {
@@ -1713,7 +1850,8 @@ async fn review(home: &AliceHome, c: Option<ReviewCmd>, json: bool) -> Result<()
                     choice,
                     author: author("cli"),
                 })
-                .await?;
+                .await?
+                .into_inner();
             print(json, &r, || format!("{}\n", r.message))
         }
     }

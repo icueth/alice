@@ -384,6 +384,18 @@ pub enum WriteOp {
         table: String,
         pages: i64,
     },
+    /// A person's gate mark (read guard A2): set (`level` `Some`) or remove one on a memory,
+    /// a chunk or a project (by id); answers `Done`.
+    GateLabel {
+        owner_type: alice_core::store::gate_labels::OwnerType,
+        owner_id: String,
+        /// `normal` / `sensitive` for an item, `outside` / `always` for a project.
+        level: Option<String>,
+        label: Option<String>,
+        /// A person may lower the mark (`alice label` at a terminal). Checked here, against
+        /// the mark as it is when the change is written: no race with another change.
+        lowering_ok: bool,
+    },
     /// Rows of the read log (`gate_log`, read guard A1); answers `Done`.
     GateLog(Vec<crate::gate::GateRow>),
     /// Delete up to `limit` read-log rows older than `before`; answers `Count`.
@@ -467,6 +479,11 @@ pub enum WriteOutcome {
         inserted: usize,
         keys_new: usize,
     },
+    /// A gate mark was changed (read guard A2): the mark before, and whether it was lowered.
+    Marked {
+        before: Option<String>,
+        downgrade: bool,
+    },
     Done,
 }
 
@@ -479,6 +496,7 @@ impl WriteOutcome {
             WriteOutcome::Ingested(_) => "Ingested",
             WriteOutcome::Updated(..) => "Updated",
             WriteOutcome::Fact(_) => "Fact",
+            WriteOutcome::Marked { .. } => "Marked",
             WriteOutcome::Undo(_) => "Undo",
             WriteOutcome::Resolved(_) => "Resolved",
             WriteOutcome::Merged(_) => "Merged",
@@ -2262,6 +2280,92 @@ fn apply(
             crate::gate::insert_rows(conn, &rows)?;
             WriteOutcome::Done
         }
+        WriteOp::GateLabel {
+            owner_type,
+            owner_id,
+            level,
+            label,
+            lowering_ok,
+        } => {
+            use crate::gate::labels::{item_rank, mark_name, project_rank};
+            use alice_core::store::gate_labels as gl;
+            let now = alice_core::ids::now_rfc3339();
+            let refuse = |before: Option<&str>, after: Option<&str>| {
+                AliceError::invalid(format!(
+                    "lowering a mark ({} → {}) is done by a person: run `alice label …` yourself in a terminal; an agent or a script cannot",
+                    mark_name(before),
+                    mark_name(after)
+                ))
+            };
+            let (before, downgrade) = match (owner_type, level) {
+                (gl::OwnerType::Project, l) => {
+                    let l = match l {
+                        None => None,
+                        Some(l) => Some(gl::ProjectLevel::parse(&l).ok_or_else(|| {
+                            AliceError::invalid(format!(
+                                "a project takes outside, always or off, not {l}"
+                            ))
+                        })?),
+                    };
+                    let before = gl::project_level(conn, &owner_id)?;
+                    let down = project_rank(l) < project_rank(before);
+                    let before = before.map(|b| b.as_str().to_string());
+                    if down && !lowering_ok {
+                        return Err(refuse(before.as_deref(), l.map(|l| l.as_str())));
+                    }
+                    gl::set_project(conn, &owner_id, l, &now)?;
+                    (before, down)
+                }
+                (t, None) => {
+                    let before =
+                        gl::get(conn, t, &owner_id)?.and_then(|r| gl::ItemLevel::parse(&r.level));
+                    let down = item_rank(None) < item_rank(before);
+                    let before = before.map(|b| b.as_str().to_string());
+                    if down && !lowering_ok {
+                        return Err(refuse(before.as_deref(), None));
+                    }
+                    gl::clear_item(conn, t, &owner_id)?;
+                    (before, down)
+                }
+                (t, Some(l)) => {
+                    let l = gl::ItemLevel::parse(&l).ok_or_else(|| {
+                        AliceError::invalid(format!(
+                            "a memory or chunk takes normal or sensitive, not {l}"
+                        ))
+                    })?;
+                    let before =
+                        gl::get(conn, t, &owner_id)?.and_then(|r| gl::ItemLevel::parse(&r.level));
+                    let down = item_rank(Some(l)) < item_rank(before);
+                    let before = before.map(|b| b.as_str().to_string());
+                    if down && !lowering_ok {
+                        return Err(refuse(before.as_deref(), Some(l.as_str())));
+                    }
+                    let table = if t == gl::OwnerType::Chunk {
+                        "chunks"
+                    } else {
+                        "memories"
+                    };
+                    let hash: Option<String> = conn
+                        .query_row(
+                            &format!("SELECT content_hash FROM {table} WHERE id = ?1"),
+                            [&owner_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    gl::set_item(
+                        conn,
+                        t,
+                        &owner_id,
+                        l,
+                        label.as_deref(),
+                        hash.as_deref(),
+                        &now,
+                    )?;
+                    (before, down)
+                }
+            };
+            WriteOutcome::Marked { before, downgrade }
+        }
         WriteOp::PruneGateLog { before, limit } => {
             WriteOutcome::Count(crate::gate::prune(conn, &before, limit)?)
         }
@@ -3180,6 +3284,60 @@ mod tests {
             WriteOutcome::Remembered(InsertOutcome::New { id, seq }, _) => (id, seq),
             other => panic!("expected a new memory, got {other:?}"),
         }
+    }
+
+    /// Review N2: the writer checks a lowering against the mark as it is when the change is
+    /// written. A change read "no mark" before another writer raised it to `sensitive`; its
+    /// `normal` then lowers, and is refused without a person's terminal.
+    #[test]
+    fn the_writer_refuses_a_lowering_it_was_not_asked_to_allow() {
+        use alice_core::store::gate_labels::OwnerType;
+        let f = fixture();
+        let (id, _) = new_id(f.h.submit_blocking(remember("a marked memory")).unwrap());
+        let mark = |level: Option<&str>, lowering_ok: bool| {
+            f.h.submit_blocking(WriteOp::GateLabel {
+                owner_type: OwnerType::Memory,
+                owner_id: id.clone(),
+                level: level.map(str::to_string),
+                label: None,
+                lowering_ok,
+            })
+        };
+        // The other writer raises it first.
+        match mark(Some("sensitive"), false).unwrap() {
+            WriteOutcome::Marked { before, downgrade } => {
+                assert_eq!((before, downgrade), (None, false))
+            }
+            o => panic!("{o:?}"),
+        }
+        // Then this one, which read "no mark", writes `normal` and `clear`: both lower.
+        for l in [Some("normal"), None] {
+            let e = mark(l, false).unwrap_err().to_string();
+            assert!(e.contains("lowering a mark (sensitive"), "{e}");
+        }
+        let level: String = f.read("SELECT level FROM gate_labels WHERE owner_id = ?1", [&id]);
+        assert_eq!(level, "sensitive");
+        match mark(Some("normal"), true).unwrap() {
+            WriteOutcome::Marked { before, downgrade } => {
+                assert_eq!((before.as_deref(), downgrade), (Some("sensitive"), true))
+            }
+            o => panic!("{o:?}"),
+        }
+        // A project the same way.
+        let global: String = f.read("SELECT id FROM projects WHERE slug = 'global'", []);
+        let project = |level: Option<&str>, lowering_ok: bool| {
+            f.h.submit_blocking(WriteOp::GateLabel {
+                owner_type: OwnerType::Project,
+                owner_id: global.clone(),
+                level: level.map(str::to_string),
+                label: None,
+                lowering_ok,
+            })
+        };
+        project(Some("always"), false).unwrap();
+        assert!(project(Some("outside"), false).is_err());
+        assert!(project(None, false).is_err());
+        project(None, true).unwrap();
     }
 
     /// Final re-review 2, I-1: the rules the writer scrubs a project's event snapshots with,

@@ -105,6 +105,21 @@ pub struct MergeBefore {
     /// `project_rules` under `merge_id`, and undo deletes that row.
     #[serde(default)]
     pub rules_carried: Vec<String>,
+    /// The read gate's project mark (read guard A2) the merge gave `into`: `from` was marked
+    /// stricter than `into`, so its rows keep being held as they were. Undo puts back `into`'s
+    /// own mark. Absent when no mark changed (the event is then as before A2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_mark: Option<GateMarkCarried>,
+}
+
+/// See [`MergeBefore::gate_mark`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateMarkCarried {
+    /// The mark `into` took (`outside` or `always`).
+    pub level: String,
+    /// `into`'s mark before the merge (`None`: it had none).
+    #[serde(default)]
+    pub before: Option<String>,
 }
 
 /// The after-state of a merge event, and what [`current_state`] reads back to compare it with:
@@ -388,7 +403,27 @@ pub fn merge(
         )?;
     }
 
+    // The read gate's marks (A2): `into` takes the stricter of the two project marks, so a merge
+    // never lets a marked project's rows out. `from`'s own row stays under its id, for undo.
+    let gate_mark = {
+        use crate::store::gate_labels as gl;
+        let (f, i) = (
+            gl::project_level(conn, &from.id)?,
+            gl::project_level(conn, &into.id)?,
+        );
+        match f {
+            Some(f) if Some(f) > i => {
+                gl::set_project(conn, &into.id, Some(f), &crate::ids::now_rfc3339())?;
+                Some(GateMarkCarried {
+                    level: f.as_str().to_string(),
+                    before: i.map(|l| l.as_str().to_string()),
+                })
+            }
+            _ => None,
+        }
+    };
     let before = MergeBefore {
+        gate_mark,
         merge_id: merge_id.clone(),
         from: row,
         into_id: into.id.clone(),
@@ -602,6 +637,15 @@ pub fn unmerge(conn: &Connection, before: &serde_json::Value, hlc: &str) -> Resu
         "DELETE FROM project_rules WHERE merge_id = ?1 AND project_id = ?2",
         params![b.merge_id, b.into_id],
     )?;
+    // So does the gate mark it gave `into`, unless someone changed `into`'s mark since.
+    if let Some(g) = &b.gate_mark {
+        use crate::store::gate_labels as gl;
+        let now = gl::project_level(conn, &b.into_id)?;
+        if now.map(|l| l.as_str()) == Some(g.level.as_str()) {
+            let before = g.before.as_deref().and_then(gl::ProjectLevel::parse);
+            gl::set_project(conn, &b.into_id, before, &crate::ids::now_rfc3339())?;
+        }
+    }
     Ok(())
 }
 
@@ -967,6 +1011,53 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn a_merge_carries_the_stricter_gate_mark_and_undo_puts_it_back() {
+        use crate::store::gate_labels::{self as gl, ProjectLevel};
+        let (mut t, a, b) = two_projects();
+        let slugs = |t: &T| gl::load(&t.c).unwrap().projects;
+        // `alice` is `always`, `project-alice` is `outside`: the target takes `always`.
+        gl::set_project(&t.c, &a.id, Some(ProjectLevel::Always), "t").unwrap();
+        gl::set_project(&t.c, &b.id, Some(ProjectLevel::Outside), "t").unwrap();
+        let (done, event) = t.merge("alice", "project-alice");
+        let carried = serde_json::from_value::<MergeBefore>(done.before.clone()).unwrap();
+        assert_eq!(
+            carried.gate_mark,
+            Some(GateMarkCarried {
+                level: "always".into(),
+                before: Some("outside".into())
+            })
+        );
+        assert_eq!(slugs(&t).get("project-alice"), Some(&ProjectLevel::Always));
+        assert!(!slugs(&t).contains_key("alice"));
+        t.undo(&event, false).unwrap();
+        let back = slugs(&t);
+        assert_eq!(back.get("project-alice"), Some(&ProjectLevel::Outside));
+        assert_eq!(back.get("alice"), Some(&ProjectLevel::Always));
+
+        // A looser (or no) mark on the merged project changes nothing, and the event says so.
+        gl::set_project(&t.c, &a.id, None, "t").unwrap();
+        let (done, _) = t.merge("alice", "project-alice");
+        assert!(done.before.get("gate_mark").is_none(), "{}", done.before);
+        assert_eq!(slugs(&t).get("project-alice"), Some(&ProjectLevel::Outside));
+    }
+
+    #[test]
+    fn a_merge_into_an_unmarked_project_keeps_the_rows_held() {
+        use crate::store::gate_labels::{self as gl, ProjectLevel};
+        let (mut t, a, _b) = two_projects();
+        gl::set_project(&t.c, &a.id, Some(ProjectLevel::Outside), "t").unwrap();
+        let (_, event) = t.merge("alice", "project-alice");
+        assert_eq!(
+            gl::load(&t.c).unwrap().projects.get("project-alice"),
+            Some(&ProjectLevel::Outside)
+        );
+        t.undo(&event, false).unwrap();
+        let back = gl::load(&t.c).unwrap().projects;
+        assert_eq!(back.get("alice"), Some(&ProjectLevel::Outside));
+        assert!(!back.contains_key("project-alice"), "{back:?}");
     }
 
     fn cell(t: &T, id: &str, col: &str) -> String {

@@ -5,7 +5,8 @@ which client and session. Step A1 of the read-guard design records it and closes
 projects listed under `related:` because they share a common word). The answers themselves do not change. The only
 change is that `related:` lines through a shared entity of another project are left out.
 
-Later steps (A2, A3: the gate's modes, labels, held placeholders) build on this log. They are not part of A1.
+Step A2 (marks, held labels, reader levels, the gate's modes) is described in [Step A2](#step-a2-marks-and-held-labels)
+below. Later steps (A3 credential references, A4 category rules) build on both.
 
 ## The related fence
 
@@ -161,3 +162,185 @@ column when the database opens; no released binary reads the table.
 
 See [benchmarks/read-guard-a1.md](benchmarks/read-guard-a1.md) for the added latency of recall, context and the
 briefing (release build, p50/p99).
+
+# Step A2: marks and held labels
+
+From A2 on, a person can mark a memory, a raw chunk or a whole project, and a chat's **general reads** (recall,
+context, the briefing, facts, history, reviews, `mempalace_*` searches, resources, the HTTP API, the CLI without a
+terminal) get a short **label** in place of a marked item. Asking for an item **by id** (`get_memory`,
+`memory://m/<id>`, `mempalace_get_drawer`) is the request: it returns the item whole in that one call, with no
+confirmation step.
+
+**With no marks in the store and no reader level declared, every answer is byte-identical to A1** (0d7fc3c). The gate
+then decides nothing: it checks one in-memory flag per call.
+
+## Marks
+
+| Command | Effect |
+|---|---|
+| `alice label set <id> sensitive [--label "…"]` | The memory or raw chunk is held from every chat's general reads. `--label` is your own label text (one line, at most 160 characters), shown instead of its title. |
+| `alice label set <id> normal` | Never held, whatever its project's mark (a person's mark beats a project's). |
+| `alice label clear <id>` | Removes your mark from the item. |
+| `alice label project <slug> outside` | The project's memories and raw chunks are held from chats of **other** projects. A chat in `global`, or one that does not say where it is, counts as another project. |
+| `alice label project <slug> always` | Held from **every** chat, the project's own included, and its labels show no titles (category and topics only). |
+| `alice label project <slug> off` | Removes the project's mark. |
+| `alice label list` | Every mark. |
+| `alice gate why <id>` | The item's marks, and what a chat of its own project and of another project get. |
+
+Only positive evidence holds an item: a mark. Top wins: the person's mark on the item, then its project's mark. A fact
+takes the mark of the memory it cites as its source (`source_memory_id`); a raw chunk takes its own mark, else its
+session's project mark; team results are gated in the personal daemon after the merge.
+
+Marks are stored in the database (`gate_labels`), never in `.alice.toml`. A mark stays across edits of the item. When
+`alice projects merge` merges a marked project, the target takes the **stricter** of the two project marks (`always` >
+`outside` > none), so merged rows stay held; `alice undo` of the merge puts the target's own mark back.
+
+**Lowering a mark** (sensitive → normal or cleared, a project to a looser level or `off`) works only from the `alice`
+CLI on a terminal; over MCP there is no tool for it, and without a terminal it is refused. Every mark change is in the
+read log (path `label`, outcome `mark` or `downgrade`) and in the daemon's log. The writer checks the change against
+the mark as it is when the change is written, so a mark raised by another change in between is never lowered
+unchecked.
+
+**What counts as a person at a terminal.** The `alice` CLI takes a run for a person's only when stdin and stdout are
+terminals **and** none of the variables agents and launchers set in their shells is set (non-empty):
+`ALICE_AUDIENCE_CLI`, `ALICE_AUDIENCE_PROVIDER`, `ALICE_AUDIENCE_SESSION`, `ALICE_AUDIENCE_PANE`, `CLAUDECODE`,
+`CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_SESSION_ID`, `AI_AGENT`, `ALULA_PANE`, `AGENTSPACE_PANE`, `OPENRIG_SESSION`,
+`GEMINI_CLI`, `CURSOR_AGENT`, `AIDER_MODEL`, and any `CODEX_*` or `CLAUDE_CODE_*` variable except `CODEX_HOME`
+(`alice_daemon::gate::AGENT_MARKERS`). A shell with one of them set is gated like an agent and cannot lower a mark, even
+in a terminal window. `--full` still gives whole answers there, and is logged as `full`. `ALICE_AUDIENCE_LEVEL` is not
+a marker: a person may set it to see less. This is a guess, not proof: a process can unset variables.
+
+**Declarations over HTTP.** The HTTP API cannot see a terminal. Its label request's `tty: true` (with the CLI's client
+header) and the `X-Alice-Full: 1` header are declarations the `alice` CLI makes: any caller holding the daemon's token
+can make them too. The token is the boundary there. MCP has neither: an MCP chat cannot lower a mark or ask for whole
+answers.
+
+### Which chat is reading
+
+`outside` depends on the chat's project. Recall and context resolve it from their own request (the `project`
+argument, `cwd`, the MCP client's root, a tenant's `X-Alice-Project` or `?project=`). Facts, history, reviews,
+`update_memory` and `merge_memories` carry no project, so the chat declares its place:
+
+* MCP: the same root / `cwd` / project hint recall uses (nothing to configure);
+* the CLI: the directory the command runs in;
+* the HTTP API: `X-Alice-Chat-Cwd` (a local daemon) or `X-Alice-Chat-Project` (a tenant), percent-encoded UTF-8.
+
+A request that declares no place is from an unknown chat: an `outside` project's items are held there. The place is
+resolved only when some project is marked.
+
+## Held labels
+
+In text answers a held item keeps its place, its number, its id and its kind:
+
+```
+[2] 01JEXAMPLE0000000000000002 · howto · demo-shop · 2026-01-05 · matched: vector+words · held: sensitive
+label: <your label, else the title, else category + topics>
+category: person · query terms found: "ลูกค้า", "อีเมล" · full ~320 tokens
+Open only if the task needs it: get_memory(["01JEXAMPLE0000000000000002"])
+```
+
+`query terms found` lists the words of the agent's own query found in the item (`none` when it matched by meaning
+only). A held warning still shows as a warning. In context and the briefing a held memory is one line with its id, in
+its old section and slot, no longer than the entry it replaces (the label is shortened with `…` to fit). Only an entry
+shorter than a bare label line (`- [kind] · held: <reason> (<id>)`) gets a longer line; the SessionStart briefing's
+cut at 10,000 characters moves by that many characters, so it keeps every line it kept without the gate. A held
+`mempalace_search` row has an empty `room` (unless the call filtered by room) and `source_file`. In JSON answers the item keeps its old fields, its `title` (and `snippet`) is the label text,
+its content fields are empty, and it gains
+
+```json
+"held": {"reason": "sensitive", "category": "person", "full_tokens": 320, "matched_terms": ["ลูกค้า"]}
+```
+
+`reason` is `sensitive`, `titles` or `gate-error`; `category` is `person`, `project-outside`, `project-always`, `titles`
+or `gate-error`. A held fact keeps its id, subject and predicate; its object is the label. History events of a held
+memory keep their fields but not their texts.
+
+**Packing (§2.1).** The packer decides what fits using the items' original sizes, then swaps labels in. So ranking is
+unchanged, held items still count as accessed, an item that showed before still shows with no less text, and a label
+costs at most the block it replaces plus 80 tokens.
+
+## Reader levels and the gate's mode
+
+A reader may declare how much it may see. A declaration only tightens the gate; an unknown value is the normal gate.
+
+| Level | `X-Alice-Level` / `ALICE_AUDIENCE_LEVEL` | Effect |
+|---|---|---|
+| full (default) | `full` | The normal gate. |
+| titles | `titles` | Every item is a label; an unmarked one shows its title. Opening by id still gives it whole. |
+| off | `off` | Reads are refused with a clear error; nothing is read. |
+
+`ping` advertises the capabilities `read-gate` and `read-gate-levels:full,titles,off` (absent with `gate.mode = off`),
+and `health` has `read_gate: {mode, levels}`, so a launcher can check before it relies on a level.
+
+| `gate.mode` (`ALICE_GATE_MODE`) | Effect |
+|---|---|
+| `enforce` (default) | Marked items are held. |
+| `shadow` | Decides and logs `held` rows, but returns everything whole. |
+| `off` | No gate: answers as in A1 (marks are kept, and apply again when the mode returns). |
+
+Loosening the mode (`enforce` → `shadow` → `off`) counts as weakening a protection, like the A1 keys. The CLI on a
+terminal (or `--full`) gets marked items whole and is logged as `full` with category `requested:<category>`.
+
+The read log gains outcome `held` (with the category) for every held item, in shadow mode too.
+
+## Failing closed
+
+Each item is decided on its own. An error or a panic deciding one item holds **that item** with a minimal label (no
+title, reason `gate-error`); the rest of the answer is unaffected. When the marks cannot be read at all, every item of
+the call gets a minimal label, and `alice doctor` reports FAIL on its `read gate` line.
+
+## How a new read path is forced through the gate
+
+**Enforced by the types.** Outside the `alice-daemon` crate nothing can make a `Released<T>`
+(`crates/alice-daemon/src/gate/guard.rs`): its field is private, and `Guard::release`, `Guard::internal` and
+`Released::map` are `pub(crate)`. Inside the crate one is made by a `Guard` (built per call from the reader's
+`Audience`, the chat's project and the marks loaded for that call in one query) or by `released_by_daemon` for an answer
+a daemon already released (stdio `alice mcp`, the CLI's `DaemonClient`). Every `Service::*_for` read takes `&Audience`
+and returns `Released<…>`, and the helpers that send stored content (`mcp::reply`, `http::Gated`, the CLI's client
+calls) take `Released<…>`.
+
+**Not enforced by the types, caught by tests.** The ungated reads (`Service::recall`, `get`, `facts`, `context`, …)
+stay public (tests and `alice bench` use them), and `mcp::json`/`text` and axum's `Json` take any value, so a new
+responder could still call an ungated read and send what it got. Two tests catch that:
+
+* `responders_call_only_gated_reads` scans the responders' code (`mcp.rs`, `http.rs`, the `impl Service` blocks of
+  `compat.rs`, and the CLI's `cmd.rs`, `hook.rs`, `main.rs`) for calls to a `Service` read that has a gated `*_for`
+  twin. Each allowed call is listed with why (a `mempalace_*` handler that gates what it read right after, or a write
+  that answers ids only); any other fails the test.
+* `MCP_TOOLS`, `MCP_RESOURCES`, `HTTP_ROUTES` and `CLI_COMMANDS` are checked against what is registered. The sweep tests
+  (`crates/alice-daemon/tests/read_guard_a2.rs`, and `the_cli_without_a_terminal_holds_marked_items` in
+  `crates/alice/tests/cli.rs`) call every registered tool, resource, route and CLI command with canary items marked by a
+  person, by an `outside` project and by an `always` project. A canary may appear only in answers to requests by id; a
+  registered path missing from the sweep fails the test.
+
+## Known gaps
+
+* **Team briefing text** from the team store is not gated by the person's own marks: team memories are shared by
+  choice, and the team store has its own gate. Team recall results *are* gated in the personal daemon.
+* `mempalace_diary_read` logs each diary entry it returns as a whole row (its id), not per field.
+* **`matched_terms`** (`query terms found`) is computed on the item's stored text. It shows only words of the agent's
+  own query, but it confirms that such a word is in the item. A3 (credential references) must compute it on the
+  masked text, so a query that guesses a secret is never told it guessed right.
+* **A label shows the title** of a person-marked or `outside` item. A memory saved without a title takes its first
+  line as the title, so a one-line memory's label is its whole text. For a project whose first lines are themselves
+  sensitive, mark it `always` (labels show only category and topics), or give its memories titles.
+* In the corpus comparator, rows a2/c2 pick "ordinary-only" answers by the ids of the **JSON** answer, but compare the
+  **text** answer, which packs more results (JSON has a smaller byte budget). With marks, 3 of 105 text answers held
+  a marked item past the JSON's cut and were counted as "ordinary-only answers that differ"; each was a correct label
+  within the +80-token budget.
+
+## Upgrading and going back (A2)
+
+`gate_labels` is added like `gate_log`: without a schema version (`store/sql/additive_gate_labels.sql`), created if
+missing on every open. The schema stays at v8, so older binaries (0d7fc3c, fe7ca19) open a database with marks read and
+write, and ignore the table. An older binary does not gate: going back releases everything as A1 did.
+
+Checked 2026-12-01 with real release builds: a store made by the A2 build with a person's mark and an `outside` project
+was opened in turn by 0d7fc3c and fe7ca19. Each recalled (whole, no gate), wrote a memory and opened one by id;
+`alice doctor` reported the database OK and `PRAGMA integrity_check` was `ok`. The A2 build then opened it again: both
+marks were there, the marked items were labels again from another project's chat, whole from the `outside` project's
+own chat, and the memories the old binaries wrote were found.
+
+To switch the gate off without going back, set `ALICE_GATE_MODE=off` in the daemon's environment (prefer it to
+`config.toml`, which an older binary refuses when it holds a section it does not know). Marks stay in the table and
+apply again when the mode returns to `enforce`.

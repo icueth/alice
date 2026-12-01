@@ -779,6 +779,42 @@ pub fn distill_check(v: &crate::distill::DistillView, distilled_today: u64) -> C
     }
 }
 
+/// Read guard A2 (§2.10): marks that cannot be read hold every item a chat reads (a label
+/// without a title), so a store's answers are much poorer until they can be read again.
+pub fn gate_marks_check(error: Option<String>) -> Option<Check> {
+    let why = error?;
+    Some(check(
+        "read gate",
+        CheckStatus::Fail,
+        format!(
+            "its marks (gate_labels) cannot be read: {why}; every item a chat reads is held with a minimal label"
+        ),
+        Some(
+            "check `alice daemon logs` and the database (`alice doctor` integrity); restarting the daemon makes the table again if it is missing",
+        ),
+    ))
+}
+
+/// Read guard A2 (§2.10): answers whose items were all held because the gate could not read
+/// what they are (their projects, titles); the answers were poorer, nothing leaked.
+pub fn gate_side_check(faults: (u64, Option<String>)) -> Option<Check> {
+    let (n, last) = faults;
+    if n == 0 {
+        return None;
+    }
+    Some(check(
+        "read gate",
+        CheckStatus::Warn,
+        format!(
+            "{n} answer(s) since the daemon started had every item held because the gate could not read what the items are (last: {})",
+            last.unwrap_or_default()
+        ),
+        Some(
+            "check `alice daemon logs` (busy or failing database reads); answers return to normal on their own",
+        ),
+    ))
+}
+
 /// The read log (read guard A1): a warning when it is off (its table could not be made), paused
 /// (too little free disk) or rows were lost since the daemon started (a failed write, a full
 /// buffer). Answers are never held back for it. `None` while it is fine.
@@ -882,6 +918,12 @@ pub async fn daemon_checks(svc: &Service) -> alice_core::Result<Vec<Check>> {
         svc.settings_handle().loosening_waiting(),
     ));
     if let Some(c) = gate_log_check(&svc.gate_log_status()) {
+        out.push(c);
+    }
+    if let Some(c) = gate_marks_check(svc.check_gate_marks().await) {
+        out.push(c);
+    }
+    if let Some(c) = gate_side_check(svc.gate_side_faults()) {
         out.push(c);
     }
     if let Some(free) = free_disk_bytes(svc.home().root()) {

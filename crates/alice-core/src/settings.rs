@@ -880,6 +880,33 @@ pub enum RelatedMode {
     All,
 }
 
+/// What the read guard does with its marks (`gate.mode`, read guard A2).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GateMode {
+    /// No gate: every read releases what is stored, as before read guard A2.
+    Off,
+    /// The gate decides and logs what it would hold (`held` rows of the read log), and still
+    /// releases everything.
+    Shadow,
+    /// Marked items are held: a chat's general reads get a label, an explicit request by id the
+    /// whole item.
+    #[default]
+    Enforce,
+}
+
+impl GateMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GateMode::Off => "off",
+            GateMode::Shadow => "shadow",
+            GateMode::Enforce => "enforce",
+        }
+    }
+}
+
 /// The read guard (read guard A1). Not for a project's `.alice.toml`: an older Alice refuses a
 /// file with a section it does not know.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -893,6 +920,9 @@ pub struct GateSettings {
     pub log: bool,
     /// Read log entries older than this many days are deleted (at least 1).
     pub log_days: u32,
+    /// What the gate does with its marks: `enforce` (marked items are held), `shadow` (decided
+    /// and logged, never held) or `off` (no gate).
+    pub mode: GateMode,
 }
 
 impl Default for GateSettings {
@@ -901,6 +931,7 @@ impl Default for GateSettings {
             related: RelatedMode::Fenced,
             log: true,
             log_days: 30,
+            mode: GateMode::Enforce,
         }
     }
 }
@@ -2281,6 +2312,8 @@ pub fn loosened_protections(old: &Settings, new: &Settings) -> Vec<String> {
         ),
         ("gate.log", old.gate.log && !new.gate.log),
         ("gate.log_days", new.gate.log_days < old.gate.log_days),
+        // Marked items released again (shadow), or no gate at all.
+        ("gate.mode", new.gate.mode < old.gate.mode),
         (
             "storage.raw_retention",
             match (old.storage.raw_retention, new.storage.raw_retention) {
@@ -4503,6 +4536,7 @@ mod tests {
             ),
             ("gate.log", Box::new(|s| s.gate.log = false)),
             ("gate.log_days", Box::new(|s| s.gate.log_days = 7)),
+            ("gate.mode", Box::new(|s| s.gate.mode = GateMode::Shadow)),
             (
                 "storage.raw_retention",
                 Box::new(|s| s.storage.raw_retention = Retention::Age(Duration::from_secs(86_400))),

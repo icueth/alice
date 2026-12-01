@@ -4868,3 +4868,172 @@ fn alice_hooks_cli_round_trip() {
     assert_eq!(hooks["status"], "ok", "{hooks}");
     assert_eq!(hooks["detail"], "installed for Claude Code", "{hooks}");
 }
+
+// ------------------------------------------------------------------ read guard A2: the CLI
+
+/// Read guard A2 (design §2.1, §2.11): with marks set by `alice label`, every command that reads
+/// through the daemon (`gate::CLI_COMMANDS`, `alice hook` included), run without a terminal as an
+/// agent's shell runs it, gives no canary except `alice get <id>` (a request by id); `--full`
+/// gives it whole (and is logged); lowering a mark without a terminal is refused.
+#[test]
+fn the_cli_without_a_terminal_holds_marked_items() {
+    const BANK: &str = "CANARYBANKCLI";
+    const PERSON: &str = "CANARYPERSONCLI";
+    let e = Env::new();
+    let bank_dir = e.work.parent().unwrap().join("bank");
+    std::fs::create_dir_all(&bank_dir).unwrap();
+    let saved = |o: Output| -> String {
+        assert!(o.status.success(), "{}", stderr(&o));
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        v["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{v}"))
+            .to_string()
+    };
+    let normal = saved(e.run(&[
+        "--json",
+        "remember",
+        "--importance",
+        "5",
+        "zebrafish normal note of work",
+    ]));
+    let person = saved(e.run(&[
+        "--json",
+        "remember",
+        "--importance",
+        "5",
+        &format!("zebrafish person notes\n{PERSON} phone numbers"),
+    ]));
+    let bank = saved(
+        e.cmd(&[
+            "--json",
+            "remember",
+            "--importance",
+            "5",
+            &format!("zebrafish bank login steps\n{BANK} the account"),
+        ])
+        .current_dir(&bank_dir)
+        .output()
+        .unwrap(),
+    );
+    eventually(|| e.recall_count("zebrafish") >= 3, "the memories");
+    assert!(
+        e.ok(&["label", "project", "bank", "outside"])
+            .contains("project bank: none → outside")
+    );
+    assert!(
+        e.ok(&[
+            "label",
+            "set",
+            &person,
+            "sensitive",
+            "--label",
+            "person notes"
+        ])
+        .contains("→ sensitive")
+    );
+    // A change of the bank memory: history holds its texts.
+    e.ok(&["update", &bank, "--action", "edit", "--importance", "4"]);
+
+    let path = transcripts_dir(&e, &e.work).join("s-guard.jsonl");
+    let input = hook_input(
+        "SessionStart",
+        "s-guard",
+        &path,
+        &e.work,
+        serde_json::json!({ "source": "startup" }),
+    );
+    let mut covered = std::collections::BTreeSet::new();
+    let mut check = |cmd: &str, args: &[&str], may: &[&str]| {
+        let o = e.run(args);
+        let out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        for c in [BANK, PERSON] {
+            assert_eq!(
+                out.contains(c),
+                may.contains(&c),
+                "alice {args:?}: {c}\n{out}"
+            );
+        }
+        covered.insert(cmd.to_string());
+        out
+    };
+    let r = check("recall", &["recall", "zebrafish"], &[]);
+    assert!(
+        r.contains("zebrafish normal note of work") && r.contains("· held: sensitive"),
+        "{r}"
+    );
+    check("recall", &["--json", "recall", "zebrafish"], &[]);
+    check("context", &["context", "--project", "bank"], &[]);
+    let c = check("context", &["context"], &[]);
+    assert!(
+        c.contains(&format!("· held: sensitive · person notes ({person})")),
+        "{c}"
+    );
+    check("get", &["get", &bank, &person], &[BANK, PERSON]);
+    check("facts", &["facts", "zebrafish"], &[]);
+    check(
+        "update",
+        &[
+            "--json",
+            "update",
+            &bank,
+            "--action",
+            "edit",
+            "--importance",
+            "3",
+        ],
+        &[],
+    );
+    check("history", &["history"], &[]);
+    check("history", &["--json", "history"], &[]);
+    check("review", &["review"], &[]);
+    check("stats", &["stats"], &[]);
+    check("projects", &["projects"], &[]);
+    let o = hook(
+        &e,
+        &["session-start", "--agent", "claude-code"],
+        &input,
+        &[],
+    );
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(!out.contains(PERSON) && out.contains(&person), "{out}");
+    covered.insert("hook".to_string());
+    let want: std::collections::BTreeSet<String> = alice_daemon::gate::CLI_COMMANDS
+        .iter()
+        .map(|(c, _)| c.to_string())
+        .collect();
+    assert_eq!(covered, want, "every reading command is swept");
+
+    // `--full`: whole, and the read log says it was asked for.
+    let full = e.ok(&["--full", "recall", "zebrafish"]);
+    assert!(full.contains(BANK) && full.contains(PERSON), "{full}");
+    let log = e.ok(&["--json", "gate", "log", "--limit", "5000"]);
+    assert!(log.contains("requested:project-outside"), "{log}");
+    assert!(log.contains("\"outcome\": \"held\""), "{log}");
+    // Lowering a mark needs a terminal.
+    let o = e.run(&["label", "project", "bank", "off"]);
+    assert!(
+        !o.status.success() && stderr(&o).contains("terminal"),
+        "{}",
+        stderr(&o)
+    );
+    let o = e.run(&["label", "clear", &person]);
+    assert!(!o.status.success(), "{}", stderr(&o));
+    let list = e.ok(&["label", "list"]);
+    assert!(
+        list.contains("project bank: outside")
+            && list.contains(&format!("memory {person}: sensitive")),
+        "{list}"
+    );
+    let why = e.ok(&["gate", "why", &bank]);
+    assert!(
+        why.contains("outside") && why.contains("a chat of bank: full"),
+        "{why}"
+    );
+    assert!(!why.contains(BANK));
+    let _ = normal;
+}

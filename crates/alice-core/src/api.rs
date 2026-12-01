@@ -132,6 +132,10 @@ pub struct Hit {
     /// `(auto)`); absent for any other (SP2 spec §6.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// Set when the read guard held this item back (read guard A2): the content fields are
+    /// empty and the title is the label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<crate::held::Held>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -145,6 +149,10 @@ pub struct RelatedRef {
     /// `(auto)`); absent for any other (SP2 spec §6.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// Set when the read guard held this item back (read guard A2): the content fields are
+    /// empty and the title is the label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<crate::held::Held>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -356,6 +364,20 @@ pub struct LinkRef {
     pub direction: String,
 }
 
+/// A raw transcript chunk, whole (`get_memory` with a chunk's id).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ChunkFull {
+    pub id: String,
+    /// The capture source (session) it is part of.
+    pub source_id: String,
+    pub project: String,
+    pub text: String,
+    pub created_at: String,
+    /// Set when the read guard could not release it (its text is then empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<crate::held::Held>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct MemoryFull {
     pub memory: Memory,
@@ -370,12 +392,19 @@ pub struct MemoryFull {
     /// For a team memory: the tenant that wrote it (the `<tenant>` part of its author).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_name: Option<String>,
+    /// Set when the read guard held this item back (read guard A2): the content fields are
+    /// empty and the title is the label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<crate::held::Held>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct GetResponse {
     pub memories: Vec<MemoryFull>,
     pub missing: Vec<String>,
+    /// Raw transcript chunks asked for by id (a recall's `raw` result, read guard A2 §2.7).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunks: Vec<ChunkFull>,
     /// Ids that were asked for but are duplicates merged into another memory: `from` is the id
     /// asked for, `to` the survivor, which is in `memories`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -677,6 +706,19 @@ pub struct Health {
     /// systemd unit (`alice@<name>`), not by `alice service install`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub tenant: bool,
+    /// The read guard (read guard A2, design §5.3): its mode and the reader levels it supports.
+    /// Absent from an older daemon, which has no gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_gate: Option<ReadGate>,
+}
+
+/// What `health` says of the read guard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReadGate {
+    /// `enforce`, `shadow` or `off`.
+    pub mode: String,
+    /// The levels a reader may declare (`X-Alice-Level`, `ALICE_AUDIENCE_LEVEL`).
+    pub levels: Vec<String>,
 }
 
 /// The capture line of [`Health`] (SP2 spec §8.4), with distillation's state and counts.
@@ -1217,6 +1259,7 @@ mod tests {
         }))
         .unwrap();
         let mut full = MemoryFull {
+            held: None,
             memory: m,
             links: Vec::new(),
             provenance: Vec::new(),
@@ -1237,6 +1280,7 @@ mod tests {
     #[test]
     fn stream_items_are_tagged_by_type() {
         let event = EventRow {
+            held: None,
             id: "E".into(),
             ts: "2026-10-14T00:00:00.000Z".into(),
             hlc: "h".into(),
@@ -1292,6 +1336,7 @@ mod tests {
             "\"precise\""
         );
         let hit = Hit {
+            held: None,
             id: "A".into(),
             tier: Tier::Knowledge,
             kind: Some(Kind::Fact),

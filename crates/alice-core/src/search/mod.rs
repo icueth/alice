@@ -467,6 +467,7 @@ impl Scored {
     fn into_hit(self, terms: &[String]) -> Hit {
         match self.row {
             Row::Memory { memory: m, .. } => Hit {
+                held: None,
                 snippet: pack::make_snippet(&m.body, terms, SNIPPET_CHARS),
                 status: (m.status != Status::Active && m.status != Status::Pending)
                     .then_some(m.status),
@@ -488,6 +489,7 @@ impl Scored {
             Row::Chunk { chunk: c, project } => {
                 let created_at = c.authored_at.unwrap_or(c.created_at);
                 Hit {
+                    held: None,
                     snippet: pack::make_snippet(&c.text, terms, SNIPPET_CHARS),
                     id: c.id,
                     tier: Tier::Raw,
@@ -1074,6 +1076,7 @@ pub fn related_for(conn: &Connection, ids: &[String], fence: &RelatedFence) -> R
     };
     for (rid, kind, title, via, origin, project, _) in shown {
         out.refs.push(RelatedRef {
+            held: None,
             id: rid,
             kind: Kind::parse(&kind).unwrap_or(Kind::Note),
             title,

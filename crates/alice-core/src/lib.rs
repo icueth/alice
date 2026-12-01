@@ -8,6 +8,7 @@ pub mod context;
 pub mod distill;
 pub mod embed;
 pub mod error;
+pub mod held;
 pub mod ids;
 pub mod import;
 pub mod judge;
