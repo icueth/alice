@@ -641,6 +641,72 @@ async fn a_failing_side_read_holds_every_item_of_the_answer() {
     assert_eq!(checks.name, "read gate");
 }
 
+/// `mempalace_kg_supersede` names the current values it closed when the caller's old value was
+/// not one of them: a held value is named by its label.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_supersede_note_names_held_values_by_their_label() {
+    let f = fx(&[], |_| {}).await;
+    let call = alice_daemon::compat::CompatCall {
+        tool: "mempalace_kg_supersede".into(),
+        arguments: serde_json::json!({
+            "subject": "zebrafish", "predicate": "stores",
+            "old_object": "something else", "new_object": "plain value"
+        }),
+        cwd: Some(f.alpha.clone()),
+        agent: Some("sweep".into()),
+        project_hint: None,
+    };
+    let v = f
+        .svc
+        .compat_call_for(call, &mcp_aud())
+        .await
+        .unwrap()
+        .into_inner();
+    let t = serde_json::to_string(&v.value).unwrap();
+    assert!(t.contains("closed anyway") && t.contains("held"), "{t}");
+    assert!(!t.contains(FACT), "{t}");
+}
+
+/// `mempalace_status` carries the chat's briefing: through the gate, as `context` gives it.
+#[tokio::test(flavor = "multi_thread")]
+async fn mempalace_status_carries_the_gated_briefing() {
+    let f = fx(&[], |_| {}).await;
+    // Ungated, the alpha chat's briefing shows the person-marked memory whole.
+    let raw = f
+        .svc
+        .context(ContextRequest {
+            cwd: Some(f.alpha.clone()),
+            max_tokens: Some(2000),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .text;
+    assert!(
+        raw.contains(PERSON),
+        "the test needs a canary in the ungated briefing: {raw}"
+    );
+    let call = alice_daemon::compat::CompatCall {
+        tool: "mempalace_status".into(),
+        arguments: serde_json::json!({}),
+        cwd: Some(f.alpha.clone()),
+        agent: Some("sweep".into()),
+        project_hint: None,
+    };
+    let v = f
+        .svc
+        .compat_call_for(call, &mcp_aud())
+        .await
+        .unwrap()
+        .into_inner();
+    let t = serde_json::to_string(&v.value).unwrap();
+    assert!(leaks(&t).is_empty(), "{:?}: {t}", leaks(&t));
+    assert!(
+        t.contains(&f.person),
+        "the held memory keeps its line, with its id: {t}"
+    );
+}
+
 /// Context and the briefing: a held memory is one line with its id in its section; the rest is
 /// what it was.
 #[tokio::test(flavor = "multi_thread")]
@@ -1567,4 +1633,246 @@ async fn every_path_holds_the_canaries() {
     covered.insert("/api/v1/admin/shutdown".into());
     let registered: BTreeSet<String> = HTTP_ROUTES.iter().map(|(p, _)| p.to_string()).collect();
     assert_eq!(covered, registered, "every registered route is called");
+}
+
+// ----------------------------------------------------------------------------------------------
+// The responders call only gated reads (review S2).
+
+/// `src` without its comments and the contents of its string and char literals, so that braces
+/// and names inside them do not count.
+fn code_only(src: &str) -> String {
+    let b: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let next = b.get(i + 1).copied();
+        if c == '/' && next == Some('/') {
+            while i < b.len() && b[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+        } else if c == 'r'
+            && (next == Some('#') || next == Some('"'))
+            && (i == 0 || !b[i - 1].is_alphanumeric() && b[i - 1] != '_')
+        {
+            // A raw string: r"…" or r#"…"#.
+            let mut j = i + 1;
+            let mut hashes = 0;
+            while j < b.len() && b[j] == '#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < b.len() && b[j] == '"' {
+                j += 1;
+                'raw: while j < b.len() {
+                    if b[j] == '"' && (0..hashes).all(|k| b.get(j + 1 + k) == Some(&'#')) {
+                        j += 1 + hashes;
+                        break 'raw;
+                    }
+                    j += 1;
+                }
+                out.push_str("\"\"");
+                i = j;
+            } else {
+                out.push(c);
+                i += 1;
+            }
+        } else if c == '"' {
+            i += 1;
+            while i < b.len() && b[i] != '"' {
+                if b[i] == '\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+            out.push_str("\"\"");
+        } else if c == '\'' && b.get(i + 2) == Some(&'\'') {
+            i += 3;
+            out.push_str("' '");
+        } else if c == '\'' && next == Some('\\') {
+            let mut j = i + 2;
+            while j < b.len() && b[j] != '\'' {
+                j += 1;
+            }
+            i = j + 1;
+            out.push_str("' '");
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The bodies of the `impl Service { … }` blocks of `code`.
+fn service_impls(code: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(k) = code[from..].find("impl Service {") {
+        let start = from + k;
+        let mut depth = 0i32;
+        let mut end = start;
+        for (j, ch) in code[start..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = start + j + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(code[start..end].to_string());
+        from = end;
+    }
+    out
+}
+
+/// Every Service read that has a gated `*_for` twin is ungated: a responder that calls one
+/// answers without the gate. This scans the responders (MCP tools and resources, HTTP routes,
+/// `mempalace_*`, the hook and the CLI) for such calls; the only ones allowed are in the
+/// `mempalace_*` handlers that gate what they read right after (each listed with why). A new
+/// call fails here until it is gated or listed.
+#[test]
+fn responders_call_only_gated_reads() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
+    let mut ungated: BTreeSet<String> = BTreeSet::new();
+    for f in ["src/service.rs", "src/compat.rs"] {
+        let src = read(f);
+        let mut rest = src.as_str();
+        while let Some(k) = rest.find("pub async fn ") {
+            rest = &rest[k + "pub async fn ".len()..];
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if let Some(base) = name.strip_suffix("_for") {
+                ungated.insert(base.to_string());
+            }
+        }
+    }
+    for must in [
+        "recall",
+        "context",
+        "get",
+        "facts",
+        "update",
+        "events",
+        "reviews",
+        "review",
+        "resolve_review",
+        "compat_call",
+        "capture_briefing",
+    ] {
+        assert!(
+            ungated.contains(must),
+            "{must} has no gated twin: {ungated:?}"
+        );
+    }
+    // (file, receivers that are a Service there, only inside `impl Service`)
+    let responders: [(&str, &[&str], bool); 6] = [
+        ("src/mcp.rs", &["s", "svc", "service", "self.svc"], false),
+        (
+            "src/http.rs",
+            &["s", "svc", "st.svc", "service", "self.svc"],
+            false,
+        ),
+        ("src/compat.rs", &["self", "s", "svc"], true),
+        ("../alice/src/cmd.rs", &["s", "svc", "service"], false),
+        ("../alice/src/hook.rs", &["s", "svc", "service"], false),
+        ("../alice/src/main.rs", &["s", "svc", "service"], false),
+    ];
+    let allowed: BTreeSet<(&str, &str, &str)> = [
+        // By id (§2.7): `CompatGate::explicit` decides each memory it returns.
+        ("src/compat.rs", "compat_get_drawer", "get"),
+        // Each result is decided by `CompatGate::memory` before it is shown.
+        ("src/compat.rs", "compat_search", "recall"),
+        // `CompatGate::facts` gates the facts right after.
+        ("src/compat.rs", "compat_kg_query", "facts"),
+        ("src/compat.rs", "compat_kg_supersede", "facts"),
+        ("src/compat.rs", "compat_kg_timeline", "facts"),
+        // Looks a drawer up for a write; only its id and status are used, nothing is answered.
+        ("src/compat.rs", "compat_memory", "get"),
+        // Writes: the answer is the id, the project and the first topic (a label shows those).
+        ("src/compat.rs", "compat_update_drawer", "update"),
+        ("src/compat.rs", "compat_delete_drawer", "update"),
+    ]
+    .into_iter()
+    .collect();
+    let mut found: BTreeSet<(&str, String, String)> = BTreeSet::new();
+    for (file, receivers, impls_only) in responders {
+        let mut code = code_only(&read(file));
+        if let Some(k) = code.find("#[cfg(test)]\nmod tests") {
+            code.truncate(k);
+        }
+        let regions = if impls_only {
+            service_impls(&code)
+        } else {
+            vec![code]
+        };
+        for region in regions {
+            // One space for each run of whitespace, none around `.` or before `(`: a call
+            // split over lines (`self\n    .facts(`) reads as one, and `fn name` stays apart.
+            let spaced = region.split_whitespace().collect::<Vec<_>>().join(" ");
+            let flat = spaced
+                .replace(" .", ".")
+                .replace(". ", ".")
+                .replace(" (", "(");
+            for name in &ungated {
+                for recv in receivers {
+                    let pat = format!("{recv}.{name}(");
+                    let mut from = 0;
+                    while let Some(k) = flat[from..].find(&pat) {
+                        let at = from + k;
+                        from = at + pat.len();
+                        let before = flat[..at].chars().last();
+                        if before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.') {
+                            continue;
+                        }
+                        let fun = flat[..at]
+                            .rmatch_indices("fn ")
+                            .find_map(|(i, _)| {
+                                let id: String = flat[i + 3..]
+                                    .chars()
+                                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                                    .collect();
+                                let prev = flat[..i].chars().last();
+                                (!id.is_empty()
+                                    && !prev.is_some_and(|c| c.is_alphanumeric() || c == '_'))
+                                .then_some(id)
+                            })
+                            .unwrap_or_default();
+                        found.insert((file, fun, name.clone()));
+                    }
+                }
+            }
+        }
+    }
+    let unexpected: Vec<_> = found
+        .iter()
+        .filter(|(f, fun, n)| !allowed.contains(&(*f, fun.as_str(), n.as_str())))
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "a responder calls an ungated Service read (use its *_for twin, or gate what it read and list it here with why): {unexpected:?}"
+    );
+    let stale: Vec<_> = allowed
+        .iter()
+        .filter(|(f, fun, n)| !found.contains(&(*f, fun.to_string(), n.to_string())))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "listed but no longer called (remove them): {stale:?}"
+    );
 }

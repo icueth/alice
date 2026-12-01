@@ -3113,7 +3113,7 @@ impl Service {
     /// The briefing for `aud` and what it shows, as read-log items on `path` (P1, or P2 for the
     /// briefing). The gate decides on each memory before it is rendered (§2.1): a held one is a
     /// one-line label in its place.
-    async fn context_items(
+    pub(crate) async fn context_items(
         &self,
         req: ContextRequest,
         path: GatePath,

@@ -272,13 +272,23 @@ the call gets a minimal label, and `alice doctor` reports FAIL on its `read gate
 
 ## How a new read path is forced through the gate
 
-* `Released<T>` (`crates/alice-daemon/src/gate/guard.rs`) has a private constructor. Outside the gate module it is made
-  only by a `Guard` (built per call from the reader's `Audience`, the chat's project and the marks loaded for that call
-  in one query) or by `released_by_daemon` for an answer a daemon already released (stdio `alice mcp`, the CLI).
-* Every `Service::*_for` read takes `&Audience` and returns `Released<…>`. The MCP tool and resource helpers
-  (`mcp::reply`), the HTTP routes, the hook, `mempalace_*` and the CLI accept only `Released<…>`, so a new path that
-  returns what it read without going through a `Guard` does not compile.
-* `MCP_TOOLS`, `MCP_RESOURCES`, `HTTP_ROUTES` and `CLI_COMMANDS` are enumerated by tests. The sweep tests
+**Enforced by the types.** Outside the `alice-daemon` crate nothing can make a `Released<T>`
+(`crates/alice-daemon/src/gate/guard.rs`): its field is private, and `Guard::release`, `Guard::internal` and
+`Released::map` are `pub(crate)`. Inside the crate one is made by a `Guard` (built per call from the reader's
+`Audience`, the chat's project and the marks loaded for that call in one query) or by `released_by_daemon` for an answer
+a daemon already released (stdio `alice mcp`, the CLI's `DaemonClient`). Every `Service::*_for` read takes `&Audience`
+and returns `Released<…>`, and the helpers that send stored content (`mcp::reply`, `http::Gated`, the CLI's client
+calls) take `Released<…>`.
+
+**Not enforced by the types, caught by tests.** The ungated reads (`Service::recall`, `get`, `facts`, `context`, …)
+stay public (tests and `alice bench` use them), and `mcp::json`/`text` and axum's `Json` take any value, so a new
+responder could still call an ungated read and send what it got. Two tests catch that:
+
+* `responders_call_only_gated_reads` scans the responders' code (`mcp.rs`, `http.rs`, the `impl Service` blocks of
+  `compat.rs`, and the CLI's `cmd.rs`, `hook.rs`, `main.rs`) for calls to a `Service` read that has a gated `*_for`
+  twin. Each allowed call is listed with why (a `mempalace_*` handler that gates what it read right after, or a write
+  that answers ids only); any other fails the test.
+* `MCP_TOOLS`, `MCP_RESOURCES`, `HTTP_ROUTES` and `CLI_COMMANDS` are checked against what is registered. The sweep tests
   (`crates/alice-daemon/tests/read_guard_a2.rs`, and `the_cli_without_a_terminal_holds_marked_items` in
   `crates/alice/tests/cli.rs`) call every registered tool, resource, route and CLI command with canary items marked by a
   person, by an `outside` project and by an `always` project. A canary may appear only in answers to requests by id; a

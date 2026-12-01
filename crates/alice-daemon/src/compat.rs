@@ -343,21 +343,30 @@ impl Service {
             None
         };
         let guard = self.guard_with(aud, chat, marks);
-        let (value, verdicts) = self.compat_gated(call, &guard).await;
+        let (value, verdicts) = self.compat_gated(call, &guard, aud).await;
         self.record_json_with(aud, None, crate::gate::Path::P10, &value, verdicts);
         Ok(guard.release(CompatResult { value }))
     }
 
     /// Answers one `mempalace_*` call. Never an `Err`: a failure is `{"error": "..."}`.
     pub async fn compat_call(&self, call: CompatCall) -> Result<CompatResult> {
-        let value = self.compat_gated(call, &Guard::internal()).await.0;
+        let value = self
+            .compat_gated(call, &Guard::internal(), &crate::gate::Audience::internal())
+            .await
+            .0;
         Ok(CompatResult { value })
     }
 
-    async fn compat_gated(&self, call: CompatCall, guard: &Guard) -> (Value, Verdicts) {
+    async fn compat_gated(
+        &self,
+        call: CompatCall,
+        guard: &Guard,
+        aud: &crate::gate::Audience,
+    ) -> (Value, Verdicts) {
         let _busy = self.activity().enter();
         let g = CompatGate {
             guard,
+            aud,
             verdicts: parking_lot::Mutex::new(Verdicts::new()),
         };
         let value = match Args::parse(call.arguments.clone()) {
@@ -378,7 +387,7 @@ impl Service {
     ) -> std::result::Result<Value, String> {
         let internal = safe_error;
         match call.tool.as_str() {
-            "mempalace_status" => self.compat_status(call).await.map_err(internal),
+            "mempalace_status" => self.compat_status(call, g).await.map_err(internal),
             "mempalace_list_wings" => self.compat_list_wings().await.map_err(internal),
             "mempalace_list_rooms" => self.compat_list_rooms(args).await,
             "mempalace_search" => self.compat_search(call, args, g).await,
@@ -391,7 +400,7 @@ impl Service {
             "mempalace_kg_query" => self.compat_kg_query(args, g).await,
             "mempalace_kg_add" => self.compat_kg_add(call, args).await,
             "mempalace_kg_invalidate" => self.compat_kg_invalidate(call, args).await,
-            "mempalace_kg_supersede" => self.compat_kg_supersede(call, args).await,
+            "mempalace_kg_supersede" => self.compat_kg_supersede(call, args, g).await,
             "mempalace_kg_timeline" => self.compat_kg_timeline(args, g).await,
             name if is_compat_name(name) => Ok(unsupported(name)),
             name => Err(format!(
@@ -425,7 +434,7 @@ impl Service {
         Ok(fresh)
     }
 
-    async fn compat_status(&self, call: &CompatCall) -> Result<Value> {
+    async fn compat_status(&self, call: &CompatCall, g: &CompatGate<'_>) -> Result<Value> {
         let snap = self.snapshot().await?;
         let o = &snap.overview;
         let top = |m: &BTreeMap<String, u64>, n: usize| -> BTreeMap<String, u64> {
@@ -456,17 +465,26 @@ impl Service {
                 "wings and rooms show the largest only; mempalace_list_wings and mempalace_list_rooms list them"
             );
         }
+        // The chat's briefing, through the gate as `context` gives it (read guard A2); what it
+        // showed is in this call's read-log row.
         let context = match self
-            .context(ContextRequest {
-                project: None,
-                max_tokens: Some(STATUS_CONTEXT_TOKENS),
-                cwd: call.cwd.clone(),
-                client_project: None,
-                project_hint: call.project_hint.clone(),
-            })
+            .context_items(
+                ContextRequest {
+                    project: None,
+                    max_tokens: Some(STATUS_CONTEXT_TOKENS),
+                    cwd: call.cwd.clone(),
+                    client_project: None,
+                    project_hint: call.project_hint.clone(),
+                },
+                crate::gate::Path::P10,
+                g.aud,
+            )
             .await
         {
-            Ok(c) => c.text,
+            Ok((c, items)) => {
+                g.note(items);
+                c.into_inner().text
+            }
             Err(_) => String::new(),
         };
         // The context text is what gives way when the answer would pass the budget.
@@ -1452,6 +1470,7 @@ impl Service {
         &self,
         call: &CompatCall,
         args: &Args,
+        g: &CompatGate<'_>,
     ) -> std::result::Result<Value, String> {
         let subject = args.required_str("subject")?;
         let predicate = args.required_str("predicate")?;
@@ -1460,7 +1479,7 @@ impl Service {
         let at = check_time("at", args.opt_str("at")?)?;
         // Supersede closes every current value of the predicate; say so when the caller's idea
         // of the old value was not what was current.
-        let current = self
+        let mut current = self
             .facts(FactsRequest {
                 entity: subject.clone(),
                 predicate: Some(predicate.clone()),
@@ -1468,6 +1487,8 @@ impl Service {
             })
             .await
             .map_err(write_error)?;
+        // The note names the current values: a held one is its label (read guard A2).
+        g.facts(self, &mut current.facts, &subject).await;
         let (me, old) = (kg::alias_key(&subject), kg::alias_key(&old_object));
         let values: Vec<&str> = current
             .facts
@@ -1577,10 +1598,23 @@ fn fact_json(f: &kg::Fact, direction: Option<&str>) -> Value {
 /// The read gate of one `mempalace_*` call, and its verdicts for the read log.
 struct CompatGate<'a> {
     guard: &'a Guard,
+    /// Who the call is for: a part of the answer read through another gated read (the
+    /// status's context) is read for it.
+    aud: &'a crate::gate::Audience,
     verdicts: parking_lot::Mutex<Verdicts>,
 }
 
 impl CompatGate<'_> {
+    /// What another gated read put in this answer, for the read log.
+    fn note(&self, items: Vec<crate::gate::Item>) {
+        let mut v = self.verdicts.lock();
+        for i in items {
+            if let Some(id) = i.id {
+                v.insert(id, (i.outcome, i.category));
+            }
+        }
+    }
+
     /// A search result: its label when it is held.
     fn decide(&self, h: &Hit, topics: &[String], query: &str) -> Option<Held> {
         if self.guard.passes_all() {

@@ -4,16 +4,25 @@
 //!
 //! ## How a read path is forced through the gate
 //!
-//! * [`Released<T>`] has no public constructor. Outside this module one is made only by a
-//!   [`Guard`] (which the service builds per call from the reader's [`Audience`] and the marks
-//!   it loaded for that call), or by [`released_by_daemon`] for an answer a daemon released
-//!   already (`alice mcp` on stdio, the CLI).
-//! * Every `Service::*_for` read takes `&Audience` and returns `Released<…>`; the responders'
-//!   helpers (`mcp::reply`, `http::Gated`) take `Released<…>`. A new read path that returns what
-//!   it read without a `Guard` does not type-check against them.
+//! What the types enforce:
+//! * Outside this crate nothing can make a [`Released<T>`]: its field is private, and
+//!   [`Guard::release`], [`Guard::internal`] and [`Released::map`] are `pub(crate)`. Inside the
+//!   crate one is made by a [`Guard`] (built per call from the reader's [`Audience`], the chat's
+//!   project and the marks loaded for the call), or by [`released_by_daemon`] for an answer a
+//!   daemon released already (`alice mcp` on stdio, the CLI's `DaemonClient`).
+//! * Every `Service::*_for` read takes `&Audience` and returns `Released<…>`, and the responders'
+//!   helpers that send stored content (`mcp::reply`, `http::Gated`, the CLI's client calls) take
+//!   `Released<…>`.
+//!
+//! What the types do not enforce, and the tests do:
+//! * The ungated reads (`Service::recall`, `get`, `facts`, `context`, …) stay `pub` (tests and
+//!   `alice bench` use them), and `mcp::json`/`text` and axum's `Json` take any value. So a new
+//!   responder could call one and send it. `responders_call_only_gated_reads`
+//!   (`tests/read_guard_a2.rs`) scans the responders for such calls and fails on one that is not
+//!   gated or listed with why.
 //! * The tool, resource, route and command lists (`MCP_TOOLS`, `MCP_RESOURCES`, `HTTP_ROUTES`,
-//!   `CLI_COMMANDS`) are enumerated by tests, and the sweep test (`tests/read_guard_a2.rs`) calls
-//!   each with marked canaries: a path that is registered but not mapped, or that leaks, fails.
+//!   `CLI_COMMANDS`) are checked against what is registered, and the sweep test calls each with
+//!   marked canaries: a path that is registered but not mapped, or that leaks, fails.
 //!
 //! ## Deciding one item
 //!
@@ -85,7 +94,8 @@ impl<T> Released<T> {
     }
 
     /// Reshapes what was released (packing, formatting). `f` sees only the released value.
-    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Released<U> {
+    /// Inside the crate only: outside it, nothing can put new content in a `Released`.
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> Released<U> {
         Released(f(self.0))
     }
 }
@@ -210,8 +220,8 @@ impl Guard {
         }
     }
 
-    /// Alice's own reads: everything released, nothing checked.
-    pub fn internal() -> Self {
+    /// Alice's own reads: everything released, nothing checked. Inside the crate only.
+    pub(crate) fn internal() -> Self {
         Self::new(
             GateMode::Off,
             &Audience::internal(),
@@ -407,7 +417,7 @@ impl Guard {
 
     /// Wraps an answer every item of which was decided by this guard (each held one replaced by
     /// its label). Callers live in the service; the decisions are theirs to have made.
-    pub fn release<T>(&self, t: T) -> Released<T> {
+    pub(crate) fn release<T>(&self, t: T) -> Released<T> {
         Released(t)
     }
 }
