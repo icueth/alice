@@ -267,21 +267,19 @@ pub fn text_answer(text: &str) -> Answer {
         let Some(id) = block_id(line) else {
             continue;
         };
-        let kind = line
-            .split(" \u{b7} ")
-            .nth(1)
-            .unwrap_or_default();
+        let kind = line.split(" \u{b7} ").nth(1).unwrap_or_default();
         a.ids.push(id.to_string());
         a.tiers
             .push(if kind == "raw" { "raw" } else { "knowledge" }.to_string());
         let next = lines.peek().filter(|l| block_id(l).is_none());
-        a.titles.push(next.map(|l| l.to_string()).unwrap_or_default());
+        a.titles
+            .push(next.map(|l| l.to_string()).unwrap_or_default());
     }
     a.text = text.to_string();
     a
 }
 
-fn block_id(line: &str) -> Option<&str> {
+pub fn block_id(line: &str) -> Option<&str> {
     let r = line.strip_prefix('[')?;
     let (n, r) = r.split_once("] ")?;
     if n.is_empty() || !n.chars().all(|c| c.is_ascii_digit()) {
