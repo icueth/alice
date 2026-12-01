@@ -834,10 +834,14 @@ async fn capture_briefing(
     })?;
     q.project_header = capture_hint(&st.svc, &headers, &mut q.project)?;
     let aud = Audience::from_headers(&headers);
-    Ok(match st.svc.capture_briefing_for(q, &aud).await?.into_inner() {
-        Some(text) => ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response(),
-        None => StatusCode::NO_CONTENT.into_response(),
-    })
+    Ok(
+        match st.svc.capture_briefing_for(q, &aud).await?.into_inner() {
+            Some(text) => {
+                ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()
+            }
+            None => StatusCode::NO_CONTENT.into_response(),
+        },
+    )
 }
 
 /// The tenant capture scripts (SP2 spec §5.3, §5.4), compiled in. They hold no secret and no

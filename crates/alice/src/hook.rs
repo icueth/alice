@@ -297,7 +297,11 @@ async fn print_briefing(daemon: &DaemonClient, n: &CaptureNotify, started: Insta
         cwd: n.cwd.clone(),
         ..BriefingQuery::default()
     };
-    let text = match daemon.capture_briefing(&q, left).await.map(|r| r.into_inner()) {
+    let text = match daemon
+        .capture_briefing(&q, left)
+        .await
+        .map(|r| r.into_inner())
+    {
         Ok(Some(text)) if !text.trim().is_empty() => text,
         Ok(_) => return,
         Err(e) => {

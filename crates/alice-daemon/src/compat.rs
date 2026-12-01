@@ -31,15 +31,15 @@
 //! second step fails.
 
 use crate::gate::{Guard, Subject};
-use crate::service::Verdicts;
-use alice_core::api::{Hit, MatchVia};
-use alice_core::held::Held;
 use crate::service::Service;
+use crate::service::Verdicts;
 use alice_core::api::{
     ContextRequest, FactsRequest, GetRequest, OutputFormat, RecallRequest, RememberRequest,
     RememberStatus, Tier, UpdateRequest,
 };
+use alice_core::api::{Hit, MatchVia};
 use alice_core::error::Result;
+use alice_core::held::Held;
 use alice_core::import::plan::{chunk_suffix, kind_for_room};
 use alice_core::model::{Author, Kind, Memory, Status};
 use alice_core::normalize::normalize_topic;
@@ -1592,7 +1592,10 @@ impl CompatGate<'_> {
             .decide(&Subject::new(&h.id, &h.project, &h.title, content).topics(topics));
         self.verdicts.lock().insert(h.id.clone(), v.log());
         let mut held = v.held()?;
-        if h.matched.iter().any(|m| matches!(m, MatchVia::Words | MatchVia::Code)) {
+        if h.matched
+            .iter()
+            .any(|m| matches!(m, MatchVia::Words | MatchVia::Code))
+        {
             held.matched_terms =
                 alice_core::held::query_terms_in(query, &format!("{} {content}", h.title));
         }

@@ -68,7 +68,9 @@ impl ItemLevel {
 }
 
 /// A project's mark. `off` is no mark at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectLevel {
     /// Held when a chat of another project reads it (a chat in `global` counts as another).
@@ -213,16 +215,14 @@ pub fn list(conn: &Connection) -> Result<Vec<LabelRow>> {
 
 /// The person's mark on one item or project, if any.
 pub fn get(conn: &Connection, owner_type: OwnerType, owner_id: &str) -> Result<Option<LabelRow>> {
-    Ok(list(conn)?
-        .into_iter()
-        .find(|l| l.owner_type == owner_type && l.owner_id == owner_id && l.source == SOURCE_PERSON))
+    Ok(list(conn)?.into_iter().find(|l| {
+        l.owner_type == owner_type && l.owner_id == owner_id && l.source == SOURCE_PERSON
+    }))
 }
 
 /// The label text a person gives: one line of at most 160 characters; empty is none.
 pub fn clean_label(label: Option<&str>) -> Option<String> {
-    label
-        .map(label_text)
-        .filter(|l| !l.trim().is_empty())
+    label.map(label_text).filter(|l| !l.trim().is_empty())
 }
 
 /// Sets a person's mark on a memory or chunk (replacing theirs). `content_hash` is the item's
@@ -237,7 +237,9 @@ pub fn set_item(
     now: &str,
 ) -> Result<()> {
     if owner_type == OwnerType::Project {
-        return Err(AliceError::invalid("a project takes outside, always or off"));
+        return Err(AliceError::invalid(
+            "a project takes outside, always or off",
+        ));
     }
     conn.execute(
         "INSERT INTO gate_labels (owner_type, owner_id, content_hash, rules_version, level,
@@ -329,8 +331,26 @@ mod tests {
         )
         .unwrap();
         assert!(load(&c).unwrap().is_empty());
-        set_item(&c, OwnerType::Memory, "M1", ItemLevel::Sensitive, Some("a\nlabel"), None, "t").unwrap();
-        set_item(&c, OwnerType::Chunk, "C1", ItemLevel::Normal, None, None, "t").unwrap();
+        set_item(
+            &c,
+            OwnerType::Memory,
+            "M1",
+            ItemLevel::Sensitive,
+            Some("a\nlabel"),
+            None,
+            "t",
+        )
+        .unwrap();
+        set_item(
+            &c,
+            OwnerType::Chunk,
+            "C1",
+            ItemLevel::Normal,
+            None,
+            None,
+            "t",
+        )
+        .unwrap();
         set_project(&c, &bank.id, Some(ProjectLevel::Outside), "t").unwrap();
         drop(c);
         let c = open_writer(&db).unwrap();
@@ -340,7 +360,10 @@ mod tests {
         assert_eq!(m.items["C1"].level, ItemLevel::Normal);
         assert_eq!(m.projects["bank"], ProjectLevel::Outside);
         set_project(&c, &bank.id, Some(ProjectLevel::Always), "t2").unwrap();
-        assert_eq!(project_level(&c, &bank.id).unwrap(), Some(ProjectLevel::Always));
+        assert_eq!(
+            project_level(&c, &bank.id).unwrap(),
+            Some(ProjectLevel::Always)
+        );
         assert_eq!(list(&c).unwrap()[0].project.as_deref(), Some("bank"));
         set_project(&c, &bank.id, None, "t3").unwrap();
         assert!(clear_item(&c, OwnerType::Memory, "M1").unwrap());

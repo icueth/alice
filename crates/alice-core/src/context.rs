@@ -523,24 +523,46 @@ mod tests {
     #[test]
     fn a_held_memory_is_one_line_in_its_place() {
         let (_d, c, p) = setup("app");
-        put(&c, &p, input(Kind::Warning, 5, "never restart the CANARY primary by hand\nit loses the queue"));
-        put(&c, &p, input(Kind::Warning, 4, "the staging token rotates on mondays"));
-        let (secret, _) = put(&c, &p, input(Kind::Fact, 5, "CANARY bank login steps\nuser and the rest"));
+        put(
+            &c,
+            &p,
+            input(
+                Kind::Warning,
+                5,
+                "never restart the CANARY primary by hand\nit loses the queue",
+            ),
+        );
+        put(
+            &c,
+            &p,
+            input(Kind::Warning, 4, "the staging token rotates on mondays"),
+        );
+        let (secret, _) = put(
+            &c,
+            &p,
+            input(Kind::Fact, 5, "CANARY bank login steps\nuser and the rest"),
+        );
         put(&c, &p, input(Kind::Fact, 4, "the build uses cargo nextest"));
         for budget in [60, 120, 400, 1200] {
             let (plain, _) = build_with_items(&c, &p, budget, at(NOW)).unwrap();
             let hold = |m: &Memory| {
-                (m.id == secret || m.body.contains("restart the CANARY")).then(|| crate::held::Held {
-                    reason: crate::held::reason::SENSITIVE.into(),
-                    category: crate::held::category::PERSON.into(),
-                    label: "bank runbook".into(),
-                    ..Default::default()
+                (m.id == secret || m.body.contains("restart the CANARY")).then(|| {
+                    crate::held::Held {
+                        reason: crate::held::reason::SENSITIVE.into(),
+                        category: crate::held::category::PERSON.into(),
+                        label: "bank runbook".into(),
+                        ..Default::default()
+                    }
                 })
             };
             let (gated, items) = build_gated(&c, &p, budget, at(NOW), &hold).unwrap();
             assert!(!gated.contains("CANARY"), "{budget}: {gated}");
             let (a, b): (Vec<&str>, Vec<&str>) = (plain.lines().collect(), gated.lines().collect());
-            assert_eq!(a.len(), b.len(), "{budget}: same lines, same places\n{plain}\n{gated}");
+            assert_eq!(
+                a.len(),
+                b.len(),
+                "{budget}: same lines, same places\n{plain}\n{gated}"
+            );
             for (x, y) in a.iter().zip(&b) {
                 if x.contains("CANARY") {
                     assert!(y.contains("· held: sensitive · bank runbook ("), "{y}");
@@ -549,7 +571,11 @@ mod tests {
                 }
             }
             for i in &items {
-                assert_eq!(i.held.is_some(), i.id == secret || gated.contains(&format!("· held: sensitive · bank runbook ({})", i.id)));
+                assert_eq!(
+                    i.held.is_some(),
+                    i.id == secret
+                        || gated.contains(&format!("· held: sensitive · bank runbook ({})", i.id))
+                );
             }
         }
     }

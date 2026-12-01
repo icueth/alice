@@ -266,13 +266,21 @@ impl Backend {
         }
     }
     /// One `mempalace_*` call, answered by the daemon's compatibility layer.
-    async fn compat_call(&self, call: CompatCall, aud: &Audience) -> AliceResult<Released<CompatResult>> {
+    async fn compat_call(
+        &self,
+        call: CompatCall,
+        aud: &Audience,
+    ) -> AliceResult<Released<CompatResult>> {
         match self {
             Backend::Local(s) => s.compat_call_for(call, aud).await,
             Backend::Remote(b) => b.client_for(aud).await?.compat_call(&call).await,
         }
     }
-    async fn reviews(&self, q: ReviewQuery, aud: &Audience) -> AliceResult<Released<Vec<ReviewItem>>> {
+    async fn reviews(
+        &self,
+        q: ReviewQuery,
+        aud: &Audience,
+    ) -> AliceResult<Released<Vec<ReviewItem>>> {
         match self {
             Backend::Local(s) => s.reviews_for(q, aud).await,
             Backend::Remote(b) => b.client_for(aud).await?.reviews(&q).await,
@@ -296,7 +304,11 @@ impl Backend {
             Backend::Remote(b) => b.client_for(aud).await?.stats().await,
         }
     }
-    async fn recall(&self, r: RecallRequest, aud: &Audience) -> AliceResult<Released<RecallResponse>> {
+    async fn recall(
+        &self,
+        r: RecallRequest,
+        aud: &Audience,
+    ) -> AliceResult<Released<RecallResponse>> {
         match self {
             Backend::Local(s) => s.recall_for(r, aud).await,
             Backend::Remote(b) => b.client_for(aud).await?.recall(&r).await,
@@ -309,7 +321,11 @@ impl Backend {
             Backend::Remote(b) => remember_via(&b.home, b.try_client(WRITE_WAIT).await, r).await,
         }
     }
-    async fn context(&self, r: ContextRequest, aud: &Audience) -> AliceResult<Released<ContextResponse>> {
+    async fn context(
+        &self,
+        r: ContextRequest,
+        aud: &Audience,
+    ) -> AliceResult<Released<ContextResponse>> {
         match self {
             Backend::Local(s) => s.context_for(r, aud).await,
             Backend::Remote(b) => b.client_for(aud).await?.context(&r).await,
@@ -678,6 +694,21 @@ impl AliceMcp {
         base.on(channel).with_client(Self::agent(ctx).as_deref())
     }
 
+    /// [`audience`](Self::audience), reading from the chat's place (its cwd or project hint, as
+    /// `recall` resolves them): for a tool whose request carries no project (read guard A2).
+    async fn placed_audience(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        channel: Channel,
+    ) -> Result<Audience, McpError> {
+        // A hint the tool cannot read leaves the chat unknown (the tool itself takes no project).
+        let place = match self.hint_and_cwd(ctx).await {
+            Ok((hint, cwd)) => crate::gate::ChatPlace::new(cwd, hint),
+            Err(_) => None,
+        };
+        Ok(self.audience(ctx, channel).at(place))
+    }
+
     /// Who an MCP write is recorded as: always the session's client (an `author` in the
     /// arguments is ignored, so an agent cannot pass itself off as the person or as another
     /// agent), and `unknown` for a client without a name (final review D-m5).
@@ -783,7 +814,7 @@ impl AliceMcp {
         }
         // The change is the client's: history records it as `agent:<client name>`.
         req.author.agent = Some(Self::author(&ctx));
-        let aud = self.audience(&ctx, Channel::Mcp);
+        let aud = self.placed_audience(&ctx, Channel::Mcp).await?;
         Ok(match self.backend.update(req, &aud).await {
             Ok(r) => reply(r),
             Err(e) => tool_err(e),
@@ -799,7 +830,7 @@ impl AliceMcp {
         Parameters(req): Parameters<FactsRequest>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let aud = self.audience(&ctx, Channel::Mcp);
+        let aud = self.placed_audience(&ctx, Channel::Mcp).await?;
         Ok(match self.backend.facts(req, &aud).await {
             Ok(r) => text(r.into_inner().text),
             Err(e) => tool_err(e),
@@ -852,7 +883,7 @@ impl AliceMcp {
         Parameters(q): Parameters<ReviewQuery>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let aud = self.audience(&ctx, Channel::Mcp);
+        let aud = self.placed_audience(&ctx, Channel::Mcp).await?;
         Ok(match self.backend.reviews(q, &aud).await {
             Ok(r) => reply(r),
             Err(e) => tool_err(e),
@@ -897,7 +928,7 @@ impl AliceMcp {
             agent: Self::agent(&ctx),
             ..Default::default()
         };
-        let aud = self.audience(&ctx, Channel::Mcp);
+        let aud = self.placed_audience(&ctx, Channel::Mcp).await?;
         Ok(
             match self
                 .backend

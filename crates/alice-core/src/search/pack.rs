@@ -547,23 +547,30 @@ mod tests {
             let a = pack_text_sized(&plain, Some("app"), budget);
             let b = pack_text_sized(&gated, Some("app"), budget);
             assert_eq!(a.omitted, b.omitted, "{budget}");
-            let parts = |t: &str| -> Vec<String> {
-                t.split("\n[").map(str::to_string).collect()
-            };
+            let parts = |t: &str| -> Vec<String> { t.split("\n[").map(str::to_string).collect() };
             let (pa, pb) = (parts(&a.text), parts(&b.text));
             assert_eq!(pa.len(), pb.len(), "{budget}");
             for (i, (x, y)) in pa.iter().zip(&pb).enumerate() {
                 if y.starts_with("2] ") || y.starts_with("5] ") {
-                    assert!(y.contains("held: sensitive") && !y.contains("CANARY"), "{budget}: {y}");
+                    assert!(
+                        y.contains("held: sensitive") && !y.contains("CANARY"),
+                        "{budget}: {y}"
+                    );
                     let cost = |s: &str| estimate_tokens(s);
-                    assert!(cost(y) <= cost(x) + crate::held::LABEL_OVERFLOW_TOKENS, "{budget}");
+                    assert!(
+                        cost(y) <= cost(x) + crate::held::LABEL_OVERFLOW_TOKENS,
+                        "{budget}"
+                    );
                 } else if !y.contains("related:") {
                     assert_eq!(x, y, "{budget}: part {i}");
                 }
             }
             assert!(!b.text.contains("CANARY related"), "{}", b.text);
             if a.text.contains("related:") {
-                assert!(b.text.contains("- R1 (fact) · held: sensitive · rel label [supersedes]"));
+                assert!(
+                    b.text
+                        .contains("- R1 (fact) · held: sensitive · rel label [supersedes]")
+                );
             }
             assert_eq!(b.blocks.len(), a.blocks.len());
         }
@@ -575,10 +582,18 @@ mod tests {
         assert_eq!(j.related[0].title, "rel label");
         let v = serde_json::to_string(&j.results[1]).unwrap();
         assert!(!v.contains("CANARY"), "{v}");
-        assert!(!serde_json::to_string(&j.related).unwrap().contains("CANARY"));
+        assert!(
+            !serde_json::to_string(&j.related)
+                .unwrap()
+                .contains("CANARY")
+        );
         assert!(v.contains("\"held\":{\"reason\":\"sensitive\",\"category\":\"person\",\"full_tokens\":99,\"matched_terms\":[]}"), "{v}");
         // Without a held item the JSON has no `held` at all.
-        assert!(!serde_json::to_string(&pack_json(plain, None, 100_000)).unwrap().contains("held"));
+        assert!(
+            !serde_json::to_string(&pack_json(plain, None, 100_000))
+                .unwrap()
+                .contains("held")
+        );
     }
 
     #[test]

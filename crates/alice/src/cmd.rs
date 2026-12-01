@@ -1041,8 +1041,11 @@ fn on_terminal() -> bool {
 /// A1, `alice_daemon::gate`), and ask for whole answers on a terminal or with `--full` (A2).
 async fn client(home: &AliceHome) -> Result<DaemonClient> {
     let full = FULL.load(std::sync::atomic::Ordering::Relaxed) || on_terminal();
+    // The command's directory is its chat's place: `alice facts` in a project's checkout reads
+    // as that project's chat (read guard A2), as `alice recall` there does.
     let aud = alice_daemon::gate::Audience::from_env(alice_daemon::gate::Channel::Cli, "alice-cli")
-        .full(full);
+        .full(full)
+        .at(alice_daemon::gate::ChatPlace::new(cwd(), None));
     Ok(
         DaemonClient::connect(home, &launcher(), Duration::from_secs(10))
             .await?
@@ -1194,7 +1197,8 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
                     client_project: None,
                     project_hint: None,
                 })
-                .await?.into_inner();
+                .await?
+                .into_inner();
             print(json, &r, || r.text.clone())
         }
         Command::Get(a) => {
@@ -1204,7 +1208,8 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
                     ids: a.ids,
                     include_provenance: a.provenance,
                 })
-                .await?.into_inner();
+                .await?
+                .into_inner();
             print(json, &r, || {
                 let mut s = String::new();
                 for m in &r.memories {
@@ -1284,7 +1289,8 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
                     update,
                     author: author(&a.agent),
                 })
-                .await?.into_inner();
+                .await?
+                .into_inner();
             print(json, &r, || {
                 let undo = r
                     .event_id
@@ -1313,7 +1319,8 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
                     as_of: a.as_of,
                     timeline: a.timeline,
                 })
-                .await?.into_inner();
+                .await?
+                .into_inner();
             print(json, &r, || r.text.clone())
         }
         Command::Fact(a) => {
@@ -1351,7 +1358,8 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
                     before: None,
                     limit: Some(a.limit),
                 })
-                .await?.into_inner();
+                .await?
+                .into_inner();
             print(json, &r, || {
                 r.iter()
                     .map(|e| {
@@ -1436,9 +1444,15 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
                                     Some(p) => format!("project {p}"),
                                     None => format!("{} {}", l.owner_type.as_str(), l.owner_id),
                                 };
-                                let label =
-                                    l.label.as_deref().map(|x| format!(" · label: {x}")).unwrap_or_default();
-                                format!("{who}: {} ({}, {}){label}\n", l.level, l.source, l.decided_at)
+                                let label = l
+                                    .label
+                                    .as_deref()
+                                    .map(|x| format!(" · label: {x}"))
+                                    .unwrap_or_default();
+                                format!(
+                                    "{who}: {} ({}, {}){label}\n",
+                                    l.level, l.source, l.decided_at
+                                )
                             })
                             .collect()
                     });
@@ -1713,7 +1727,8 @@ async fn review(home: &AliceHome, c: Option<ReviewCmd>, json: bool) -> Result<()
                     offset: Some((page - 1) * limit),
                     ..Default::default()
                 })
-                .await?.into_inner();
+                .await?
+                .into_inner();
             let shown = items.len();
             if all {
                 items.extend(
@@ -1725,7 +1740,8 @@ async fn review(home: &AliceHome, c: Option<ReviewCmd>, json: bool) -> Result<()
                             offset: Some((page - 1) * limit),
                             ..Default::default()
                         })
-                        .await?.into_inner(),
+                        .await?
+                        .into_inner(),
                 );
             }
             let value = serde_json::json!({

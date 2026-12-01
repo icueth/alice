@@ -52,6 +52,11 @@ pub const CLI_HEADER: &str = "x-alice-cli";
 pub const PROVIDER_HEADER: &str = "x-alice-provider";
 pub const SESSION_HEADER: &str = "x-alice-session";
 pub const PANE_HEADER: &str = "x-alice-pane";
+/// The working directory of the chat a read comes from (read guard A2), percent-encoded UTF-8:
+/// the gate resolves the chat's project from it as `recall` resolves `cwd`.
+pub const CHAT_CWD_HEADER: &str = "x-alice-chat-cwd";
+/// A tenant chat's project name (A2), as `X-Alice-Project` names it for `recall`.
+pub const CHAT_PROJECT_HEADER: &str = "x-alice-chat-project";
 
 pub const CLI_ENV: &str = "ALICE_AUDIENCE_CLI";
 pub const PROVIDER_ENV: &str = "ALICE_AUDIENCE_PROVIDER";
@@ -282,6 +287,71 @@ pub struct Audience {
     /// The CLI asks for whole answers (a terminal, or `--full`; `X-Alice-Full: 1`). Counts on
     /// the CLI channel only, and is logged.
     pub full: bool,
+    /// Where the chat is (A2): what a request that carries no project of its own (facts,
+    /// history, reviews, update) resolves the chat's project from. `None`: the chat is unknown.
+    pub place: Option<ChatPlace>,
+}
+
+/// The place a chat reads from, as `recall` would resolve its project: a working directory
+/// (locally) and a project hint (on a server tenant).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatPlace {
+    pub cwd: Option<String>,
+    pub hint: Option<String>,
+}
+
+impl ChatPlace {
+    /// A place, or `None` when it names nothing.
+    pub fn new(cwd: Option<String>, hint: Option<String>) -> Option<Self> {
+        let keep = |v: Option<String>| v.filter(|v| !v.trim().is_empty());
+        let (cwd, hint) = (keep(cwd), keep(hint));
+        (cwd.is_some() || hint.is_some()).then_some(Self { cwd, hint })
+    }
+}
+
+/// `v` with every byte outside visible ASCII (and `%`) percent-encoded, for a header.
+///
+/// ```
+/// use alice_daemon::gate::{header_encode, header_decode};
+/// let p = "/w/งาน x%";
+/// assert_eq!(header_decode(&header_encode(p)).as_deref(), Some(p));
+/// assert!(header_encode(p).is_ascii());
+/// ```
+pub fn header_encode(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for b in v.bytes() {
+        if b.is_ascii_graphic() && b != b'%' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// [`header_encode`] undone; `None` when the bytes are not UTF-8 afterwards.
+pub fn header_decode(v: &str) -> Option<String> {
+    let b = v.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        match (
+            b[i],
+            b.get(i + 1).copied().and_then(hex),
+            b.get(i + 2).copied().and_then(hex),
+        ) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, _, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// A declared value worth recording: a short name, or `None`.
@@ -391,6 +461,15 @@ impl Audience {
                 .get(FULL_HEADER)
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.trim() == "1"),
+            place: {
+                let dec = |name: &str| {
+                    h.get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(header_decode)
+                        .map(|v| v.chars().filter(|c| !c.is_control()).collect::<String>())
+                };
+                ChatPlace::new(dec(CHAT_CWD_HEADER), dec(CHAT_PROJECT_HEADER))
+            },
         }
     }
 
@@ -409,9 +488,19 @@ impl Audience {
             provider: get(PROVIDER_ENV),
             session: get(SESSION_ENV),
             pane: get(PANE_ENV),
-            level: var(LEVEL_ENV).as_deref().map(Level::parse).unwrap_or_default(),
+            level: var(LEVEL_ENV)
+                .as_deref()
+                .map(Level::parse)
+                .unwrap_or_default(),
             full: false,
+            place: None,
         }
+    }
+
+    /// The same audience, reading from the chat at `place` (A2).
+    pub fn at(mut self, place: Option<ChatPlace>) -> Self {
+        self.place = place;
+        self
     }
 
     /// The same audience, asking for whole answers (the CLI on a terminal, or `--full`).
@@ -474,6 +563,14 @@ impl Audience {
         }
         if self.full {
             out.push((FULL_HEADER, "1".to_string()));
+        }
+        if let Some(p) = &self.place {
+            if let Some(c) = &p.cwd {
+                out.push((CHAT_CWD_HEADER, header_encode(c)));
+            }
+            if let Some(h) = &p.hint {
+                out.push((CHAT_PROJECT_HEADER, header_encode(h)));
+            }
         }
         out
     }

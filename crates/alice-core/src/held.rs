@@ -177,7 +177,10 @@ pub fn context_line(id: &str, kind: &str, held: &Held) -> String {
     if held.is_error() || held.label.is_empty() {
         format!("- [{kind}] · held: {} ({id})\n", held.reason)
     } else {
-        format!("- [{kind}] · held: {} · {} ({id})\n", held.reason, held.label)
+        format!(
+            "- [{kind}] · held: {} · {} ({id})\n",
+            held.reason, held.label
+        )
     }
 }
 
@@ -229,7 +232,12 @@ Open only if the task needs it: get_memory([\"01JEXAMPLE0000000000000002\"])\n\n
             label: "must not show".into(),
             ..Held::default()
         };
-        let b = recall_block("[1] X · fact · p · 2026-01-01 · matched: words", "X", &h, 100);
+        let b = recall_block(
+            "[1] X · fact · p · 2026-01-01 · matched: words",
+            "X",
+            &h,
+            100,
+        );
         assert!(!b.contains("must not show") && !b.contains("label:"), "{b}");
         assert!(!context_line("X", "fact", &h).contains("must not show"));
         assert!(!related_line("X", "fact", &h, "supersedes").contains("must not show"));

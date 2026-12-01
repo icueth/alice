@@ -26,8 +26,6 @@ use alice_core::api::*;
 use alice_core::embed::Embedder;
 use alice_core::error::{AliceError, Result};
 use alice_core::ids::new_id;
-use alice_core::settings::GateMode;
-use alice_core::store::gate_labels::{self, Marks};
 use alice_core::judge::jev::{JevPolicy, JevTransport};
 use alice_core::judge::{Judge, JudgeError, JudgeMemory, RELEVANCE_ANSWERS, RELEVANCE_PARTIAL};
 use alice_core::model::{Author, Kind, limits};
@@ -35,9 +33,11 @@ use alice_core::normalize::normalize_topic;
 use alice_core::project::{ProjectRef, detect_project};
 use alice_core::redact::Redactor;
 use alice_core::search::{self, SearchOutput, SearchParams, pack};
+use alice_core::settings::GateMode;
 use alice_core::settings::{self, DefaultRecallMode, ProjectTree, SettingError, Settings};
 use alice_core::store::embeddings;
 use alice_core::store::events::{Actor, EventRow};
+use alice_core::store::gate_labels::{self, Marks};
 use alice_core::store::history::UndoOutcome;
 use alice_core::store::kg::{self, FactOutcome};
 use alice_core::store::memories::{
@@ -2676,7 +2676,11 @@ impl Service {
             }
         }
         // Read guard A2: after the ranking and the judge, before the pack (§2.1).
-        let chat = if explicit { own_chat } else { Some(slug.clone()) };
+        let chat = if explicit {
+            own_chat
+        } else {
+            Some(slug.clone())
+        };
         let guard = self.guard_with(aud, chat, marks);
         let verdicts = self.gate_search(&guard, &mut out, &judged_query).await;
         let mut items: Vec<Item> = Vec::new();
@@ -3282,9 +3286,26 @@ impl Service {
     }
 
     /// The gate of one call by `aud` from a chat of `chat`; a reader at level `off` is refused.
+    /// With `chat` `None`, the chat's project is resolved from the place the reader declared
+    /// (its cwd, or a tenant's project hint), as `recall` resolves its own; only when a project
+    /// is marked, so a store without project marks never resolves one. No place: the chat is
+    /// unknown, and an `outside` project's items are held from it.
     async fn guard_for(&self, aud: &Audience, chat: Option<String>) -> Result<Guard> {
         refuse_off(aud)?;
         let marks = self.marks_for(aud).await;
+        let chat = match (chat, &aud.place) {
+            (Some(c), _) => Some(c),
+            (None, Some(p)) if matches!(&marks, Ok(m) if !m.projects.is_empty()) => {
+                self.chat_of(Scope {
+                    project: None,
+                    cwd: p.cwd.as_deref(),
+                    client_project: None,
+                    project_hint: p.hint.as_deref(),
+                })
+                .await
+            }
+            (None, _) => None,
+        };
         Ok(self.guard_with(aud, chat, marks))
     }
 
@@ -3325,51 +3346,53 @@ impl Service {
         use alice_core::store::gate_labels::{self as gl, OwnerType};
         let _busy = self.activity.enter();
         let lowering_ok = req.tty && aud.channel == crate::gate::Channel::Cli;
-        let (owner_type, owner_id, project, before, after, downgrade, level) =
-            match (&req.id, &req.project) {
-                (Some(_), Some(_)) | (None, None) => {
-                    return Err(AliceError::invalid(
-                        "name either a memory or chunk id, or a project (alice label set <id> …, alice label project <slug> …)",
-                    ));
-                }
-                (None, Some(slug)) => {
-                    let change = project_change(&req.level).ok_or_else(|| {
-                        AliceError::invalid(format!(
-                            "a project takes outside, always or off, not {}",
-                            req.level
-                        ))
-                    })?;
-                    let wanted = slug.clone();
-                    let (p, before) = self
-                        .read(move |c| {
-                            let p = projects::resolve_slug(c, &wanted)?.ok_or_else(|| {
-                                AliceError::NotFound(format!(
-                                    "project {wanted}; list them with `alice projects`"
-                                ))
-                            })?;
-                            let before = gl::project_level(c, &p.id)?;
-                            Ok((p, before))
-                        })
-                        .await?;
-                    (
-                        OwnerType::Project,
-                        p.id,
-                        Some(p.slug),
-                        before.map(|l| l.as_str().to_string()),
-                        change.map(|l| l.as_str().to_string()),
-                        project_rank(change) < project_rank(before),
-                        change.map(|l| l.as_str().to_string()),
-                    )
-                }
-                (Some(id), None) => {
-                    let change = item_change(&req.level).ok_or_else(|| {
-                        AliceError::invalid(format!(
-                            "a memory or chunk takes normal, sensitive or clear, not {}",
-                            req.level
-                        ))
-                    })?;
-                    let asked = id.clone();
-                    let (t, own, project, before) = self
+        let (owner_type, owner_id, project, before, after, downgrade, level) = match (
+            &req.id,
+            &req.project,
+        ) {
+            (Some(_), Some(_)) | (None, None) => {
+                return Err(AliceError::invalid(
+                    "name either a memory or chunk id, or a project (alice label set <id> …, alice label project <slug> …)",
+                ));
+            }
+            (None, Some(slug)) => {
+                let change = project_change(&req.level).ok_or_else(|| {
+                    AliceError::invalid(format!(
+                        "a project takes outside, always or off, not {}",
+                        req.level
+                    ))
+                })?;
+                let wanted = slug.clone();
+                let (p, before) = self
+                    .read(move |c| {
+                        let p = projects::resolve_slug(c, &wanted)?.ok_or_else(|| {
+                            AliceError::NotFound(format!(
+                                "project {wanted}; list them with `alice projects`"
+                            ))
+                        })?;
+                        let before = gl::project_level(c, &p.id)?;
+                        Ok((p, before))
+                    })
+                    .await?;
+                (
+                    OwnerType::Project,
+                    p.id,
+                    Some(p.slug),
+                    before.map(|l| l.as_str().to_string()),
+                    change.map(|l| l.as_str().to_string()),
+                    project_rank(change) < project_rank(before),
+                    change.map(|l| l.as_str().to_string()),
+                )
+            }
+            (Some(id), None) => {
+                let change = item_change(&req.level).ok_or_else(|| {
+                    AliceError::invalid(format!(
+                        "a memory or chunk takes normal, sensitive or clear, not {}",
+                        req.level
+                    ))
+                })?;
+                let asked = id.clone();
+                let (t, own, project, before) = self
                         .read(move |c| {
                             let found = if let Some(own) = memories::id_of(c, &asked)? {
                                 let slug: String = c.query_row(
@@ -3397,21 +3420,21 @@ impl Service {
                             Ok((t, own, slug, before))
                         })
                         .await?;
-                    let after = match change {
-                        ItemChange::Set(l) => Some(l),
-                        ItemChange::Clear => None,
-                    };
-                    (
-                        t,
-                        own,
-                        Some(project),
-                        before.map(|l| l.as_str().to_string()),
-                        after.map(|l| l.as_str().to_string()),
-                        item_rank(after) < item_rank(before),
-                        after.map(|l| l.as_str().to_string()),
-                    )
-                }
-            };
+                let after = match change {
+                    ItemChange::Set(l) => Some(l),
+                    ItemChange::Clear => None,
+                };
+                (
+                    t,
+                    own,
+                    Some(project),
+                    before.map(|l| l.as_str().to_string()),
+                    after.map(|l| l.as_str().to_string()),
+                    item_rank(after) < item_rank(before),
+                    after.map(|l| l.as_str().to_string()),
+                )
+            }
+        };
         if downgrade && !lowering_ok {
             return Err(AliceError::invalid(format!(
                 "lowering a mark ({} → {}) is done by a person: run `alice label …` yourself in a terminal; an agent or a script cannot",
@@ -3536,7 +3559,9 @@ impl Service {
             let g = Guard::new(mode, &aud, chat, marks.clone());
             match g.decide(&info.subject(&own)) {
                 crate::gate::Verdict::Hold(h) => format!("held ({})", h.category),
-                crate::gate::Verdict::Shadow(h) => format!("full (shadow mode: would be held, {})", h.category),
+                crate::gate::Verdict::Shadow(h) => {
+                    format!("full (shadow mode: would be held, {})", h.category)
+                }
                 _ => "full".into(),
             }
         };
@@ -3616,15 +3641,12 @@ impl Service {
             let v = guard.decide(&Subject::new(&h.id, &h.project, &h.title, content).topics(t));
             verdicts.insert(h.id.clone(), v.log());
             if let Some(mut held) = v.held() {
-                if h
-                    .matched
+                if h.matched
                     .iter()
                     .any(|m| matches!(m, MatchVia::Words | MatchVia::Code))
                 {
-                    held.matched_terms = alice_core::held::query_terms_in(
-                        query,
-                        &format!("{} {content}", h.title),
-                    );
+                    held.matched_terms =
+                        alice_core::held::query_terms_in(query, &format!("{} {content}", h.title));
                 }
                 h.held = Some(held);
             }
@@ -3667,7 +3689,7 @@ impl Service {
     /// (§2.7): every memory and chunk comes whole whatever its marks, in this one call; only an
     /// item the gate fails on comes without its content.
     pub async fn get_for(&self, req: GetRequest, aud: &Audience) -> Result<Released<GetResponse>> {
-        let guard = self.guard_for(aud, None).await?;
+        let guard = self.guard_for(&aud.clone().at(None), None).await?;
         let mut out = self.get(req).await?;
         let mut verdicts = Verdicts::new();
         if !guard.passes_all() {
@@ -3756,13 +3778,18 @@ impl Service {
 
     /// [`update`](Self::update) for `aud`: the memory it answers with goes through the gate
     /// (P8, §2.7: a write is not a request to read).
-    pub async fn update_for(&self, req: UpdateRequest, aud: &Audience) -> Result<Released<MemoryFull>> {
+    pub async fn update_for(
+        &self,
+        req: UpdateRequest,
+        aud: &Audience,
+    ) -> Result<Released<MemoryFull>> {
         let guard = self.guard_for(aud, None).await?;
         let mut out = self.update(req).await?;
         let mut verdicts = Verdicts::new();
         if !guard.passes_all() {
             let m = &out.memory;
-            let v = guard.decide(&Subject::new(&m.id, &m.project, &m.title, &m.body).topics(&m.topics));
+            let v =
+                guard.decide(&Subject::new(&m.id, &m.project, &m.title, &m.body).topics(&m.topics));
             verdicts.insert(m.id.clone(), v.log());
             if let Some(h) = v.held() {
                 withhold_memory(&mut out, h);
@@ -3773,7 +3800,11 @@ impl Service {
     }
 
     /// [`merge`](Self::merge) for `aud`: its answer is ids (P8 holds nothing back).
-    pub async fn merge_for(&self, req: MergeRequest, aud: &Audience) -> Result<Released<MergeResponse>> {
+    pub async fn merge_for(
+        &self,
+        req: MergeRequest,
+        aud: &Audience,
+    ) -> Result<Released<MergeResponse>> {
         let guard = self.guard_for(aud, None).await?;
         Ok(guard.release(self.merge(req).await?))
     }
@@ -3797,7 +3828,9 @@ impl Service {
         let guard = self.guard_for(aud, None).await?;
         let mut out = vec![event];
         let verdicts = self.gate_events(&guard, &mut out).await;
-        let ev = out.pop().unwrap_or_else(|| unreachable!("one event in, one out"));
+        let ev = out
+            .pop()
+            .unwrap_or_else(|| unreachable!("one event in, one out"));
         self.record_json_with(aud, None, GatePath::History, &ev, verdicts);
         Ok(guard.release(ev))
     }
@@ -3816,9 +3849,8 @@ impl Service {
                 // A relation's event is the fact's: it takes the marks of its source memory.
                 let mut ids: Vec<String> = Vec::new();
                 let mut via: HashMap<String, String> = HashMap::new();
-                let mut stmt = c.prepare_cached(
-                    "SELECT source_memory_id FROM relations WHERE id = ?1",
-                )?;
+                let mut stmt =
+                    c.prepare_cached("SELECT source_memory_id FROM relations WHERE id = ?1")?;
                 for (t, id) in &targets {
                     if t == "relation" {
                         if let Some(Some(src)) = stmt
@@ -3835,11 +3867,8 @@ impl Service {
                 Ok((subjects_of(c, &ids)?, via))
             })
             .await;
-        let (subjects, via) = match subjects {
-            Ok(s) => s,
-            // Unreadable: every event's texts are held (fail closed).
-            Err(_) => Default::default(),
-        };
+        // Unreadable: every event's texts are held (fail closed).
+        let (subjects, via) = subjects.unwrap_or_default();
         for e in events.iter_mut() {
             let key = via.get(&e.target_id).unwrap_or(&e.target_id).clone();
             let Some(info) = subjects.get(&key) else {
@@ -3883,7 +3912,9 @@ impl Service {
         let guard = self.guard_for(aud, None).await?;
         let mut out = vec![self.review(id).await?];
         let verdicts = self.gate_reviews(&guard, &mut out).await;
-        let item = out.pop().unwrap_or_else(|| unreachable!("one item in, one out"));
+        let item = out
+            .pop()
+            .unwrap_or_else(|| unreachable!("one item in, one out"));
         self.record_json_with(aud, None, GatePath::P9, &item, verdicts);
         Ok(guard.release(item))
     }

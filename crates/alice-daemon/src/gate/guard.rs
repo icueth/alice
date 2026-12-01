@@ -291,7 +291,10 @@ impl Guard {
                 Verdict::Hold(minimal(s))
             }
             Err(_) => {
-                tracing::error!(id = s.id, "the read gate panicked deciding an item; it is held");
+                tracing::error!(
+                    id = s.id,
+                    "the read gate panicked deciding an item; it is held"
+                );
                 Verdict::Hold(minimal(s))
             }
         }
@@ -320,7 +323,10 @@ impl Guard {
         if self.faults(s) {
             panic!("injected gate fault");
         }
-        let marks = i.marks.as_ref().map_err(|e| format!("marks unreadable: {e}"))?;
+        let marks = i
+            .marks
+            .as_ref()
+            .map_err(|e| format!("marks unreadable: {e}"))?;
         let own = marks.items.get(s.id);
         let by_mark: Option<&'static str> = match own.map(|m| m.level) {
             Some(ItemLevel::Sensitive) => Some(category::PERSON),
@@ -443,7 +449,12 @@ mod tests {
     }
 
     fn guard(mode: GateMode, chat: Option<&str>) -> Guard {
-        Guard::new(mode, &Audience::new(Channel::Mcp), chat.map(String::from), Ok(marks()))
+        Guard::new(
+            mode,
+            &Audience::new(Channel::Mcp),
+            chat.map(String::from),
+            Ok(marks()),
+        )
     }
 
     fn s<'a>(id: &'a str, project: &'a str) -> Subject<'a> {
@@ -457,10 +468,23 @@ mod tests {
     #[test]
     fn marks_decide_top_down() {
         let g = guard(GateMode::Enforce, Some("app"));
-        assert_eq!(held_cat(g.decide(&s("X", "app"))), None, "no mark: released");
-        assert_eq!(held_cat(g.decide(&s("P1", "app"))).as_deref(), Some("person"));
-        assert_eq!(g.decide(&s("P1", "app")).held().unwrap().label, "bank runbook");
-        assert_eq!(held_cat(g.decide(&s("X", "bank"))).as_deref(), Some("project-outside"));
+        assert_eq!(
+            held_cat(g.decide(&s("X", "app"))),
+            None,
+            "no mark: released"
+        );
+        assert_eq!(
+            held_cat(g.decide(&s("P1", "app"))).as_deref(),
+            Some("person")
+        );
+        assert_eq!(
+            g.decide(&s("P1", "app")).held().unwrap().label,
+            "bank runbook"
+        );
+        assert_eq!(
+            held_cat(g.decide(&s("X", "bank"))).as_deref(),
+            Some("project-outside")
+        );
         assert_eq!(g.decide(&s("X", "bank")).held().unwrap().label, "the title");
         // A person's `normal` beats the project.
         assert_eq!(held_cat(g.decide(&s("N1", "bank"))), None);
@@ -472,8 +496,18 @@ mod tests {
         assert_eq!(h.category, "project-always");
         assert!(!h.label.contains("the title"), "{}", h.label);
         // A chat in global, or of no known project, is another project.
-        assert!(guard(GateMode::Enforce, Some("global")).decide(&s("X", "bank")).held().is_some());
-        assert!(guard(GateMode::Enforce, None).decide(&s("X", "bank")).held().is_some());
+        assert!(
+            guard(GateMode::Enforce, Some("global"))
+                .decide(&s("X", "bank"))
+                .held()
+                .is_some()
+        );
+        assert!(
+            guard(GateMode::Enforce, None)
+                .decide(&s("X", "bank"))
+                .held()
+                .is_some()
+        );
     }
 
     #[test]
@@ -481,7 +515,10 @@ mod tests {
         let v = guard(GateMode::Shadow, Some("app")).decide(&s("P1", "app"));
         assert!(matches!(v, Verdict::Shadow(_)));
         assert_eq!(v.log().0, Outcome::Held);
-        assert_eq!(guard(GateMode::Off, Some("app")).decide(&s("P1", "app")), Verdict::Release);
+        assert_eq!(
+            guard(GateMode::Off, Some("app")).decide(&s("P1", "app")),
+            Verdict::Release
+        );
         let g = Guard::new(GateMode::Enforce, &Audience::internal(), None, Ok(marks()));
         assert_eq!(g.decide(&s("P1", "app")), Verdict::Release);
         assert!(g.passes_all());
@@ -494,9 +531,16 @@ mod tests {
         let g = Guard::new(GateMode::Enforce, &a, None, Ok(Marks::default()));
         assert!(!g.passes_all());
         let h = g.decide(&s("X", "app")).held().unwrap();
-        assert_eq!((h.reason.as_str(), h.label.as_str()), ("titles", "the title"));
+        assert_eq!(
+            (h.reason.as_str(), h.label.as_str()),
+            ("titles", "the title")
+        );
         a.level = Level::Off;
-        assert!(Guard::new(GateMode::Enforce, &a, None, Ok(Marks::default())).check().is_err());
+        assert!(
+            Guard::new(GateMode::Enforce, &a, None, Ok(Marks::default()))
+                .check()
+                .is_err()
+        );
         // `full` counts on the CLI only.
         let mut cli = Audience::new(Channel::Cli);
         cli.full = true;
@@ -513,7 +557,11 @@ mod tests {
         let g = guard(GateMode::Enforce, Some("app")).with_fault(Some("X".into()));
         let h = g.decide(&s("X", "app")).held().unwrap();
         assert_eq!((h.reason.as_str(), h.label.as_str()), ("gate-error", ""));
-        assert_eq!(g.decide(&s("Y", "app")), Verdict::Release, "others unaffected");
+        assert_eq!(
+            g.decide(&s("Y", "app")),
+            Verdict::Release,
+            "others unaffected"
+        );
         assert!(g.decide_explicit(&s("X", "app")).held().is_some());
         assert_eq!(g.decide_explicit(&s("P1", "app")), Verdict::Release);
         let broken = Guard::new(
@@ -523,6 +571,9 @@ mod tests {
             Err("no table".into()),
         );
         assert!(!broken.passes_all());
-        assert_eq!(broken.decide(&s("Y", "app")).held().unwrap().reason, "gate-error");
+        assert_eq!(
+            broken.decide(&s("Y", "app")).held().unwrap().reason,
+            "gate-error"
+        );
     }
 }

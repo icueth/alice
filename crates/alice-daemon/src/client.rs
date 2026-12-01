@@ -605,7 +605,10 @@ impl DaemonClient {
             .await
             .map(released)
     }
-    pub async fn context(&self, r: &ContextRequest) -> Result<crate::gate::Released<ContextResponse>> {
+    pub async fn context(
+        &self,
+        r: &ContextRequest,
+    ) -> Result<crate::gate::Released<ContextResponse>> {
         self.call("/api/v1/context", r, Duration::from_secs(3))
             .await
             .map(released)
@@ -1197,6 +1200,11 @@ pub async fn ingest_or_spool(
     })
 }
 
+/// An answer of the daemon's read API: the daemon's gate released it (read guard A2).
+fn released<T>(t: T) -> crate::gate::Released<T> {
+    crate::gate::released_by_daemon(t)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1519,7 +1527,13 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(found.text.clone().unwrap().contains("the client round trip works"));
+        assert!(
+            found
+                .text
+                .clone()
+                .unwrap()
+                .contains("the client round trip works")
+        );
         let ctx = c
             .context(&ContextRequest {
                 project: Some("clientproj".into()),
@@ -2267,9 +2281,4 @@ mod tests {
             libc::kill(pid, libc::SIGTERM);
         }
     }
-}
-
-/// An answer of the daemon's read API: the daemon's gate released it (read guard A2).
-fn released<T>(t: T) -> crate::gate::Released<T> {
-    crate::gate::released_by_daemon(t)
 }

@@ -2284,7 +2284,9 @@ fn apply(
                     let l = match l {
                         None => None,
                         Some(l) => Some(gl::ProjectLevel::parse(&l).ok_or_else(|| {
-                            AliceError::invalid(format!("a project takes outside, always or off, not {l}"))
+                            AliceError::invalid(format!(
+                                "a project takes outside, always or off, not {l}"
+                            ))
                         })?),
                     };
                     gl::set_project(conn, &owner_id, l, &now)?;
@@ -2294,9 +2296,15 @@ fn apply(
                 }
                 (t, Some(l)) => {
                     let l = gl::ItemLevel::parse(&l).ok_or_else(|| {
-                        AliceError::invalid(format!("a memory or chunk takes normal or sensitive, not {l}"))
+                        AliceError::invalid(format!(
+                            "a memory or chunk takes normal or sensitive, not {l}"
+                        ))
                     })?;
-                    let table = if t == gl::OwnerType::Chunk { "chunks" } else { "memories" };
+                    let table = if t == gl::OwnerType::Chunk {
+                        "chunks"
+                    } else {
+                        "memories"
+                    };
                     let hash: Option<String> = conn
                         .query_row(
                             &format!("SELECT content_hash FROM {table} WHERE id = ?1"),
@@ -2304,7 +2312,15 @@ fn apply(
                             |r| r.get(0),
                         )
                         .optional()?;
-                    gl::set_item(conn, t, &owner_id, l, label.as_deref(), hash.as_deref(), &now)?;
+                    gl::set_item(
+                        conn,
+                        t,
+                        &owner_id,
+                        l,
+                        label.as_deref(),
+                        hash.as_deref(),
+                        &now,
+                    )?;
                 }
             }
             WriteOutcome::Done

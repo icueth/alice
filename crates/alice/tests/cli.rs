@@ -4885,9 +4885,18 @@ fn the_cli_without_a_terminal_holds_marked_items() {
     let saved = |o: Output| -> String {
         assert!(o.status.success(), "{}", stderr(&o));
         let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-        v["id"].as_str().unwrap_or_else(|| panic!("{v}")).to_string()
+        v["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{v}"))
+            .to_string()
     };
-    let normal = saved(e.run(&["--json", "remember", "--importance", "5", "zebrafish normal note of work"]));
+    let normal = saved(e.run(&[
+        "--json",
+        "remember",
+        "--importance",
+        "5",
+        "zebrafish normal note of work",
+    ]));
     let person = saved(e.run(&[
         "--json",
         "remember",
@@ -4908,8 +4917,21 @@ fn the_cli_without_a_terminal_holds_marked_items() {
         .unwrap(),
     );
     eventually(|| e.recall_count("zebrafish") >= 3, "the memories");
-    assert!(e.ok(&["label", "project", "bank", "outside"]).contains("project bank: none → outside"));
-    assert!(e.ok(&["label", "set", &person, "sensitive", "--label", "person notes"]).contains("→ sensitive"));
+    assert!(
+        e.ok(&["label", "project", "bank", "outside"])
+            .contains("project bank: none → outside")
+    );
+    assert!(
+        e.ok(&[
+            "label",
+            "set",
+            &person,
+            "sensitive",
+            "--label",
+            "person notes"
+        ])
+        .contains("→ sensitive")
+    );
     // A change of the bank memory: history holds its texts.
     e.ok(&["update", &bank, "--action", "edit", "--importance", "4"]);
 
@@ -4924,28 +4946,59 @@ fn the_cli_without_a_terminal_holds_marked_items() {
     let mut covered = std::collections::BTreeSet::new();
     let mut check = |cmd: &str, args: &[&str], may: &[&str]| {
         let o = e.run(args);
-        let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        let out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
         for c in [BANK, PERSON] {
-            assert_eq!(out.contains(c), may.contains(&c), "alice {args:?}: {c}\n{out}");
+            assert_eq!(
+                out.contains(c),
+                may.contains(&c),
+                "alice {args:?}: {c}\n{out}"
+            );
         }
         covered.insert(cmd.to_string());
         out
     };
     let r = check("recall", &["recall", "zebrafish"], &[]);
-    assert!(r.contains("zebrafish normal note of work") && r.contains("· held: sensitive"), "{r}");
+    assert!(
+        r.contains("zebrafish normal note of work") && r.contains("· held: sensitive"),
+        "{r}"
+    );
     check("recall", &["--json", "recall", "zebrafish"], &[]);
     check("context", &["context", "--project", "bank"], &[]);
     let c = check("context", &["context"], &[]);
-    assert!(c.contains(&format!("· held: sensitive · person notes ({person})")), "{c}");
+    assert!(
+        c.contains(&format!("· held: sensitive · person notes ({person})")),
+        "{c}"
+    );
     check("get", &["get", &bank, &person], &[BANK, PERSON]);
     check("facts", &["facts", "zebrafish"], &[]);
-    check("update", &["--json", "update", &bank, "--action", "edit", "--importance", "3"], &[]);
+    check(
+        "update",
+        &[
+            "--json",
+            "update",
+            &bank,
+            "--action",
+            "edit",
+            "--importance",
+            "3",
+        ],
+        &[],
+    );
     check("history", &["history"], &[]);
     check("history", &["--json", "history"], &[]);
     check("review", &["review"], &[]);
     check("stats", &["stats"], &[]);
     check("projects", &["projects"], &[]);
-    let o = hook(&e, &["session-start", "--agent", "claude-code"], &input, &[]);
+    let o = hook(
+        &e,
+        &["session-start", "--agent", "claude-code"],
+        &input,
+        &[],
+    );
     let out = String::from_utf8_lossy(&o.stdout).into_owned();
     assert!(!out.contains(PERSON) && out.contains(&person), "{out}");
     covered.insert("hook".to_string());
@@ -4963,13 +5016,24 @@ fn the_cli_without_a_terminal_holds_marked_items() {
     assert!(log.contains("\"outcome\": \"held\""), "{log}");
     // Lowering a mark needs a terminal.
     let o = e.run(&["label", "project", "bank", "off"]);
-    assert!(!o.status.success() && stderr(&o).contains("terminal"), "{}", stderr(&o));
+    assert!(
+        !o.status.success() && stderr(&o).contains("terminal"),
+        "{}",
+        stderr(&o)
+    );
     let o = e.run(&["label", "clear", &person]);
     assert!(!o.status.success(), "{}", stderr(&o));
     let list = e.ok(&["label", "list"]);
-    assert!(list.contains("project bank: outside") && list.contains(&format!("memory {person}: sensitive")), "{list}");
+    assert!(
+        list.contains("project bank: outside")
+            && list.contains(&format!("memory {person}: sensitive")),
+        "{list}"
+    );
     let why = e.ok(&["gate", "why", &bank]);
-    assert!(why.contains("outside") && why.contains("a chat of bank: full"), "{why}");
+    assert!(
+        why.contains("outside") && why.contains("a chat of bank: full"),
+        "{why}"
+    );
     assert!(!why.contains(BANK));
     let _ = normal;
 }
