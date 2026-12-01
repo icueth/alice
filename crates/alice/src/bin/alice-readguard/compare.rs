@@ -1995,11 +1995,7 @@ mod tests {
         assert_ne!(before.queries[qi].fast.text, after.queries[qi].fast.text);
         let rows = compare(&c, &before, &after, &Options::default()).unwrap();
         let f = failing(&rows);
-        assert!(
-            !f.contains(&"a2") && !f.contains(&"c2"),
-            "{}",
-            render(&rows)
-        );
+        assert!(!f.contains(&"a2") && !f.contains(&"c2"), "{}", render(&rows));
     }
 
     #[test]
