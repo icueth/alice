@@ -256,6 +256,31 @@ pub fn blocks(text: &str) -> (BTreeMap<String, String>, String) {
     (out, rest)
 }
 
+/// The results of a recall text as an [`Answer`] to read with [`items`]: ids from its
+/// `[n] <id> · <kind> · …` headers in order, tier `raw` where the kind is `raw`, and as title
+/// the block's next line (a raw block names its source there). The text packs results by its
+/// own budget, so it can hold more of them than the JSON answer does (§4.2 a2).
+pub fn text_answer(text: &str) -> Answer {
+    let mut a = Answer::default();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some(id) = block_id(line) else {
+            continue;
+        };
+        let kind = line
+            .split(" \u{b7} ")
+            .nth(1)
+            .unwrap_or_default();
+        a.ids.push(id.to_string());
+        a.tiers
+            .push(if kind == "raw" { "raw" } else { "knowledge" }.to_string());
+        let next = lines.peek().filter(|l| block_id(l).is_none());
+        a.titles.push(next.map(|l| l.to_string()).unwrap_or_default());
+    }
+    a.text = text.to_string();
+    a
+}
+
 fn block_id(line: &str) -> Option<&str> {
     let r = line.strip_prefix('[')?;
     let (n, r) = r.split_once("] ")?;
@@ -277,6 +302,15 @@ mod tests {
         assert_eq!(b["A1"], "[1] A1 \u{b7} note \u{b7} p\ntitle\nbody\n\n");
         assert_eq!(b["B2"], "[2] B2 \u{b7} raw \u{b7} p\nx\n\n");
         assert_eq!(rest, "2 results:\nrelated:\n- C (note) t [entity:api]\n");
+    }
+
+    #[test]
+    fn text_answer_reads_the_text_headers() {
+        let t = "3 results:\n[1] A1 \u{b7} note \u{b7} p\ntitle\nbody\n\n[2] B2 \u{b7} raw \u{b7} p\nraw \u{b7} SRC9\nx\n\n[3] C3 \u{b7} warning \u{b7} p \u{b7} held: sensitive\nlabel: t\n\nrelated:\n- D (note) t [entity:api]\n";
+        let a = text_answer(t);
+        assert_eq!(a.ids, ["A1", "B2", "C3"]);
+        assert_eq!(a.tiers, ["knowledge", "raw", "knowledge"]);
+        assert_eq!(a.titles[1], "raw \u{b7} SRC9");
     }
 
     #[test]
