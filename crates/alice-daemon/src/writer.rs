@@ -2303,7 +2303,7 @@ fn apply(
                         None => None,
                         Some(l) => Some(gl::ProjectLevel::parse(&l).ok_or_else(|| {
                             AliceError::invalid(format!(
-                                "a project takes outside, always or off, not {l}"
+                                "a project takes outside, outside --hide-titles, always or off, not {l}"
                             ))
                         })?),
                     };
@@ -3338,6 +3338,29 @@ mod tests {
         assert!(project(Some("outside"), false).is_err());
         assert!(project(None, false).is_err());
         project(None, true).unwrap();
+        // Hidden titles (T-15): a change that read plain `outside` writes `outside` after
+        // another raised it to hidden titles: showing titles again lowers, and is refused.
+        project(Some("outside-hide-titles"), false).unwrap();
+        let e = project(Some("outside"), false).unwrap_err().to_string();
+        assert!(
+            e.contains("lowering a mark (outside (titles hidden) → outside)"),
+            "{e}"
+        );
+        let level: String = f.read(
+            "SELECT level FROM gate_labels WHERE owner_id = ?1",
+            [&global],
+        );
+        assert_eq!(level, "outside-hide-titles");
+        match project(Some("outside"), true).unwrap() {
+            WriteOutcome::Marked { before, downgrade } => assert_eq!(
+                (before.as_deref(), downgrade),
+                (Some("outside-hide-titles"), true)
+            ),
+            o => panic!("{o:?}"),
+        }
+        project(Some("outside-hide-titles"), false).unwrap();
+        project(Some("always"), false).unwrap();
+        assert!(project(Some("outside-hide-titles"), false).is_err());
     }
 
     /// Final re-review 2, I-1: the rules the writer scrubs a project's event snapshots with,

@@ -55,14 +55,26 @@ pub struct Held {
     #[serde(default)]
     pub matched_terms: Vec<String>,
     /// The label text: the person's label, else the title (not for an `always` project), else
-    /// the category and topics. Empty for a gate error. In JSON it is the item's title.
+    /// the category and topics. Empty for a gate error and for a project marked `outside
+    /// --hide-titles`. In JSON it is the item's title.
     #[serde(skip)]
     pub label: String,
+    /// Nothing of the item's own words besides its id: no title and no topics (a project marked
+    /// `outside --hide-titles`, or a gate error). A renderer that would show the item's topics
+    /// (a JSON memory's `topics`, a diary entry's `topic`) leaves them out.
+    #[serde(skip)]
+    pub bare: bool,
 }
 
 impl Held {
     pub fn is_error(&self) -> bool {
         self.reason == reason::GATE_ERROR
+    }
+
+    /// Whether the item's topics stay out of the answer too: a gate error, an `always`
+    /// project's label (its topics are in the label already) or a bare label.
+    pub fn hides_topics(&self) -> bool {
+        self.bare || self.is_error() || self.category == category::PROJECT_ALWAYS
     }
 
     /// `query terms found: "a", "b"`, or `none`.
@@ -237,6 +249,7 @@ mod tests {
             full_tokens: 320,
             matched_terms: vec!["ลูกค้า".into(), "อีเมล".into()],
             label: label.into(),
+            bare: false,
         }
     }
 

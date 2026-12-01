@@ -4875,6 +4875,88 @@ fn alice_hooks_cli_round_trip() {
 /// through the daemon (`gate::CLI_COMMANDS`, `alice hook` included), run without a terminal as an
 /// agent's shell runs it, gives no canary except `alice get <id>` (a request by id); `--full`
 /// gives it whole (and is logged); lowering a mark without a terminal is refused.
+/// `alice label project <slug> outside --hide-titles` (T-15): its labels in another project's
+/// chat show no title and no topic; `label list` and `gate why` say `outside (titles hidden)`;
+/// showing titles again without a terminal is refused; its own chat gets it whole.
+#[test]
+fn hide_titles_from_the_cli() {
+    const TITLE: &str = "CANARYKBIZTITLE";
+    const TOPIC: &str = "canarykbiztopic";
+    let e = Env::new();
+    let kbiz_dir = e.work.parent().unwrap().join("kbiz");
+    std::fs::create_dir_all(&kbiz_dir).unwrap();
+    let o = e
+        .cmd(&[
+            "--json",
+            "remember",
+            "--importance",
+            "5",
+            "--title",
+            &format!("zebrafish K BIZ {TITLE} Credential Extraction"),
+            "--topic",
+            TOPIC,
+            "zebrafish kbiz extraction steps",
+        ])
+        .current_dir(&kbiz_dir)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let id = v["id"].as_str().unwrap().to_string();
+    eventually(|| e.recall_count("zebrafish") >= 1, "the memory");
+    let o = e.run(&["label", "project", "kbiz", "always", "--hide-titles"]);
+    assert!(
+        !o.status.success() && stderr(&o).contains("--hide-titles goes with outside"),
+        "{}",
+        stderr(&o)
+    );
+    let set = e.ok(&["label", "project", "kbiz", "outside", "--hide-titles"]);
+    assert!(
+        set.contains("project kbiz: none → outside (titles hidden)"),
+        "{set}"
+    );
+    for args in [
+        &["recall", "zebrafish"][..],
+        &["--json", "recall", "zebrafish"][..],
+        &["context", "--project", "kbiz"][..],
+    ] {
+        let out = e.ok(args);
+        assert!(
+            !out.contains(TITLE) && !out.contains(TOPIC),
+            "alice {args:?}\n{out}"
+        );
+    }
+    let r = e.ok(&["recall", "zebrafish"]);
+    assert!(r.contains(&id) && r.contains("· held: sensitive"), "{r}");
+    let own = e
+        .cmd(&["recall", "zebrafish"])
+        .current_dir(&kbiz_dir)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&own.stdout).contains(TITLE));
+    let list = e.ok(&["label", "list"]);
+    assert!(
+        list.contains("project kbiz: outside (titles hidden)"),
+        "{list}"
+    );
+    let why = e.ok(&["gate", "why", &id]);
+    assert!(
+        why.contains("project mark: outside (titles hidden)")
+            && why.contains("a chat of kbiz: full"),
+        "{why}"
+    );
+    // Showing titles again is a lowering: not without a terminal.
+    for level in ["outside", "off"] {
+        let o = e.run(&["label", "project", "kbiz", level]);
+        assert!(
+            !o.status.success() && stderr(&o).contains("terminal"),
+            "{}",
+            stderr(&o)
+        );
+    }
+    assert!(e.ok(&["label", "list"]).contains("outside (titles hidden)"));
+}
+
 #[test]
 fn the_cli_without_a_terminal_holds_marked_items() {
     const BANK: &str = "CANARYBANKCLI";

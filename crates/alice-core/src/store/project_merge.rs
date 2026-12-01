@@ -1060,6 +1060,39 @@ mod tests {
         assert!(!back.contains_key("project-alice"), "{back:?}");
     }
 
+    /// Hidden titles are stricter than `outside` and looser than `always` (T-15): a merge carries
+    /// them over `outside`, `always` over them, and undo puts the target's own mark back.
+    #[test]
+    fn a_merge_carries_hidden_titles_as_the_stricter_mark() {
+        use crate::store::gate_labels::{self as gl, ProjectLevel};
+        let (mut t, a, b) = two_projects();
+        let slugs = |t: &T| gl::load(&t.c).unwrap().projects;
+        gl::set_project(&t.c, &a.id, Some(ProjectLevel::OutsideHidden), "t").unwrap();
+        gl::set_project(&t.c, &b.id, Some(ProjectLevel::Outside), "t").unwrap();
+        let (done, event) = t.merge("alice", "project-alice");
+        let carried = serde_json::from_value::<MergeBefore>(done.before.clone()).unwrap();
+        assert_eq!(
+            carried.gate_mark,
+            Some(GateMarkCarried {
+                level: gl::OUTSIDE_HIDDEN.into(),
+                before: Some("outside".into())
+            })
+        );
+        assert_eq!(
+            slugs(&t).get("project-alice"),
+            Some(&ProjectLevel::OutsideHidden)
+        );
+        t.undo(&event, false).unwrap();
+        let back = slugs(&t);
+        assert_eq!(back.get("project-alice"), Some(&ProjectLevel::Outside));
+        assert_eq!(back.get("alice"), Some(&ProjectLevel::OutsideHidden));
+        // Into an `always` project: it stays `always`.
+        gl::set_project(&t.c, &b.id, Some(ProjectLevel::Always), "t").unwrap();
+        let (done, _) = t.merge("alice", "project-alice");
+        assert!(done.before.get("gate_mark").is_none(), "{}", done.before);
+        assert_eq!(slugs(&t).get("project-alice"), Some(&ProjectLevel::Always));
+    }
+
     fn cell(t: &T, id: &str, col: &str) -> String {
         t.c.query_row(
             &format!("SELECT CAST({col} AS TEXT) FROM memories WHERE id = ?1"),

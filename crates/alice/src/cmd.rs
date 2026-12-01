@@ -227,7 +227,14 @@ pub enum LabelCmd {
     Clear { id: String },
     /// Mark a whole project: `outside` (held from chats of other projects), `always` (held from
     /// every chat, its own too, without titles) or `off`.
-    Project { slug: String, level: String },
+    Project {
+        slug: String,
+        level: String,
+        /// With `outside`: its labels in other projects' chats show no title and no topics.
+        /// Showing titles again later is a lowering (a person on a terminal).
+        #[arg(long)]
+        hide_titles: bool,
+    },
     /// Every mark.
     List,
 }
@@ -1436,6 +1443,9 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
                 if let Some(l) = &r.label {
                     t.push_str(&format!("label: {l}\n"));
                 }
+                if let Some(m) = &r.project_mark {
+                    t.push_str(&format!("project mark: {m}\n"));
+                }
                 t
             })
         }
@@ -1481,9 +1491,14 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
                     tty,
                     ..Default::default()
                 },
-                LabelCmd::Project { slug, level } => LabelRequest {
+                LabelCmd::Project {
+                    slug,
+                    level,
+                    hide_titles,
+                } => LabelRequest {
                     project: Some(slug),
                     level,
+                    hide_titles,
                     tty,
                     ..Default::default()
                 },

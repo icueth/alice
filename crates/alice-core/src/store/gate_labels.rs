@@ -75,14 +75,35 @@ impl ItemLevel {
 pub enum ProjectLevel {
     /// Held when a chat of another project reads it (a chat in `global` counts as another).
     Outside,
+    /// `outside --hide-titles`: held as `outside`, and its labels show no title and no topics
+    /// (in any chat). Stricter than `outside`: going back to `outside` is a lowering.
+    ///
+    /// Stored as its own level value ([`OUTSIDE_HIDDEN`]) so that an A2 build that predates it
+    /// (3aff021) fails to read the marks and holds every item (fail closed), instead of
+    /// reading it as `outside` and showing titles.
+    OutsideHidden,
     /// Held from every chat's general reads, the project's own included.
     Always,
 }
 
+/// The stored level of [`ProjectLevel::OutsideHidden`].
+pub const OUTSIDE_HIDDEN: &str = "outside-hide-titles";
+
 impl ProjectLevel {
+    /// The level as stored in `gate_labels.level` (and accepted back by [`parse`](Self::parse)).
     pub fn as_str(self) -> &'static str {
         match self {
             ProjectLevel::Outside => "outside",
+            ProjectLevel::OutsideHidden => OUTSIDE_HIDDEN,
+            ProjectLevel::Always => "always",
+        }
+    }
+
+    /// The level as people read it (`alice label list`, `alice gate why`, a mark's change).
+    pub fn display(self) -> &'static str {
+        match self {
+            ProjectLevel::Outside => "outside",
+            ProjectLevel::OutsideHidden => "outside (titles hidden)",
             ProjectLevel::Always => "always",
         }
     }
@@ -90,9 +111,15 @@ impl ProjectLevel {
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s.trim() {
             "outside" => ProjectLevel::Outside,
+            OUTSIDE_HIDDEN => ProjectLevel::OutsideHidden,
             "always" => ProjectLevel::Always,
             _ => return None,
         })
+    }
+
+    /// Whether the project's labels show no title (`always`, `outside --hide-titles`).
+    pub fn hides_titles(self) -> bool {
+        matches!(self, ProjectLevel::OutsideHidden | ProjectLevel::Always)
     }
 }
 
@@ -172,7 +199,7 @@ pub struct LabelRow {
     /// The project's slug for a project mark.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
-    /// `normal`, `sensitive`, `outside` or `always`.
+    /// `normal`, `sensitive`, `outside`, `outside (titles hidden)` or `always`.
     pub level: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -207,6 +234,11 @@ pub fn list(conn: &Connection) -> Result<Vec<LabelRow>> {
         let Some(t) = OwnerType::parse(&t) else {
             continue;
         };
+        if t == OwnerType::Project {
+            if let Some(p) = ProjectLevel::parse(&l.level) {
+                l.level = p.display().to_string();
+            }
+        }
         l.owner_type = t;
         out.push(l);
     }
@@ -370,6 +402,47 @@ mod tests {
         assert!(!clear_item(&c, OwnerType::Memory, "M1").unwrap());
         let m = load(&c).unwrap();
         assert!(m.projects.is_empty() && m.items.len() == 1);
+    }
+
+    /// `outside --hide-titles` is its own stored value, read back as such, shown as `outside
+    /// (titles hidden)`, ranked between `outside` and `always`; a level this build does not know
+    /// fails the whole load (fail closed), as 3aff021 fails on this one.
+    #[test]
+    fn hidden_titles_are_their_own_level() {
+        let d = tempfile::tempdir().unwrap();
+        let c = open_writer(&d.path().join("a.db")).unwrap();
+        let p = projects::upsert_project(
+            &c,
+            &ProjectRef {
+                key: "test/kbiz".into(),
+                slug: "kbiz".into(),
+                name: "kbiz".into(),
+                root: None,
+                remote: None,
+            },
+        )
+        .unwrap();
+        set_project(&c, &p.id, Some(ProjectLevel::OutsideHidden), "t").unwrap();
+        let raw: String = c
+            .query_row("SELECT level FROM gate_labels", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(raw, OUTSIDE_HIDDEN);
+        assert_eq!(
+            load(&c).unwrap().projects["kbiz"],
+            ProjectLevel::OutsideHidden
+        );
+        assert_eq!(list(&c).unwrap()[0].level, "outside (titles hidden)");
+        assert!(ProjectLevel::Outside < ProjectLevel::OutsideHidden);
+        assert!(ProjectLevel::OutsideHidden < ProjectLevel::Always);
+        assert!(
+            ProjectLevel::OutsideHidden.hides_titles() && !ProjectLevel::Outside.hides_titles()
+        );
+        c.execute(
+            "UPDATE gate_labels SET level = 'outside-from-the-future'",
+            [],
+        )
+        .unwrap();
+        assert!(load(&c).is_err());
     }
 
     /// A table that cannot be read is an error, never "no marks" (the gate fails closed).

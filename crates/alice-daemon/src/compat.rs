@@ -389,7 +389,7 @@ impl Service {
         match call.tool.as_str() {
             "mempalace_status" => self.compat_status(call, g).await.map_err(internal),
             "mempalace_list_wings" => self.compat_list_wings().await.map_err(internal),
-            "mempalace_list_rooms" => self.compat_list_rooms(args).await,
+            "mempalace_list_rooms" => self.compat_list_rooms(args, g).await,
             "mempalace_search" => self.compat_search(call, args, g).await,
             "mempalace_get_drawer" => self.compat_get_drawer(args, g).await,
             "mempalace_add_drawer" => self.compat_add_drawer(call, args).await,
@@ -437,6 +437,7 @@ impl Service {
     async fn compat_status(&self, call: &CompatCall, g: &CompatGate<'_>) -> Result<Value> {
         let snap = self.snapshot().await?;
         let o = &snap.overview;
+        let rooms = self.gated_rooms(g, None, &o.rooms).await?;
         let top = |m: &BTreeMap<String, u64>, n: usize| -> BTreeMap<String, u64> {
             let mut v: Vec<(&String, &u64)> = m.iter().collect();
             v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
@@ -450,7 +451,7 @@ impl Service {
         let mut out = json!({
             "total_drawers": o.memories + o.chunks,
             "wings": top(&o.wings, STATUS_WINGS),
-            "rooms": top(&o.rooms, STATUS_ROOMS),
+            "rooms": top(&rooms, STATUS_ROOMS),
             "protocol": PROTOCOL,
             "aaak_dialect": "",
             "backend": "alice",
@@ -460,7 +461,7 @@ impl Service {
             "wing_project_map": aliases,
             "context": "",
         });
-        if o.wings.len() > STATUS_WINGS || o.rooms.len() > STATUS_ROOMS {
+        if o.wings.len() > STATUS_WINGS || rooms.len() > STATUS_ROOMS {
             out["note"] = json!(
                 "wings and rooms show the largest only; mempalace_list_wings and mempalace_list_rooms list them"
             );
@@ -506,19 +507,51 @@ impl Service {
         Ok(json!({ "wings": snap.overview.wings }))
     }
 
-    async fn compat_list_rooms(&self, args: &Args) -> std::result::Result<Value, String> {
+    /// The rooms (topics) an overview may show this call: `all` (the cached overview's) without
+    /// the topics of projects marked `outside --hide-titles` from another project's chat, or
+    /// none when the marks could not be read (read guard, T-15). Read again only when some
+    /// project hides its topics from this chat.
+    async fn gated_rooms(
+        &self,
+        g: &CompatGate<'_>,
+        project_id: Option<String>,
+        all: &BTreeMap<String, u64>,
+    ) -> Result<BTreeMap<String, u64>> {
+        match g.guard.hidden_topic_projects() {
+            None => Ok(BTreeMap::new()),
+            Some(h) if h.is_empty() => Ok(all.clone()),
+            Some(h) => {
+                self.read(move |c| store::rooms_without(c, project_id.as_deref(), &h))
+                    .await
+            }
+        }
+    }
+
+    async fn compat_list_rooms(
+        &self,
+        args: &Args,
+        g: &CompatGate<'_>,
+    ) -> std::result::Result<Value, String> {
         let wing = args.opt_str("wing")?;
         let Some(wing) = wing else {
             let snap = self.snapshot().await.map_err(safe_error)?;
-            return Ok(json!({ "wing": "all", "rooms": snap.overview.rooms }));
+            let rooms = self
+                .gated_rooms(g, None, &snap.overview.rooms)
+                .await
+                .map_err(safe_error)?;
+            return Ok(json!({ "wing": "all", "rooms": rooms }));
         };
         let asked = wing.clone();
+        let hidden = g.guard.hidden_topic_projects();
         let found = self
             .read(move |c| {
                 let Some(p) = projects::resolve_slug(c, &asked)? else {
                     return Ok(None);
                 };
-                let rooms = store::rooms(c, Some(&p.id))?;
+                let rooms = match &hidden {
+                    None => BTreeMap::new(),
+                    Some(h) => store::rooms_without(c, Some(&p.id), h)?,
+                };
                 Ok(Some((p.slug, rooms)))
             })
             .await
@@ -1232,7 +1265,11 @@ impl Service {
             let mut e = json!({
                 "date": m.created_at.chars().take(10).collect::<String>(),
                 "timestamp": m.created_at,
-                "topic": m.topics.first().cloned().unwrap_or_else(|| "general".into()),
+                "topic": match &held {
+                    // A bare label (titles hidden) shows none of the item's own words.
+                    Some(h) if h.hides_topics() => "general".into(),
+                    _ => m.topics.first().cloned().unwrap_or_else(|| "general".into()),
+                },
                 "content": content,
             });
             if truncated && held.is_none() {

@@ -4,7 +4,8 @@
 -- `ADDITIVE`): a build without it ignores the table and keeps opening the database.
 --
 -- owner_type 'memory' | 'chunk': level 'normal' | 'sensitive' (source 'person').
--- owner_type 'project' (owner_id = projects.id): level 'outside' | 'always' (source 'person').
+-- owner_type 'project' (owner_id = projects.id): level 'outside' | 'outside-hide-titles' | 'always'
+-- (source 'person'). A build that does not know a level fails to read the marks (fail closed).
 -- Later steps add rows of their own sources (the rules' cache), keyed by source.
 CREATE TABLE IF NOT EXISTS gate_labels (
   owner_type    TEXT NOT NULL,

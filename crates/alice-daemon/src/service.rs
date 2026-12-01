@@ -3369,11 +3369,18 @@ impl Service {
                 ));
             }
             (None, Some(slug)) => {
-                let change = project_change(&req.level).ok_or_else(|| {
-                    AliceError::invalid(format!(
-                        "a project takes outside, always or off, not {}",
-                        req.level
-                    ))
+                let change = project_change(&req.level, req.hide_titles).ok_or_else(|| {
+                    AliceError::invalid(if req.hide_titles {
+                        format!(
+                            "--hide-titles goes with outside (always hides titles already), not {}",
+                            req.level
+                        )
+                    } else {
+                        format!(
+                            "a project takes outside, outside --hide-titles, always or off, not {}",
+                            req.level
+                        )
+                    })
                 })?;
                 let wanted = slug.clone();
                 let (p, before) = self
@@ -3603,6 +3610,10 @@ impl Service {
                 "its project {} is marked outside: held from chats of other projects (and of none), released in its own",
                 info.project
             ),
+            (_, None, Some(gl::ProjectLevel::OutsideHidden)) => format!(
+                "its project {} is marked outside with titles hidden: held from chats of other projects (and of none) with a label that shows no title and no topics, released in its own",
+                info.project
+            ),
             (_, None, Some(gl::ProjectLevel::Always)) => format!(
                 "its project {} is marked always: held from every chat, its own included, without its title",
                 info.project
@@ -3616,7 +3627,7 @@ impl Service {
             mode: mode.as_str().into(),
             person: person.as_ref().map(|p| p.level.as_str().to_string()),
             label: person.and_then(|p| p.label),
-            project_mark: project_mark.map(|l| l.as_str().to_string()),
+            project_mark: project_mark.map(|l| l.display().to_string()),
             own_chat,
             other_chat,
             explanation,
@@ -6646,7 +6657,7 @@ fn withhold_memory(f: &mut MemoryFull, h: alice_core::held::Held) {
     let m = &mut f.memory;
     m.title = h.label.clone();
     m.body = h.body_text(&m.id);
-    if h.is_error() || h.category == alice_core::held::category::PROJECT_ALWAYS {
+    if h.hides_topics() {
         m.topics.clear();
     }
     f.provenance.clear();

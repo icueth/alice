@@ -42,7 +42,12 @@ const REVIEW: &str = "CANARYREVIEW";
 /// The subject of a fact about zebrafish found through its object (S1), and its predicate.
 const FACT_SUBJECT: &str = "CANARYSUBJECT";
 const FACT_PREDICATE: &str = "canarypredicate";
-const ALL: [&str; 11] = [
+/// The project marked `outside --hide-titles` (T-15): its title and its topic are canaries too,
+/// since its labels show neither.
+const HIDE_TITLE: &str = "CANARYHIDETITLE";
+const HIDE_TOPIC: &str = "canaryhidetopic";
+const HIDE_BODY: &str = "CANARYHIDEBODY";
+const ALL: [&str; 14] = [
     PERSON,
     BANK,
     BANK_WARN,
@@ -54,6 +59,9 @@ const ALL: [&str; 11] = [
     REVIEW,
     FACT_SUBJECT,
     FACT_PREDICATE,
+    HIDE_TITLE,
+    HIDE_TOPIC,
+    HIDE_BODY,
 ];
 
 fn detect(p: &std::path::Path) -> ProjectRef {
@@ -80,6 +88,11 @@ struct Fx {
     vault: String,
     chunk: String,
     spare: Vec<String>,
+    kbiz_dir: String,
+    /// The `outside --hide-titles` project's memory, and one an alpha memory supersedes (it is
+    /// listed as related).
+    kbiz: String,
+    kbiz_old: String,
 }
 
 fn leaks(body: &str) -> Vec<&'static str> {
@@ -110,6 +123,7 @@ async fn fx(env: &[(&str, &str)], opts: impl FnOnce(&mut ServiceOptions)) -> Fx 
         p.to_string_lossy().into_owned()
     };
     let (alpha, bank_dir, vault_dir) = (dir("alpha"), dir("bank"), dir("vault"));
+    let kbiz_dir = dir("kbiz");
     let add = |content: &str, kind: alice_core::model::Kind, cwd: &String, imp: u8| {
         let svc = svc.clone();
         let req = RememberRequest {
@@ -173,6 +187,56 @@ async fn fx(env: &[(&str, &str)], opts: impl FnOnce(&mut ServiceOptions)) -> Fx 
         .id
         .unwrap();
     let _ = diary;
+    // The `outside --hide-titles` project: a title, a topic and a body that no label may show.
+    let hidden = |content: String, kind: alice_core::model::Kind, supersedes: Vec<String>| {
+        let svc = svc.clone();
+        let req = RememberRequest {
+            title: Some(format!(
+                "zebrafish K BIZ {HIDE_TITLE} Credential Extraction"
+            )),
+            content,
+            kind: Some(kind),
+            importance: Some(5),
+            topics: vec![HIDE_TOPIC.into()],
+            cwd: Some(kbiz_dir.clone()),
+            supersedes,
+            author: alice_core::model::Author {
+                agent: Some("tester".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        async move { svc.remember(req).await.unwrap().id.unwrap() }
+    };
+    let kbiz = hidden(
+        format!("zebrafish kbiz extraction steps\n{HIDE_BODY} the portal and the token"),
+        Howto,
+        vec![],
+    )
+    .await;
+    let kbiz_old = hidden(
+        format!("zebrafish kbiz older steps\n{HIDE_BODY} the old portal"),
+        Howto,
+        vec![],
+    )
+    .await;
+    hidden(
+        format!("zebrafish diary of the kbiz work\n{HIDE_BODY} today"),
+        Diary,
+        vec![],
+    )
+    .await;
+    // An alpha memory that supersedes the older kbiz one: recall lists it as related.
+    svc.remember(RememberRequest {
+        content: "zebrafish runbook that replaced an older one".into(),
+        kind: Some(Howto),
+        importance: Some(5),
+        cwd: Some(alpha.clone()),
+        supersedes: vec![kbiz_old.clone()],
+        ..Default::default()
+    })
+    .await
+    .unwrap();
     let mut spare = Vec::new();
     for i in 0..4 {
         spare.push(add(&format!("zebrafish spare note {i}"), Fact, &alpha, 2).await);
@@ -223,6 +287,24 @@ async fn fx(env: &[(&str, &str)], opts: impl FnOnce(&mut ServiceOptions)) -> Fx 
     })
     .await
     .unwrap();
+    // A fact that cites the kbiz memory: its other end is a label without a title.
+    svc.assert_fact(alice_core::store::kg::AssertFact {
+        subject: "zebrafish".into(),
+        predicate: "extracts".into(),
+        object: HIDE_BODY.into(),
+        source_memory_id: Some(kbiz.clone()),
+        ..serde_json::from_value(serde_json::json!({"subject":"","predicate":"","object":""}))
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    // A change of the kbiz memory (history).
+    svc.update(
+        serde_json::from_value(serde_json::json!({"id": kbiz, "action": "edit", "importance": 4}))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     // A change of the bank memory (history holds its texts) and a review item about it.
     svc.update(
         serde_json::from_value(serde_json::json!({"id": bank, "action": "edit", "importance": 4}))
@@ -237,6 +319,15 @@ async fn fx(env: &[(&str, &str)], opts: impl FnOnce(&mut ServiceOptions)) -> Fx 
          VALUES ('RGATE', 'project', ?1, 0.5, 'open', '2026-11-30T00:00:00.000Z')",
         [
             serde_json::json!({"memory_id": bank, "text": REVIEW, "suggested": "alpha"})
+                .to_string(),
+        ],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO review_items (id, type, payload_json, confidence, status, created_at)
+         VALUES ('RGATE3', 'project', ?1, 0.5, 'open', '2026-11-30T00:00:02.000Z')",
+        [
+            serde_json::json!({"memory_id": kbiz, "text": HIDE_BODY, "suggested": "alpha"})
                 .to_string(),
         ],
     )
@@ -284,6 +375,12 @@ async fn fx(env: &[(&str, &str)], opts: impl FnOnce(&mut ServiceOptions)) -> Fx 
             level: "always".into(),
             ..Default::default()
         },
+        LabelRequest {
+            project: Some("kbiz".into()),
+            level: "outside".into(),
+            hide_titles: true,
+            ..Default::default()
+        },
     ] {
         svc.label(req, &cli).await.unwrap();
     }
@@ -300,6 +397,9 @@ async fn fx(env: &[(&str, &str)], opts: impl FnOnce(&mut ServiceOptions)) -> Fx 
         vault,
         chunk,
         spare,
+        kbiz_dir,
+        kbiz,
+        kbiz_old,
     }
 }
 
@@ -474,6 +574,399 @@ async fn recall_holds_marked_items_and_keeps_the_rest() {
             && r.outcome == "mark"
             && r.item_id.as_deref() == Some(&f.person)),
         "{all:?}"
+    );
+}
+
+/// `outside --hide-titles` (T-15): from another project's chat (or none) the project's labels have
+/// no title and no topics (recall text and JSON, related lines, context, facts, history, reviews,
+/// update answers), and keep id, kind, project, date, `held: sensitive`, category, query terms,
+/// size and the open line; its own chat gets everything whole; by id it is whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn hidden_titles_leave_labels_bare() {
+    use alice_daemon::gate::ChatPlace;
+    let f = fx(&[], |_| {}).await;
+    let a = mcp_aud();
+    let hidden = [HIDE_TITLE, HIDE_TOPIC, HIDE_BODY];
+    let none_of = |what: &str, body: &str| {
+        for c in hidden {
+            assert!(!body.contains(c), "{what}: {c} in\n{body}");
+        }
+    };
+    let text = f
+        .svc
+        .recall_for(recall("zebrafish", &f.alpha, OutputFormat::Text), &a)
+        .await
+        .unwrap()
+        .into_inner()
+        .text
+        .unwrap();
+    none_of("recall text", &text);
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.contains(f.kbiz.as_str()) && l.contains("· held: sensitive"))
+        .unwrap_or_else(|| panic!("kbiz held\n{text}"));
+    assert!(
+        lines[at].contains("· howto · kbiz · ") && lines[at].contains("matched: "),
+        "{}",
+        lines[at]
+    );
+    // No label line: straight to the category, the terms, the size and the open line.
+    assert!(
+        lines[at + 1].starts_with("category: project-outside · query terms found: ")
+            && lines[at + 1].contains("full ~"),
+        "{text}"
+    );
+    assert_eq!(
+        lines[at + 2],
+        format!(
+            "Open only if the task needs it: get_memory([\"{}\"])",
+            f.kbiz
+        )
+    );
+    // The superseded kbiz memory, listed as related of the alpha runbook: held, no title.
+    let top = f
+        .svc
+        .recall_for(
+            RecallRequest {
+                limit: Some(1),
+                ..recall(
+                    "runbook that replaced an older one",
+                    &f.alpha,
+                    OutputFormat::Text,
+                )
+            },
+            &a,
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .text
+        .unwrap();
+    none_of("related", &top);
+    let rel = top
+        .lines()
+        .find(|l| l.starts_with(&format!("- {}", f.kbiz_old)))
+        .unwrap_or_else(|| panic!("related kbiz_old\n{top}"));
+    assert!(rel.contains("· held: sensitive ["), "{rel}");
+    // Plain `outside` still shows its title.
+    assert!(text.contains("label: zebrafish bank login steps"), "{text}");
+
+    let j = f
+        .svc
+        .recall_for(recall("zebrafish", &f.alpha, OutputFormat::Json), &a)
+        .await
+        .unwrap()
+        .into_inner();
+    let v = serde_json::to_string(&j).unwrap();
+    none_of("recall json", &v);
+    let h = j
+        .results
+        .iter()
+        .find(|h| h.id == f.kbiz)
+        .expect("kbiz in json");
+    assert!(h.title.is_empty() && h.snippet.is_empty() && h.body.is_none());
+    let held = h.held.as_ref().unwrap();
+    assert_eq!(
+        (held.reason.as_str(), held.category.as_str()),
+        ("sensitive", "project-outside")
+    );
+    assert!(held.full_tokens > 0);
+
+    // Context of the project from elsewhere: bare lines in place.
+    let ctx = f
+        .svc
+        .context_for(
+            ContextRequest {
+                project: Some("kbiz".into()),
+                cwd: Some(f.alpha.clone()),
+                ..Default::default()
+            },
+            &a,
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .text;
+    none_of("context", &ctx);
+    assert!(
+        ctx.contains(&format!("- [howto] · held: sensitive ({})", f.kbiz)),
+        "{ctx}"
+    );
+
+    // Facts, history, reviews and update answers from another chat.
+    let place = |d: &String| mcp_aud().at(ChatPlace::new(Some(d.clone()), None));
+    let facts: FactsRequest =
+        serde_json::from_value(serde_json::json!({"entity": "zebrafish"})).unwrap();
+    let ft = f
+        .svc
+        .facts_for(facts.clone(), &place(&f.alpha))
+        .await
+        .unwrap()
+        .into_inner();
+    none_of("facts", &serde_json::to_string(&ft).unwrap());
+    let q = serde_json::from_value(serde_json::json!({"target_id": f.kbiz})).unwrap();
+    let ev = f
+        .svc
+        .events_for(q, &place(&f.alpha))
+        .await
+        .unwrap()
+        .into_inner();
+    none_of("history", &serde_json::to_string(&ev).unwrap());
+    let rv = f
+        .svc
+        .review_for("RGATE3".into(), &place(&f.alpha))
+        .await
+        .unwrap()
+        .into_inner();
+    let rs = serde_json::to_string(&rv).unwrap();
+    none_of("review", &rs);
+    assert!(rs.contains("\"held\""), "{rs}");
+    let req: UpdateRequest = serde_json::from_value(
+        serde_json::json!({"id": f.kbiz, "action": "edit", "importance": 3}),
+    )
+    .unwrap();
+    let up = f
+        .svc
+        .update_for(req, &place(&f.alpha))
+        .await
+        .unwrap()
+        .into_inner();
+    let us = serde_json::to_string(&up).unwrap();
+    none_of("update", &us);
+    assert!(
+        up.memory.title.is_empty() && up.memory.topics.is_empty(),
+        "{us}"
+    );
+
+    // Its own chat: whole, title and topic included.
+    let own = f
+        .svc
+        .recall_for(recall("zebrafish", &f.kbiz_dir, OutputFormat::Json), &a)
+        .await
+        .unwrap()
+        .into_inner();
+    let o = own.results.iter().find(|h| h.id == f.kbiz).unwrap();
+    assert!(o.held.is_none() && o.title.contains(HIDE_TITLE), "{o:?}");
+    let ft = f
+        .svc
+        .facts_for(facts, &place(&f.kbiz_dir))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(serde_json::to_string(&ft).unwrap().contains(HIDE_BODY));
+    // By id: whole.
+    let g = f
+        .svc
+        .get_for(
+            GetRequest {
+                ids: vec![f.kbiz.clone()],
+                include_provenance: false,
+            },
+            &a,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let gs = serde_json::to_string(&g).unwrap();
+    for c in hidden {
+        assert!(gs.contains(c), "{c}: {gs}");
+    }
+
+    // mempalace_*: search rows, diary entries, facts and rooms from another chat; rooms whole in
+    // its own.
+    let compat = |tool: &str, args: serde_json::Value, cwd: &String| {
+        let svc = f.svc.clone();
+        let call = alice_daemon::compat::CompatCall {
+            tool: tool.into(),
+            arguments: args,
+            cwd: Some(cwd.clone()),
+            agent: Some("sweep".into()),
+            project_hint: None,
+        };
+        async move {
+            serde_json::to_string(
+                &svc.compat_call_for(call, &mcp_aud())
+                    .await
+                    .unwrap()
+                    .into_inner(),
+            )
+            .unwrap()
+        }
+    };
+    let search = compat(
+        "mempalace_search",
+        serde_json::json!({"query": "zebrafish kbiz", "limit": 30}),
+        &f.alpha,
+    )
+    .await;
+    none_of("mempalace_search", &search);
+    assert!(
+        search.contains(f.kbiz.as_str()) && search.contains("project-outside"),
+        "{search}"
+    );
+    let diary = compat(
+        "mempalace_diary_read",
+        serde_json::json!({"agent_name": "tester", "wing": "kbiz"}),
+        &f.alpha,
+    )
+    .await;
+    none_of("mempalace_diary_read", &diary);
+    assert!(
+        diary.contains("\"topic\":\"general\"") && diary.contains("held"),
+        "{diary}"
+    );
+    let kg = compat(
+        "mempalace_kg_query",
+        serde_json::json!({"entity": "zebrafish"}),
+        &f.alpha,
+    )
+    .await;
+    none_of("mempalace_kg_query", &kg);
+    for args in [serde_json::json!({"wing": "kbiz"}), serde_json::json!({})] {
+        none_of(
+            "mempalace_list_rooms",
+            &compat("mempalace_list_rooms", args.clone(), &f.alpha).await,
+        );
+        assert!(
+            compat("mempalace_list_rooms", args, &f.kbiz_dir)
+                .await
+                .contains(HIDE_TOPIC),
+            "own chat: rooms whole"
+        );
+    }
+    none_of(
+        "mempalace_status",
+        &compat("mempalace_status", serde_json::json!({}), &f.alpha).await,
+    );
+    assert!(
+        compat("mempalace_status", serde_json::json!({}), &f.kbiz_dir)
+            .await
+            .contains(HIDE_TOPIC)
+    );
+
+    // `alice label list` and `alice gate why` say so.
+    let rows = f.svc.labels().await.unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r.project.as_deref() == Some("kbiz") && r.level == "outside (titles hidden)"),
+        "{rows:?}"
+    );
+    let why = f.svc.gate_why(f.kbiz.clone()).await.unwrap();
+    assert_eq!(why.project_mark.as_deref(), Some("outside (titles hidden)"));
+    assert_eq!(
+        (why.own_chat.as_str(), why.other_chat.as_str()),
+        ("full", "held (project-outside)")
+    );
+    // A person's own label text still wins.
+    let cli = Audience::new(Channel::Cli);
+    f.svc
+        .label(
+            LabelRequest {
+                id: Some(f.kbiz.clone()),
+                level: "sensitive".into(),
+                label: Some("kbiz runbook".into()),
+                ..Default::default()
+            },
+            &cli,
+        )
+        .await
+        .unwrap();
+    let text = f
+        .svc
+        .recall_for(recall("zebrafish", &f.alpha, OutputFormat::Text), &a)
+        .await
+        .unwrap()
+        .into_inner()
+        .text
+        .unwrap();
+    assert!(text.contains("label: kbiz runbook"), "{text}");
+    none_of("recall with a person's label", &text);
+}
+
+/// Showing titles again is a lowering (T-15): refused without the CLI's terminal (MCP, HTTP,
+/// an agent's shell), allowed and logged as `downgrade` with it; hiding them is a raise.
+/// `--hide-titles` goes with `outside` only.
+#[tokio::test(flavor = "multi_thread")]
+async fn showing_titles_again_is_a_lowering() {
+    let f = fx(&[], |_| {}).await;
+    let req = |level: &str, hide_titles: bool, tty: bool| LabelRequest {
+        project: Some("kbiz".into()),
+        level: level.into(),
+        hide_titles,
+        tty,
+        ..Default::default()
+    };
+    let cli = Audience::new(Channel::Cli);
+    for (aud, tty) in [
+        (mcp_aud(), true),
+        (Audience::new(Channel::Http), true),
+        (cli.clone(), false),
+    ] {
+        for level in ["outside", "off"] {
+            let e = f.svc.label(req(level, false, tty), &aud).await.unwrap_err();
+            assert!(e.to_string().contains("lowering a mark"), "{e}");
+        }
+    }
+    for bad in ["always", "off"] {
+        let e = f.svc.label(req(bad, true, true), &cli).await.unwrap_err();
+        assert!(
+            e.to_string().contains("--hide-titles goes with outside"),
+            "{e}"
+        );
+    }
+    // Up to `always` is a raise; back to hidden titles is a lowering (always shows them nowhere,
+    // but holds the own chat too).
+    let up = f
+        .svc
+        .label(req("always", false, false), &mcp_aud())
+        .await
+        .unwrap();
+    assert!(!up.downgrade && up.before == "outside (titles hidden)" && up.after == "always");
+    let e = f
+        .svc
+        .label(req("outside", true, false), &mcp_aud())
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("lowering a mark"), "{e}");
+    let back = f.svc.label(req("outside", true, true), &cli).await.unwrap();
+    assert!(back.downgrade, "{back:?}");
+    // Hidden → shown by a person on a terminal: done, and logged.
+    let shown = f
+        .svc
+        .label(req("outside", false, true), &cli)
+        .await
+        .unwrap();
+    assert!(shown.downgrade && shown.after == "outside", "{shown:?}");
+    assert!(
+        shown
+            .message
+            .contains("outside (titles hidden) → outside (lowered; logged)"),
+        "{shown:?}"
+    );
+    // Plain `outside` → hidden: a raise, from anywhere.
+    let raised = f
+        .svc
+        .label(req("outside", true, false), &mcp_aud())
+        .await
+        .unwrap();
+    assert!(
+        !raised.downgrade && raised.after == "outside (titles hidden)",
+        "{raised:?}"
+    );
+    let log = f
+        .svc
+        .gate_log(GateLogQuery {
+            limit: Some(5000),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        log.iter().any(|r| r.path == "label"
+            && r.outcome == "downgrade"
+            && r.category.as_deref() == Some("outside (titles hidden)→outside")),
+        "{log:?}"
     );
 }
 
@@ -1102,6 +1595,12 @@ async fn every_path_holds_the_canaries() {
         ),
         ("context", serde_json::json!({"project": "bank"}), vec![]),
         ("context", serde_json::json!({"project": "vault"}), vec![]),
+        ("context", serde_json::json!({"project": "kbiz"}), vec![]),
+        (
+            "get_memory",
+            serde_json::json!({"ids": [f.kbiz]}),
+            vec![HIDE_TITLE, HIDE_TOPIC, HIDE_BODY],
+        ),
         (
             "get_memory",
             serde_json::json!({"ids": [f.bank, f.chunk]}),
@@ -1115,6 +1614,11 @@ async fn every_path_holds_the_canaries() {
         (
             "update_memory",
             serde_json::json!({"id": f.bank, "action": "edit", "importance": 3}),
+            vec![],
+        ),
+        (
+            "update_memory",
+            serde_json::json!({"id": f.kbiz, "action": "edit", "importance": 3}),
             vec![],
         ),
         (
@@ -1166,6 +1670,16 @@ async fn every_path_holds_the_canaries() {
             vec![],
         ),
         (
+            "mempalace_diary_read",
+            serde_json::json!({"agent_name": "tester", "wing": "kbiz"}),
+            vec![],
+        ),
+        (
+            "mempalace_get_drawer",
+            serde_json::json!({"drawer_id": f.kbiz}),
+            vec![HIDE_TITLE, HIDE_BODY, HIDE_TOPIC],
+        ),
+        (
             "mempalace_kg_query",
             serde_json::json!({"entity": "zebrafish"}),
             vec![],
@@ -1181,6 +1695,12 @@ async fn every_path_holds_the_canaries() {
             serde_json::json!({"wing": "bank"}),
             vec![],
         ),
+        (
+            "mempalace_list_rooms",
+            serde_json::json!({"wing": "kbiz"}),
+            vec![],
+        ),
+        ("mempalace_list_rooms", serde_json::json!({}), vec![]),
         (
             "mempalace_add_drawer",
             serde_json::json!({"wing": "alpha", "room": "notes", "content": "zebrafish drawer note"}),
@@ -1328,6 +1848,27 @@ async fn every_path_holds_the_canaries() {
             get.clone(),
             "/api/v1/reviews/RGATE".into(),
             None,
+            vec![],
+        ),
+        (
+            "/api/v1/reviews/{id}",
+            get.clone(),
+            "/api/v1/reviews/RGATE3".into(),
+            None,
+            vec![],
+        ),
+        (
+            "/api/v1/context",
+            post.clone(),
+            "/api/v1/context".into(),
+            Some(serde_json::json!({"cwd": f.alpha, "project": "kbiz"})),
+            vec![],
+        ),
+        (
+            "/api/v1/update",
+            post.clone(),
+            "/api/v1/update".into(),
+            Some(serde_json::json!({"id": f.kbiz, "action": "edit", "importance": 2})),
             vec![],
         ),
         (
@@ -1861,7 +2402,7 @@ fn responders_call_only_gated_reads() {
     let allowed: BTreeSet<(&str, &str, &str)> = [
         // By id (§2.7): `CompatGate::explicit` decides each memory it returns.
         ("src/compat.rs", "compat_get_drawer", "get"),
-        // Each result is decided by `CompatGate::memory` before it is shown.
+        // Each result is decided by `CompatGate::decide` before it is shown.
         ("src/compat.rs", "compat_search", "recall"),
         // `CompatGate::facts` gates the facts right after.
         ("src/compat.rs", "compat_kg_query", "facts"),
