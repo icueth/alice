@@ -39,7 +39,10 @@ const CHUNK: &str = "CANARYCHUNK";
 const FACT: &str = "CANARYFACT";
 const DIARY: &str = "CANARYDIARY";
 const REVIEW: &str = "CANARYREVIEW";
-const ALL: [&str; 9] = [
+/// The subject of a fact about zebrafish found through its object (S1), and its predicate.
+const FACT_SUBJECT: &str = "CANARYSUBJECT";
+const FACT_PREDICATE: &str = "canarypredicate";
+const ALL: [&str; 11] = [
     PERSON,
     BANK,
     BANK_WARN,
@@ -49,6 +52,8 @@ const ALL: [&str; 9] = [
     FACT,
     DIARY,
     REVIEW,
+    FACT_SUBJECT,
+    FACT_PREDICATE,
 ];
 
 fn detect(p: &std::path::Path) -> ProjectRef {
@@ -202,6 +207,19 @@ async fn fx(env: &[(&str, &str)], opts: impl FnOnce(&mut ServiceOptions)) -> Fx 
         source_memory_id: Some(bank.clone()),
         ..serde_json::from_value(serde_json::json!({"subject":"","predicate":"","object":""}))
             .unwrap()
+    })
+    .await
+    .unwrap();
+    // A fact found through its object: the subject and predicate are the content (S1).
+    svc.assert_fact(alice_core::store::kg::AssertFact {
+        subject: FACT_SUBJECT.into(),
+        predicate: FACT_PREDICATE.into(),
+        object: "zebrafish".into(),
+        source_memory_id: Some(bank.clone()),
+        ..serde_json::from_value(
+            serde_json::json!({"subject":"","predicate":"","object":"","object_kind":"entity"}),
+        )
+        .unwrap()
     })
     .await
     .unwrap();
@@ -500,6 +518,11 @@ async fn paths_without_a_project_read_the_chats_place() {
             svc.facts_for(req, &aud).await.unwrap().into_inner().text
         }
     };
+    let own = facts(at(Some(&f.bank_dir))).await;
+    assert!(
+        own.contains(FACT_SUBJECT) && own.contains(FACT_PREDICATE),
+        "{own}"
+    );
     assert!(
         facts(at(Some(&f.bank_dir))).await.contains(FACT),
         "own chat: whole"
@@ -507,6 +530,12 @@ async fn paths_without_a_project_read_the_chats_place() {
     for (name, aud) in [("other chat", at(Some(&f.alpha))), ("no place", at(None))] {
         let t = facts(aud).await;
         assert!(!t.contains(FACT) && t.contains("held"), "{name}: {t}");
+        // Found through its object: the subject and predicate are the label; zebrafish stays.
+        assert!(
+            !t.contains(FACT_SUBJECT) && !t.contains(FACT_PREDICATE),
+            "{name}: {t}"
+        );
+        assert!(t.contains("zebrafish"), "{name}: {t}");
     }
     let history = |aud: Audience| {
         let svc = f.svc.clone();
@@ -556,6 +585,50 @@ async fn paths_without_a_project_read_the_chats_place() {
         h.insert(k, v.parse().unwrap());
     }
     assert_eq!(Audience::from_headers(&h).place, place);
+}
+
+/// A side read of the gate (what the items of an answer are: projects, titles) that fails holds
+/// every item of that answer with a minimal label, on each of the four paths that need one:
+/// search (recall), facts, history and reviews; `doctor` counts it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_side_read_holds_every_item_of_the_answer() {
+    let f = fx(&[], |o| o.gate_side_fault = true).await;
+    let a = mcp_aud();
+    let r = f
+        .svc
+        .recall_for(recall("zebrafish", &f.alpha, OutputFormat::Json), &a)
+        .await
+        .unwrap()
+        .into_inner();
+    let body = serde_json::to_string(&r).unwrap();
+    for c in ALL {
+        assert!(!body.contains(c), "recall: {c} in {body}");
+    }
+    assert!(
+        !body.contains("zebrafish loader"),
+        "the normal one is held too: {body}"
+    );
+    assert!(body.contains("gate-error"), "{body}");
+    let facts: FactsRequest =
+        serde_json::from_value(serde_json::json!({"entity": "zebrafish"})).unwrap();
+    let t = f.svc.facts_for(facts, &a).await.unwrap().into_inner().text;
+    assert!(!t.contains(FACT) && t.contains("gate-error"), "facts: {t}");
+    let q = serde_json::from_value(serde_json::json!({"target_id": f.normal})).unwrap();
+    let ev = serde_json::to_string(&f.svc.events_for(q, &a).await.unwrap().into_inner()).unwrap();
+    assert!(
+        !ev.contains("zebrafish loader"),
+        "history of a normal memory is held: {ev}"
+    );
+    let q = serde_json::from_value(serde_json::json!({})).unwrap();
+    let rv = serde_json::to_string(&f.svc.reviews_for(q, &a).await.unwrap().into_inner()).unwrap();
+    assert!(
+        !rv.contains(REVIEW) && rv.contains("gate-error"),
+        "reviews: {rv}"
+    );
+    let (n, last) = f.svc.gate_side_faults();
+    assert!(n >= 4, "{n} {last:?}");
+    let checks = alice_daemon::doctor::gate_side_check(f.svc.gate_side_faults()).unwrap();
+    assert_eq!(checks.name, "read gate");
 }
 
 /// Context and the briefing: a held memory is one line with its id in its section; the rest is

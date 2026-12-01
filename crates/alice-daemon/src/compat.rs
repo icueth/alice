@@ -1248,7 +1248,7 @@ impl Service {
             })
             .await
             .map_err(safe_error)?;
-        g.facts(self, &mut r.facts).await;
+        g.facts(self, &mut r.facts, &entity).await;
         let me = kg::alias_key(&entity);
         let now = now_millis();
         let (mut active, mut historical, mut future) = (Vec::new(), Vec::new(), Vec::new());
@@ -1534,7 +1534,7 @@ impl Service {
             })
             .await
             .map_err(write_error)?;
-        g.facts(self, &mut r.facts).await;
+        g.facts(self, &mut r.facts, &entity).await;
         let total = r.facts.len();
         let timeline: Vec<Value> = r
             .facts
@@ -1633,8 +1633,8 @@ impl CompatGate<'_> {
         v.held()
     }
 
-    async fn facts(&self, svc: &Service, facts: &mut [kg::Fact]) {
-        let v = svc.gate_facts(self.guard, facts).await;
+    async fn facts(&self, svc: &Service, facts: &mut [kg::Fact], asked: &str) {
+        let v = svc.gate_facts(self.guard, facts, asked).await;
         self.verdicts.lock().extend(v);
     }
 }

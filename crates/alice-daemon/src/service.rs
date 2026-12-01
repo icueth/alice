@@ -608,6 +608,10 @@ pub struct ServiceOptions {
     /// title holds this text) panics, to show that it is held with a minimal label and nothing
     /// else changes.
     pub gate_fault: Option<String>,
+    /// Tests (read guard A2, §2.10): the gate's side reads (the projects, titles and topics of
+    /// the items a search, the facts, the history or the reviews name) fail, to show that every
+    /// item of such an answer is then held with a minimal label.
+    pub gate_side_fault: bool,
 }
 
 impl Default for ServiceOptions {
@@ -637,6 +641,7 @@ impl Default for ServiceOptions {
             reembed_retry_wait: Duration::from_secs(2),
             precise_clock: None,
             gate_fault: None,
+            gate_side_fault: false,
             tenant: false,
             free_space: None,
             team_store: false,
@@ -879,6 +884,10 @@ pub struct Service {
     gate: crate::gate::GateLog,
     /// Why the gate's marks could not be read the last time (read guard A2, `alice doctor`).
     gate_marks_error: Mutex<Option<String>>,
+    /// Answers whose items were all held because a side read of the gate failed (read guard
+    /// A2, §2.10), and the last such error (`alice doctor`).
+    gate_side_faults: std::sync::atomic::AtomicU64,
+    gate_side_error: Mutex<Option<String>>,
     resolver: ProjectResolver,
     /// The health every event-stream client sends: read at most once per `health_tick`.
     stream_health: tokio::sync::Mutex<Option<(Instant, Health)>>,
@@ -1598,6 +1607,8 @@ impl Service {
             writer,
             gate,
             gate_marks_error: Mutex::new(None),
+            gate_side_faults: std::sync::atomic::AtomicU64::new(0),
+            gate_side_error: Mutex::new(None),
             index,
             active,
             embedding: embedding_ctl,
@@ -3614,6 +3625,37 @@ impl Service {
         self.gate_marks_error.lock().clone()
     }
 
+    /// How many answers since the daemon started had every item held because a side read of
+    /// the gate failed, and the last error (`doctor`).
+    pub fn gate_side_faults(&self) -> (u64, Option<String>) {
+        (
+            self.gate_side_faults
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.gate_side_error.lock().clone(),
+        )
+    }
+
+    /// A read the gate needs besides the marks: what the items of an answer are (their
+    /// projects, titles, topics). An error is the caller's to fail closed on; it is counted
+    /// for `doctor` here.
+    async fn side_read<T: Send + 'static>(
+        &self,
+        what: &'static str,
+        f: impl FnOnce(&rusqlite::Connection) -> Result<T> + Send + 'static,
+    ) -> std::result::Result<T, ()> {
+        let r = if self.opts.gate_side_fault {
+            Err(AliceError::Other("injected gate side-read fault".into()))
+        } else {
+            self.read(f).await
+        };
+        r.map_err(|e| {
+            tracing::error!(error = %e, what, "the read gate could not read what an answer's items are: every item of it is held");
+            self.gate_side_faults
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            *self.gate_side_error.lock() = Some(format!("{what}: {e}"));
+        })
+    }
+
     /// The gate's verdict on each result and related memory of a search, after the ranking and
     /// before the pack (§2.1): a held one gets its label (`held`), the others are untouched.
     /// The verdicts are returned for the read log, by id.
@@ -3631,10 +3673,26 @@ impl Service {
             .map(|h| h.id.clone())
             .collect();
         let pids = out.related_projects.clone();
-        let (topics, slugs) = self
-            .read(move |c| Ok((topics_of(c, &need_topics)?, slugs_of(c, &pids)?)))
-            .await
-            .unwrap_or_default();
+        let side = self
+            .side_read("search", move |c| {
+                Ok((topics_of(c, &need_topics)?, slugs_of(c, &pids)?))
+            })
+            .await;
+        let Ok((topics, slugs)) = side else {
+            // What the items are is unknown: every one is held (fail closed, §2.10).
+            for h in &mut out.hits {
+                let content = h.body.as_deref().unwrap_or(&h.snippet);
+                let v = guard.fail(&Subject::new(&h.id, &h.project, "", content));
+                verdicts.insert(h.id.clone(), v.log());
+                h.held = v.held();
+            }
+            for r in &mut out.related {
+                let v = guard.fail(&Subject::new(&r.id, "", "", ""));
+                verdicts.insert(r.id.clone(), v.log());
+                r.held = v.held();
+            }
+            return verdicts;
+        };
         for h in &mut out.hits {
             let content = h.body.as_deref().unwrap_or(&h.snippet);
             let t = topics.get(&h.id).map(Vec::as_slice).unwrap_or(&[]);
@@ -3726,7 +3784,7 @@ impl Service {
     ) -> Result<Released<FactsResponse>> {
         let guard = self.guard_for(aud, None).await?;
         let mut out = self.facts(req).await?;
-        let verdicts = self.gate_facts(&guard, &mut out.facts).await;
+        let verdicts = self.gate_facts(&guard, &mut out.facts, &out.entity).await;
         if verdicts.values().any(|v| v.0 == Outcome::Held) {
             out.text = facts_text(&out.entity, &out.facts);
         }
@@ -3734,8 +3792,15 @@ impl Service {
         Ok(guard.release(out))
     }
 
-    /// The gate's verdict on facts, by the memory each cites as its source.
-    pub(crate) async fn gate_facts(&self, guard: &Guard, facts: &mut [kg::Fact]) -> Verdicts {
+    /// The gate's verdict on facts, by the memory each cites as its source. `asked` is the
+    /// entity the facts were asked about: a held fact keeps that end and shows its label for
+    /// the rest.
+    pub(crate) async fn gate_facts(
+        &self,
+        guard: &Guard,
+        facts: &mut [kg::Fact],
+        asked: &str,
+    ) -> Verdicts {
         let mut verdicts = Verdicts::new();
         if guard.passes_all() || facts.is_empty() {
             return verdicts;
@@ -3744,12 +3809,19 @@ impl Service {
             .iter()
             .filter_map(|f| f.source_memory_id.clone())
             .collect();
-        let subjects = self
-            .read(move |c| subjects_of(c, &ids))
-            .await
-            .unwrap_or_default();
+        let side = self.side_read("facts", move |c| subjects_of(c, &ids)).await;
         for f in facts {
             let Some(src) = f.source_memory_id.clone() else {
+                continue;
+            };
+            let Ok(subjects) = &side else {
+                // Its source's project is unknown: held (fail closed, §2.10).
+                let content = format!("{} {} {}", f.subject, f.predicate, f.object);
+                let v = guard.fail(&Subject::new(&src, "", "", &content));
+                verdicts.insert(f.id.clone(), v.log());
+                if let Some(h) = v.held() {
+                    hold_fact(f, h, asked);
+                }
                 continue;
             };
             let info = subjects.get(&src).cloned().unwrap_or_default();
@@ -3764,13 +3836,7 @@ impl Service {
             let v = guard.decide(&s);
             verdicts.insert(f.id.clone(), v.log());
             if let Some(h) = v.held() {
-                f.object = if h.label.is_empty() {
-                    format!("held: {}", h.reason)
-                } else {
-                    format!("held: {} · {}", h.reason, h.label)
-                };
-                f.object_is_entity = false;
-                f.held = Some(h);
+                hold_fact(f, h, asked);
             }
         }
         verdicts
@@ -3844,8 +3910,8 @@ impl Service {
             .iter()
             .map(|e| (e.target_type.clone(), e.target_id.clone()))
             .collect();
-        let subjects = self
-            .read(move |c| {
+        let side = self
+            .side_read("history", move |c| {
                 // A relation's event is the fact's: it takes the marks of its source memory.
                 let mut ids: Vec<String> = Vec::new();
                 let mut via: HashMap<String, String> = HashMap::new();
@@ -3867,8 +3933,18 @@ impl Service {
                 Ok((subjects_of(c, &ids)?, via))
             })
             .await;
-        // Unreadable: every event's texts are held (fail closed).
-        let (subjects, via) = subjects.unwrap_or_default();
+        let Ok((subjects, via)) = side else {
+            // What the events are about is unknown: every event's texts are held (fail closed,
+            // §2.10).
+            for e in events.iter_mut() {
+                let v = guard.fail(&Subject::new(&e.target_id, "", "", ""));
+                verdicts.insert(e.id.clone(), v.log());
+                if let Some(h) = v.held() {
+                    withhold_event(e, h);
+                }
+            }
+            return verdicts;
+        };
         for e in events.iter_mut() {
             let key = via.get(&e.target_id).unwrap_or(&e.target_id).clone();
             let Some(info) = subjects.get(&key) else {
@@ -3930,10 +4006,24 @@ impl Service {
             .iter()
             .flat_map(|i| i.subjects.iter().map(|s| s.id.clone()))
             .collect();
-        let subjects = self
-            .read(move |c| subjects_of(c, &ids))
-            .await
-            .unwrap_or_default();
+        let side = self
+            .side_read("reviews", move |c| subjects_of(c, &ids))
+            .await;
+        let Ok(subjects) = side else {
+            // What the items are about is unknown: every one is held (fail closed, §2.10).
+            for item in items.iter_mut() {
+                let v = guard.fail(&Subject::new(&item.id, "", "", ""));
+                if let Some(h) = v.held() {
+                    for s in &mut item.subjects {
+                        s.title = String::new();
+                    }
+                    verdicts.insert(item.id.clone(), (Outcome::Held, Some(h.category.clone())));
+                    item.payload = serde_json::json!({});
+                    item.held = Some(h);
+                }
+            }
+            return verdicts;
+        };
         for item in items.iter_mut() {
             let mut first: Option<alice_core::held::Held> = None;
             for s in &mut item.subjects {
@@ -6560,6 +6650,29 @@ fn topics_of(c: &rusqlite::Connection, ids: &[String]) -> Result<HashMap<String,
         out.insert(id.clone(), t);
     }
     Ok(out)
+}
+
+/// A held fact keeps its id, its times and the end that is the entity it was asked about
+/// (`asked`, which the reader named); its predicate is `held` and its other end is the label.
+/// When neither end is the asked name (it was asked by an alias), both ends are the label.
+fn hold_fact(f: &mut kg::Fact, h: alice_core::held::Held, asked: &str) {
+    let label = if h.label.is_empty() {
+        format!("held: {}", h.reason)
+    } else {
+        format!("held: {} · {}", h.reason, h.label)
+    };
+    let me = kg::alias_key(asked);
+    let subject_asked = kg::alias_key(&f.subject) == me;
+    let object_asked = f.object_is_entity && kg::alias_key(&f.object) == me;
+    if !subject_asked {
+        f.subject = label.clone();
+    }
+    if !object_asked {
+        f.object = label;
+        f.object_is_entity = false;
+    }
+    f.predicate = "held".into();
+    f.held = Some(h);
 }
 
 /// The slugs of projects, by id.

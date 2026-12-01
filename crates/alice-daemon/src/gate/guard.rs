@@ -300,6 +300,16 @@ impl Guard {
         }
     }
 
+    /// The verdict on an item the gate could not learn enough about (a side read failed): held
+    /// with a minimal label, whatever its marks (fail closed, §2.10). Released when the gate is
+    /// off.
+    pub fn fail(&self, s: &Subject<'_>) -> Verdict {
+        if !self.inner.on {
+            return Verdict::Release;
+        }
+        Verdict::Hold(minimal(s))
+    }
+
     /// [`decide`](Self::decide) for an item asked for by id (`get_memory`, `memory://m/<id>`,
     /// `mempalace_get_drawer`, §2.7): released whole, whatever its marks; only a failure of the
     /// gate on it holds it (no body).
