@@ -160,7 +160,7 @@ async fn added_latency_of_the_fence_and_the_log() {
                             .await
                             .unwrap();
                         if i >= warmup {
-                            let n = r.text.unwrap_or_default().matches("\n- ").count();
+                            let n = r.text.clone().unwrap_or_default().matches("\n- ").count();
                             if is_on {
                                 related_on += n;
                             } else {

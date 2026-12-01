@@ -5,7 +5,7 @@
 
 use crate::client::{DaemonClient, Launcher, Unavailable, WRITE_WAIT, remember_via};
 use crate::compat::{CompatCall, CompatResult, OFF_MESSAGE, UNREACHABLE_MESSAGE, is_compat_name};
-use crate::gate::{Audience, Channel};
+use crate::gate::{Audience, Channel, Released};
 use crate::paths::AliceHome;
 use crate::service::Service;
 use alice_core::api::*;
@@ -265,13 +265,13 @@ impl Backend {
         }
     }
     /// One `mempalace_*` call, answered by the daemon's compatibility layer.
-    async fn compat_call(&self, call: CompatCall, aud: &Audience) -> AliceResult<CompatResult> {
+    async fn compat_call(&self, call: CompatCall, aud: &Audience) -> AliceResult<Released<CompatResult>> {
         match self {
             Backend::Local(s) => s.compat_call_for(call, aud).await,
             Backend::Remote(b) => b.client_for(aud).await?.compat_call(&call).await,
         }
     }
-    async fn reviews(&self, q: ReviewQuery, aud: &Audience) -> AliceResult<Vec<ReviewItem>> {
+    async fn reviews(&self, q: ReviewQuery, aud: &Audience) -> AliceResult<Released<Vec<ReviewItem>>> {
         match self {
             Backend::Local(s) => s.reviews_for(q, aud).await,
             Backend::Remote(b) => b.client_for(aud).await?.reviews(&q).await,
@@ -283,19 +283,19 @@ impl Backend {
             Backend::Remote(b) => b.client(READ_WAIT).await?.resolve_review(&r).await,
         }
     }
-    async fn merge(&self, r: MergeRequest) -> AliceResult<MergeResponse> {
+    async fn merge(&self, r: MergeRequest, aud: &Audience) -> AliceResult<Released<MergeResponse>> {
         match self {
-            Backend::Local(s) => s.merge(r).await,
-            Backend::Remote(b) => b.client(READ_WAIT).await?.merge(&r).await,
+            Backend::Local(s) => s.merge_for(r, aud).await,
+            Backend::Remote(b) => b.client_for(aud).await?.merge(&r).await,
         }
     }
-    async fn stats(&self, aud: &Audience) -> AliceResult<Stats> {
+    async fn stats(&self, aud: &Audience) -> AliceResult<Released<Stats>> {
         match self {
             Backend::Local(s) => s.stats_for(aud).await,
             Backend::Remote(b) => b.client_for(aud).await?.stats().await,
         }
     }
-    async fn recall(&self, r: RecallRequest, aud: &Audience) -> AliceResult<RecallResponse> {
+    async fn recall(&self, r: RecallRequest, aud: &Audience) -> AliceResult<Released<RecallResponse>> {
         match self {
             Backend::Local(s) => s.recall_for(r, aud).await,
             Backend::Remote(b) => b.client_for(aud).await?.recall(&r).await,
@@ -308,25 +308,25 @@ impl Backend {
             Backend::Remote(b) => remember_via(&b.home, b.try_client(WRITE_WAIT).await, r).await,
         }
     }
-    async fn context(&self, r: ContextRequest, aud: &Audience) -> AliceResult<ContextResponse> {
+    async fn context(&self, r: ContextRequest, aud: &Audience) -> AliceResult<Released<ContextResponse>> {
         match self {
             Backend::Local(s) => s.context_for(r, aud).await,
             Backend::Remote(b) => b.client_for(aud).await?.context(&r).await,
         }
     }
-    async fn get(&self, r: GetRequest, aud: &Audience) -> AliceResult<GetResponse> {
+    async fn get(&self, r: GetRequest, aud: &Audience) -> AliceResult<Released<GetResponse>> {
         match self {
             Backend::Local(s) => s.get_for(r, aud).await,
             Backend::Remote(b) => b.client_for(aud).await?.get(&r).await,
         }
     }
-    async fn update(&self, r: UpdateRequest, aud: &Audience) -> AliceResult<MemoryFull> {
+    async fn update(&self, r: UpdateRequest, aud: &Audience) -> AliceResult<Released<MemoryFull>> {
         match self {
             Backend::Local(s) => s.update_for(r, aud).await,
             Backend::Remote(b) => b.client_for(aud).await?.update(&r).await,
         }
     }
-    async fn facts(&self, r: FactsRequest, aud: &Audience) -> AliceResult<FactsResponse> {
+    async fn facts(&self, r: FactsRequest, aud: &Audience) -> AliceResult<Released<FactsResponse>> {
         match self {
             Backend::Local(s) => s.facts_for(r, aud).await,
             Backend::Remote(b) => b.client_for(aud).await?.facts(&r).await,
@@ -398,6 +398,12 @@ fn queued_text(reason: Option<&str>) -> String {
 
 fn json<T: serde::Serialize>(v: &T) -> CallToolResult {
     text(serde_json::to_string_pretty(v).unwrap_or_default())
+}
+
+/// A read's answer, as the read gate released it (read guard A2): the only way a tool answers
+/// with stored content.
+fn reply<T: serde::Serialize>(r: Released<T>) -> CallToolResult {
+    json(&r.into_inner())
 }
 
 /// The header a tenant's MCP client may name its project in (after `?project=`, before a root).
@@ -641,7 +647,7 @@ impl AliceMcp {
         };
         let aud = self.audience(ctx, Channel::Mcp);
         match self.backend.compat_call(call, &aud).await {
-            Ok(r) => text(serde_json::to_string(&r.value).unwrap_or_default()),
+            Ok(r) => text(serde_json::to_string(&r.into_inner().value).unwrap_or_default()),
             Err(e) => tool_err(e),
         }
     }
@@ -694,8 +700,8 @@ impl AliceMcp {
         let format = req.format;
         let aud = self.audience(&ctx, Channel::Mcp);
         Ok(match self.backend.recall(req, &aud).await {
-            Ok(r) if format == OutputFormat::Json => json(&r),
-            Ok(r) => text(r.text.unwrap_or_default()),
+            Ok(r) if format == OutputFormat::Json => reply(r),
+            Ok(r) => text(r.into_inner().text.unwrap_or_default()),
             Err(e) => tool_err(e),
         })
     }
@@ -739,7 +745,7 @@ impl AliceMcp {
         (req.project_hint, req.cwd) = self.hint_and_cwd(&ctx).await?;
         let aud = self.audience(&ctx, Channel::Mcp);
         Ok(match self.backend.context(req, &aud).await {
-            Ok(r) => text(r.text),
+            Ok(r) => text(r.into_inner().text),
             Err(e) => tool_err(e),
         })
     }
@@ -755,7 +761,7 @@ impl AliceMcp {
     ) -> Result<CallToolResult, McpError> {
         let aud = self.audience(&ctx, Channel::Mcp);
         Ok(match self.backend.get(req, &aud).await {
-            Ok(r) => json(&r),
+            Ok(r) => reply(r),
             Err(e) => tool_err(e),
         })
     }
@@ -778,7 +784,7 @@ impl AliceMcp {
         req.author.agent = Some(Self::author(&ctx));
         let aud = self.audience(&ctx, Channel::Mcp);
         Ok(match self.backend.update(req, &aud).await {
-            Ok(r) => json(&r),
+            Ok(r) => reply(r),
             Err(e) => tool_err(e),
         })
     }
@@ -794,7 +800,7 @@ impl AliceMcp {
     ) -> Result<CallToolResult, McpError> {
         let aud = self.audience(&ctx, Channel::Mcp);
         Ok(match self.backend.facts(req, &aud).await {
-            Ok(r) => text(r.text),
+            Ok(r) => text(r.into_inner().text),
             Err(e) => tool_err(e),
         })
     }
@@ -847,7 +853,7 @@ impl AliceMcp {
     ) -> Result<CallToolResult, McpError> {
         let aud = self.audience(&ctx, Channel::Mcp);
         Ok(match self.backend.reviews(q, &aud).await {
-            Ok(r) => json(&r),
+            Ok(r) => reply(r),
             Err(e) => tool_err(e),
         })
     }
@@ -890,17 +896,21 @@ impl AliceMcp {
             agent: Self::agent(&ctx),
             ..Default::default()
         };
+        let aud = self.audience(&ctx, Channel::Mcp);
         Ok(
             match self
                 .backend
-                .merge(MergeRequest {
-                    survivor: a.survivor,
-                    others: a.others,
-                    author,
-                })
+                .merge(
+                    MergeRequest {
+                        survivor: a.survivor,
+                        others: a.others,
+                        author,
+                    },
+                    &aud,
+                )
                 .await
             {
-                Ok(r) => json(&r),
+                Ok(r) => reply(r),
                 Err(e) => tool_err(e),
             },
         )
@@ -917,7 +927,7 @@ impl AliceMcp {
     ) -> Result<CallToolResult, McpError> {
         let aud = self.audience(&ctx, Channel::Mcp);
         Ok(match self.backend.stats(&aud).await {
-            Ok(r) => json(&r),
+            Ok(r) => reply(r),
             Err(e) => tool_err(e),
         })
     }
@@ -1075,7 +1085,7 @@ impl ServerHandler for AliceMcp {
                 )
                 .await
                 .map_err(resource_err)?;
-            r.text
+            r.into_inner().text
         } else if let Some(id) = uri.strip_prefix("memory://m/") {
             let r = self
                 .backend
@@ -1087,8 +1097,10 @@ impl ServerHandler for AliceMcp {
                     &aud,
                 )
                 .await
-                .map_err(resource_err)?;
-            if r.memories.is_empty() {
+                .map_err(resource_err)?
+                .into_inner();
+            // A memory or a raw chunk, asked for by id: whole (read guard A2, §2.7).
+            if r.memories.is_empty() && r.chunks.is_empty() {
                 return Err(McpError::resource_not_found(
                     format!("no memory {id}; find memory ids with the recall tool"),
                     None,

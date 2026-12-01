@@ -521,7 +521,8 @@ impl DaemonClient {
         .await
     }
 
-    /// This client, declaring `aud` with every call (read guard A1).
+    /// This client, declaring `aud` with every call (read guard A1; A2: its level, and whether
+    /// the CLI asks for whole answers).
     pub fn with_audience(mut self, aud: &crate::gate::Audience) -> Self {
         self.audience = aud.headers();
         self
@@ -581,8 +582,8 @@ impl DaemonClient {
     pub async fn health(&self) -> Result<Health> {
         self.get_json("/api/v1/health").await
     }
-    pub async fn projects(&self) -> Result<Vec<ResolvedProject>> {
-        self.get_json("/api/v1/projects").await
+    pub async fn projects(&self) -> Result<crate::gate::Released<Vec<ResolvedProject>>> {
+        self.get_json("/api/v1/projects").await.map(released)
     }
     /// Merge one project into another (`dry_run`: only count what would move).
     pub async fn merge_projects(
@@ -599,22 +600,30 @@ impl DaemonClient {
     }
     /// Waits as long as a precise recall may legitimately take under this home's settings
     /// (`search.precise_timeout_ms` and the query embedding on top of the search), at least 5 s.
-    pub async fn recall(&self, r: &RecallRequest) -> Result<RecallResponse> {
-        self.call("/api/v1/recall", r, self.recall_wait).await
+    pub async fn recall(&self, r: &RecallRequest) -> Result<crate::gate::Released<RecallResponse>> {
+        self.call("/api/v1/recall", r, self.recall_wait)
+            .await
+            .map(released)
     }
-    pub async fn context(&self, r: &ContextRequest) -> Result<ContextResponse> {
+    pub async fn context(&self, r: &ContextRequest) -> Result<crate::gate::Released<ContextResponse>> {
         self.call("/api/v1/context", r, Duration::from_secs(3))
             .await
+            .map(released)
     }
-    pub async fn get(&self, r: &GetRequest) -> Result<GetResponse> {
-        self.call("/api/v1/get", r, Duration::from_secs(5)).await
+    pub async fn get(&self, r: &GetRequest) -> Result<crate::gate::Released<GetResponse>> {
+        self.call("/api/v1/get", r, Duration::from_secs(5))
+            .await
+            .map(released)
     }
-    pub async fn update(&self, r: &UpdateRequest) -> Result<MemoryFull> {
-        self.call("/api/v1/update", r, Duration::from_secs(5)).await
+    pub async fn update(&self, r: &UpdateRequest) -> Result<crate::gate::Released<MemoryFull>> {
+        self.call("/api/v1/update", r, Duration::from_secs(5))
+            .await
+            .map(released)
     }
-    pub async fn facts(&self, r: &FactsRequest) -> Result<FactsResponse> {
+    pub async fn facts(&self, r: &FactsRequest) -> Result<crate::gate::Released<FactsResponse>> {
         self.call("/api/v1/facts/query", r, Duration::from_secs(5))
             .await
+            .map(released)
     }
     pub async fn assert_fact(&self, r: &AssertFactRequest) -> Result<FactOutcome> {
         self.call("/api/v1/facts/assert", r, Duration::from_secs(5))
@@ -625,7 +634,7 @@ impl DaemonClient {
             .await
     }
     /// Recorded changes, newest first.
-    pub async fn events(&self, q: &EventsRequest) -> Result<Vec<EventRow>> {
+    pub async fn events(&self, q: &EventsRequest) -> Result<crate::gate::Released<Vec<EventRow>>> {
         let mut qs = url::form_urlencoded::Serializer::new(String::new());
         for (key, value) in [
             ("target_id", q.target_id.clone()),
@@ -639,21 +648,25 @@ impl DaemonClient {
         }
         let qs = qs.finish();
         if qs.is_empty() {
-            self.get_json("/api/v1/events").await
+            self.get_json("/api/v1/events").await.map(released)
         } else {
-            self.get_json(&format!("/api/v1/events?{qs}")).await
+            self.get_json(&format!("/api/v1/events?{qs}"))
+                .await
+                .map(released)
         }
     }
     pub async fn undo(&self, r: &UndoRequest) -> Result<UndoResponse> {
         self.call("/api/v1/undo", r, Duration::from_secs(10)).await
     }
     /// Review items, newest first (open ones unless the query says otherwise).
-    pub async fn reviews(&self, q: &ReviewQuery) -> Result<Vec<ReviewItem>> {
+    pub async fn reviews(&self, q: &ReviewQuery) -> Result<crate::gate::Released<Vec<ReviewItem>>> {
         let qs = review_query_string(q);
         if qs.is_empty() {
-            self.get_json("/api/v1/reviews").await
+            self.get_json("/api/v1/reviews").await.map(released)
         } else {
-            self.get_json(&format!("/api/v1/reviews?{qs}")).await
+            self.get_json(&format!("/api/v1/reviews?{qs}"))
+                .await
+                .map(released)
         }
     }
     /// Open items in all and by type, narrowed to a type and provider.
@@ -677,9 +690,10 @@ impl DaemonClient {
         self.call("/api/v1/reviews/dismiss", r, Duration::from_secs(60))
             .await
     }
-    pub async fn review(&self, id: &str) -> Result<ReviewItem> {
+    pub async fn review(&self, id: &str) -> Result<crate::gate::Released<ReviewItem>> {
         self.get_json(&format!("/api/v1/reviews/{}", path_segment(id)))
             .await
+            .map(released)
     }
     pub async fn resolve_review(&self, r: &ResolveRequest) -> Result<ResolveResponse> {
         self.call(
@@ -689,12 +703,13 @@ impl DaemonClient {
         )
         .await
     }
-    pub async fn merge(&self, r: &MergeRequest) -> Result<MergeResponse> {
+    pub async fn merge(&self, r: &MergeRequest) -> Result<crate::gate::Released<MergeResponse>> {
         self.call("/api/v1/memories/merge", r, Duration::from_secs(10))
             .await
+            .map(released)
     }
-    pub async fn stats(&self) -> Result<Stats> {
-        self.get_json("/api/v1/stats").await
+    pub async fn stats(&self) -> Result<crate::gate::Released<Stats>> {
+        self.get_json("/api/v1/stats").await.map(released)
     }
     /// The read log's rows (read guard A1), newest first.
     pub async fn gate_log(
@@ -765,9 +780,10 @@ impl DaemonClient {
     pub async fn compat_call(
         &self,
         r: &crate::compat::CompatCall,
-    ) -> Result<crate::compat::CompatResult> {
+    ) -> Result<crate::gate::Released<crate::compat::CompatResult>> {
         self.call("/api/v1/compat/call", r, Duration::from_secs(10))
             .await
+            .map(released)
     }
     /// The running import's progress, or the last one's outcome.
     pub async fn import_status(&self) -> Result<alice_core::import::ImportStatus> {
@@ -912,7 +928,7 @@ impl DaemonClient {
         &self,
         q: &BriefingQuery,
         timeout: Duration,
-    ) -> Result<Option<String>> {
+    ) -> Result<crate::gate::Released<Option<String>>> {
         let mut qs = url::form_urlencoded::Serializer::new(String::new());
         for (key, value) in [
             ("source", &q.source),
@@ -936,10 +952,14 @@ impl DaemonClient {
             .map_err(transport)?;
         let status = resp.status();
         if status == reqwest::StatusCode::NO_CONTENT {
-            return Ok(None);
+            return Ok(released(None));
         }
         if status.is_success() {
-            return resp.text().await.map(Some).map_err(transport);
+            return resp
+                .text()
+                .await
+                .map(|t| released(Some(t)))
+                .map_err(transport);
         }
         let body: serde_json::Value = resp.json().await.unwrap_or_default();
         Err(error_from(status, &body))
@@ -1482,7 +1502,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(found.text.unwrap().contains("the client round trip works"));
+        assert!(found.text.clone().unwrap().contains("the client round trip works"));
         let ctx = c
             .context(&ContextRequest {
                 project: Some("clientproj".into()),
@@ -1504,7 +1524,7 @@ mod tests {
         update.author.agent = Some("my agent/2".into());
         let updated = c.update(&update).await.unwrap();
         assert_eq!(updated.memory.id, id);
-        let event = updated.event_id.expect("the update's event");
+        let event = updated.event_id.clone().expect("the update's event");
         // Filters that need escaping in a query string arrive intact.
         let mine = c
             .events(&EventsRequest {
@@ -2230,4 +2250,9 @@ mod tests {
             libc::kill(pid, libc::SIGTERM);
         }
     }
+}
+
+/// An answer of the daemon's read API: the daemon's gate released it (read guard A2).
+fn released<T>(t: T) -> crate::gate::Released<T> {
+    crate::gate::released_by_daemon(t)
 }

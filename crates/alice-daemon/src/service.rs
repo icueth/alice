@@ -8,7 +8,7 @@ use crate::capture::{CaptureCtl, PassInput, PassReport};
 use crate::capture::{CaptureWorker, LocalCaptureConfig, LocalCaptureCounts};
 use crate::config::SettingsHandle;
 use crate::embedding::{self, Builder, EmbeddingCtl};
-use crate::gate::{Audience, Item, Outcome, Path as GatePath};
+use crate::gate::{Audience, Guard, Item, Outcome, Path as GatePath, Released, Subject};
 use crate::importer::{self, ImportEnv, ImportSlot};
 use crate::judge_http::{DaemonJevPolicy, JudgeHub};
 use crate::judge_worker::{JudgeWorkerConfig, spawn_judge_worker};
@@ -26,6 +26,8 @@ use alice_core::api::*;
 use alice_core::embed::Embedder;
 use alice_core::error::{AliceError, Result};
 use alice_core::ids::new_id;
+use alice_core::settings::GateMode;
+use alice_core::store::gate_labels::{self, Marks};
 use alice_core::judge::jev::{JevPolicy, JevTransport};
 use alice_core::judge::{Judge, JudgeError, JudgeMemory, RELEVANCE_ANSWERS, RELEVANCE_PARTIAL};
 use alice_core::model::{Author, Kind, limits};
@@ -602,6 +604,9 @@ pub struct ServiceOptions {
     /// for when its hook gave no transcript path. `None`: never looked for (the default, so
     /// tests touch nothing outside their home); [`ServiceOptions::process_env`] sets it.
     pub codex_home: Option<PathBuf>,
+    /// Tests (read guard A2, §2.10): the gate's decision on the item with this id panics, to
+    /// show that it is held with a minimal label and nothing else changes.
+    pub gate_fault: Option<String>,
 }
 
 impl Default for ServiceOptions {
@@ -630,6 +635,7 @@ impl Default for ServiceOptions {
             embedder_factory: None,
             reembed_retry_wait: Duration::from_secs(2),
             precise_clock: None,
+            gate_fault: None,
             tenant: false,
             free_space: None,
             team_store: false,
@@ -870,6 +876,8 @@ pub struct Service {
     threads: Mutex<Option<Threads>>,
     /// The read log (read guard A1): what each read gave an agent's chat.
     gate: crate::gate::GateLog,
+    /// Why the gate's marks could not be read the last time (read guard A2, `alice doctor`).
+    gate_marks_error: Mutex<Option<String>>,
     resolver: ProjectResolver,
     /// The health every event-stream client sends: read at most once per `health_tick`.
     stream_health: tokio::sync::Mutex<Option<(Instant, Health)>>,
@@ -1588,6 +1596,7 @@ impl Service {
             vector_readers,
             writer,
             gate,
+            gate_marks_error: Mutex::new(None),
             index,
             active,
             embedding: embedding_ctl,
@@ -2390,13 +2399,21 @@ impl Service {
     }
 
     pub async fn recall(&self, req: RecallRequest) -> Result<RecallResponse> {
-        self.recall_for(req, &Audience::internal()).await
+        self.recall_for(req, &Audience::internal())
+            .await
+            .map(Released::into_inner)
     }
 
     /// [`recall`](Self::recall) for `aud`: what it gives is recorded in the read log (P3, P4,
     /// P5), and related memories of other projects are fenced off as `gate.related` says.
-    pub async fn recall_for(&self, req: RecallRequest, aud: &Audience) -> Result<RecallResponse> {
+    pub async fn recall_for(
+        &self,
+        req: RecallRequest,
+        aud: &Audience,
+    ) -> Result<Released<RecallResponse>> {
         let _busy = self.activity.enter();
+        refuse_off(aud)?;
+        let marks = self.marks_for(aud).await;
         let limit = req
             .limit
             .unwrap_or(limits::DEFAULT_RECALL_LIMIT)
@@ -2438,6 +2455,12 @@ impl Service {
         // embedded: a remote embedder gets the query only if the project may use it.)
         let explicit = explicit_slug(req.project.as_deref()).is_some();
         let choice = self.choose(req.scope()).await?;
+        // A call that names a project is still read from the chat's own project (§2.9).
+        let own_chat = if explicit && matches!(&marks, Ok(m) if !m.projects.is_empty()) {
+            self.chat_of(req.scope()).await
+        } else {
+            None
+        };
         let team_task = self.start_team_recall(&req, &choice, limit);
         let mut notes: Vec<String> = Vec::new();
         let vector = match &index {
@@ -2651,6 +2674,10 @@ impl Service {
                 h.cloud_ok = Some(allowed.contains(&h.project));
             }
         }
+        // Read guard A2: after the ranking and the judge, before the pack (§2.1).
+        let chat = if explicit { own_chat } else { Some(slug.clone()) };
+        let guard = self.guard_with(aud, chat, marks);
+        let verdicts = self.gate_search(&guard, &mut out, &judged_query).await;
         let mut items: Vec<Item> = Vec::new();
         let dropped = std::mem::take(&mut out.related_dropped);
         let (response, touched) = match format {
@@ -2660,7 +2687,7 @@ impl Service {
                 let shown = &out.hits[..out.hits.len() - omitted];
                 if logging {
                     for (h, bytes) in shown.iter().zip(&packed.blocks) {
-                        items.push(hit_item(h, *bytes));
+                        items.push(hit_item(h, *bytes).with_verdict(verdict_of(&verdicts, &h.id)));
                     }
                     for ((r, p), bytes) in out
                         .related
@@ -2668,7 +2695,10 @@ impl Service {
                         .zip(&out.related_projects)
                         .zip(&packed.related)
                     {
-                        items.push(related_item(&r.id, p, Outcome::Full, *bytes));
+                        items.push(
+                            related_item(&r.id, p, Outcome::Full, *bytes)
+                                .with_verdict(verdict_of(&verdicts, &r.id)),
+                        );
                     }
                 }
                 let touched = returned_memories(out.memory_seqs.clone(), shown);
@@ -2701,11 +2731,14 @@ impl Service {
                 if logging {
                     for h in &response.results {
                         let bytes = serde_json::to_string(h).map_or(0, |s| s.len());
-                        items.push(hit_item(h, bytes));
+                        items.push(hit_item(h, bytes).with_verdict(verdict_of(&verdicts, &h.id)));
                     }
                     for (r, p) in response.related.iter().zip(&related_projects) {
                         let bytes = serde_json::to_string(r).map_or(0, |s| s.len());
-                        items.push(related_item(&r.id, p, Outcome::Full, bytes));
+                        items.push(
+                            related_item(&r.id, p, Outcome::Full, bytes)
+                                .with_verdict(verdict_of(&verdicts, &r.id)),
+                        );
                     }
                 }
                 response.reranked = reranked;
@@ -2728,7 +2761,7 @@ impl Service {
             }
             self.gate.record(aud, response.project.as_deref(), items);
         }
-        Ok(response)
+        Ok(guard.release(response))
     }
 
     /// Precise mode (spec §4.4 step 4): the judge grades the top `PRECISE_TOP` results of every
@@ -3041,53 +3074,98 @@ impl Service {
     }
 
     pub async fn context(&self, req: ContextRequest) -> Result<ContextResponse> {
-        Ok(self.context_items(req, GatePath::P1).await?.0)
+        Ok(self
+            .context_items(req, GatePath::P1, &Audience::internal())
+            .await?
+            .0
+            .into_inner())
     }
 
-    /// [`context`](Self::context) for `aud`, recorded in the read log (P1).
+    /// [`context`](Self::context) for `aud`, through the read gate and recorded in the read log
+    /// (P1).
     pub async fn context_for(
         &self,
         req: ContextRequest,
         aud: &Audience,
-    ) -> Result<ContextResponse> {
-        let (out, items) = self.context_items(req, GatePath::P1).await?;
-        self.record(aud, Some(&out.project), items, out.text.len(), GatePath::P1);
+    ) -> Result<Released<ContextResponse>> {
+        let (out, items) = self.context_items(req, GatePath::P1, aud).await?;
+        let (project, len) = (out.get().project.clone(), out.get().text.len());
+        self.record(aud, Some(&project), items, len, GatePath::P1);
         Ok(out)
     }
 
-    /// The briefing and what it shows, as read-log items on `path` (P1, or P2 for the briefing).
+    /// The briefing for `aud` and what it shows, as read-log items on `path` (P1, or P2 for the
+    /// briefing). The gate decides on each memory before it is rendered (§2.1): a held one is a
+    /// one-line label in its place.
     async fn context_items(
         &self,
         req: ContextRequest,
         path: GatePath,
-    ) -> Result<(ContextResponse, Vec<Item>)> {
+        aud: &Audience,
+    ) -> Result<(Released<ContextResponse>, Vec<Item>)> {
         let _busy = self.activity.enter();
+        refuse_off(aud)?;
+        let marks = self.marks_for(aud).await;
         let max_tokens = req.max_tokens.unwrap_or(limits::DEFAULT_CONTEXT_TOKENS);
         let explicit = explicit_slug(req.project.as_deref()).is_some();
         let choice = self.choose(req.scope()).await?;
+        let own_chat = if explicit && matches!(&marks, Ok(m) if !m.projects.is_empty()) {
+            self.chat_of(req.scope()).await
+        } else {
+            None
+        };
         let team_task = self.start_team_context(&req, &choice, max_tokens);
-        let (mut out, shown) = self
+        let (mode, fault, who) = (
+            self.settings().gate.mode,
+            self.opts.gate_fault.clone(),
+            aud.clone(),
+        );
+        let (guard, mut out, shown, verdicts) = self
             .read(move |c| {
                 let scope = ProjectResolver::read_scope(c, choice, explicit)?;
+                let chat = if explicit {
+                    own_chat
+                } else {
+                    Some(scope.project.slug.clone())
+                };
+                let guard = Guard::new(mode, &who, chat, marks).with_fault(fault);
+                let verdicts = std::cell::RefCell::new(Verdicts::new());
+                let hold = |m: &alice_core::model::Memory| {
+                    if guard.passes_all() {
+                        return None;
+                    }
+                    let v = guard.decide(
+                        &Subject::new(&m.id, &m.project, &m.title, &m.body).topics(&m.topics),
+                    );
+                    verdicts.borrow_mut().insert(m.id.clone(), v.log());
+                    v.held()
+                };
                 // A placeholder project (never written to) gets the hint and the global preferences.
-                let (text, shown) = alice_core::context::build_with_items(
+                let (text, shown) = alice_core::context::build_gated(
                     c,
                     &scope.project,
                     max_tokens,
                     chrono::Utc::now(),
+                    &hold,
                 )?;
+                let verdicts = verdicts.into_inner();
                 Ok((
+                    guard,
                     ContextResponse {
                         project: scope.project.slug,
                         text,
                     },
                     shown,
+                    verdicts,
                 ))
             })
             .await?;
         let mut items: Vec<Item> = shown
             .into_iter()
-            .map(|i| Item::full(path, i.id, Some(i.project), i.bytes))
+            .map(|i| {
+                let v = verdict_of(&verdicts, &i.id);
+                Item::full(path, i.id, Some(i.project), i.bytes).with_verdict(v)
+            })
             .collect();
         if let Some(task) = team_task {
             match task.await {
@@ -3104,7 +3182,7 @@ impl Service {
                 _ => out.text.push_str(&format!("\n({NOTE_TEAM_LATE})\n")),
             }
         }
-        Ok((out, items))
+        Ok((guard.release(out), items))
     }
 
     /// Records `items` for `aud` (when the log is on); an answer that showed none is recorded
@@ -3137,6 +3215,18 @@ impl Service {
         path: GatePath,
         answer: &T,
     ) {
+        self.record_json_with(aud, chat_project, path, answer, Verdicts::new());
+    }
+
+    /// [`record_json`](Self::record_json), with the gate's verdict on its items by id.
+    pub(crate) fn record_json_with<T: serde::Serialize>(
+        &self,
+        aud: &Audience,
+        chat_project: Option<&str>,
+        path: GatePath,
+        answer: &T,
+        verdicts: Verdicts,
+    ) {
         if !aud.logged() || !self.settings().gate.log {
             return;
         }
@@ -3146,8 +3236,133 @@ impl Service {
         self.gate.record_later(
             aud,
             chat_project,
-            Box::new(move || json_answer_items(&body, path)),
+            Box::new(move || {
+                let mut items = json_answer_items(&body, path);
+                if !verdicts.is_empty() {
+                    for i in &mut items {
+                        if let Some(id) = &i.id
+                            && let Some(v) = verdicts.get(id)
+                        {
+                            i.outcome = v.0;
+                            i.category = v.1.clone();
+                        }
+                    }
+                }
+                items
+            }),
         );
+    }
+
+    // ------------------------------------------------------------------ read guard A2
+
+    /// The gate's marks for one call by `aud`, in one read. None are read for Alice's own
+    /// reads or with `gate.mode = off`. A failure is kept for `alice doctor`, and the gate then
+    /// holds every item (§2.10).
+    pub(crate) async fn marks_for(&self, aud: &Audience) -> std::result::Result<Marks, String> {
+        if !aud.logged() || self.settings().gate.mode == GateMode::Off {
+            return Ok(Marks::default());
+        }
+        let r = match self.read(|c| Ok(gate_labels::load(c))).await {
+            Ok(Ok(m)) => Ok(m),
+            Ok(Err(e)) | Err(e) => Err(e.to_string()),
+        };
+        match &r {
+            Err(e) => {
+                tracing::error!(error = %e, "the read gate's marks cannot be read: every item is held");
+                *self.gate_marks_error.lock() = Some(e.clone());
+            }
+            Ok(_) => {
+                if self.gate_marks_error.lock().is_some() {
+                    *self.gate_marks_error.lock() = None;
+                }
+            }
+        }
+        r
+    }
+
+    /// The gate of one call by `aud` from a chat of `chat`; a reader at level `off` is refused.
+    async fn guard_for(&self, aud: &Audience, chat: Option<String>) -> Result<Guard> {
+        refuse_off(aud)?;
+        let marks = self.marks_for(aud).await;
+        Ok(self.guard_with(aud, chat, marks))
+    }
+
+    pub(crate) fn guard_with(
+        &self,
+        aud: &Audience,
+        chat: Option<String>,
+        marks: std::result::Result<Marks, String>,
+    ) -> Guard {
+        Guard::new(self.settings().gate.mode, aud, chat, marks)
+            .with_fault(self.opts.gate_fault.clone())
+    }
+
+    /// The project a chat is in: its working directory's, or its hint's (never the `project`
+    /// a call names, which is what it asks about). Asked only when a project is marked.
+    pub(crate) async fn chat_of(&self, scope: Scope<'_>) -> Option<String> {
+        let own = Scope {
+            project: None,
+            ..scope
+        };
+        match self.choose(own).await.ok()? {
+            ProjectChoice::Slug(s) => Some(s),
+            ProjectChoice::Detected(r) => Some(r.slug),
+            ProjectChoice::Fallback => Some("global".to_string()),
+        }
+    }
+
+    /// Why the gate's marks could not be read the last time they were asked for (`doctor`).
+    pub fn gate_marks_error(&self) -> Option<String> {
+        self.gate_marks_error.lock().clone()
+    }
+
+    /// The gate's verdict on each result and related memory of a search, after the ranking and
+    /// before the pack (§2.1): a held one gets its label (`held`), the others are untouched.
+    /// The verdicts are returned for the read log, by id.
+    async fn gate_search(&self, guard: &Guard, out: &mut SearchOutput, query: &str) -> Verdicts {
+        let mut verdicts = Verdicts::new();
+        if guard.passes_all() {
+            return verdicts;
+        }
+        // Labels without titles (`always` projects) show topics; related memories are known by
+        // their project's id.
+        let need_topics: Vec<String> = out
+            .hits
+            .iter()
+            .filter(|h| h.tier == Tier::Knowledge && guard.is_always(&h.project))
+            .map(|h| h.id.clone())
+            .collect();
+        let pids = out.related_projects.clone();
+        let (topics, slugs) = self
+            .read(move |c| Ok((topics_of(c, &need_topics)?, slugs_of(c, &pids)?)))
+            .await
+            .unwrap_or_default();
+        for h in &mut out.hits {
+            let content = h.body.as_deref().unwrap_or(&h.snippet);
+            let t = topics.get(&h.id).map(Vec::as_slice).unwrap_or(&[]);
+            let v = guard.decide(&Subject::new(&h.id, &h.project, &h.title, content).topics(t));
+            verdicts.insert(h.id.clone(), v.log());
+            if let Some(mut held) = v.held() {
+                if h
+                    .matched
+                    .iter()
+                    .any(|m| matches!(m, MatchVia::Words | MatchVia::Code))
+                {
+                    held.matched_terms = alice_core::held::query_terms_in(
+                        query,
+                        &format!("{} {content}", h.title),
+                    );
+                }
+                h.held = Some(held);
+            }
+        }
+        for (r, pid) in out.related.iter_mut().zip(&out.related_projects) {
+            let slug = slugs.get(pid).map(String::as_str).unwrap_or("");
+            let v = guard.decide(&Subject::new(&r.id, slug, &r.title, ""));
+            verdicts.insert(r.id.clone(), v.log());
+            r.held = v.held();
+        }
+        verdicts
     }
 
     /// How the read log is doing since the daemon started (`alice doctor`).
@@ -3175,64 +3390,286 @@ impl Service {
         self.read(move |c| crate::gate::query(c, &q)).await
     }
 
-    /// [`get`](Self::get) for `aud`, recorded in the read log (P6).
-    pub async fn get_for(&self, req: GetRequest, aud: &Audience) -> Result<GetResponse> {
-        let out = self.get(req).await?;
-        self.record_json(aud, None, GatePath::P6, &out.memories);
-        Ok(out)
+    /// [`get`](Self::get) for `aud`, recorded in the read log (P6). Asking by id is the request
+    /// (§2.7): every memory and chunk comes whole whatever its marks, in this one call; only an
+    /// item the gate fails on comes without its content.
+    pub async fn get_for(&self, req: GetRequest, aud: &Audience) -> Result<Released<GetResponse>> {
+        let guard = self.guard_for(aud, None).await?;
+        let mut out = self.get(req).await?;
+        let mut verdicts = Verdicts::new();
+        if !guard.passes_all() {
+            for f in &mut out.memories {
+                let m = &mut f.memory;
+                let v = guard.decide_explicit(&Subject::new(&m.id, &m.project, &m.title, &m.body));
+                verdicts.insert(m.id.clone(), v.log());
+                if let Some(h) = v.held() {
+                    withhold_memory(f, h);
+                }
+            }
+            for ch in &mut out.chunks {
+                let v = guard.decide_explicit(&Subject::new(&ch.id, &ch.project, "", &ch.text));
+                verdicts.insert(ch.id.clone(), v.log());
+                if let Some(h) = v.held() {
+                    ch.text = String::new();
+                    ch.held = Some(h);
+                }
+            }
+        }
+        let logged = (&out.memories, &out.chunks);
+        self.record_json_with(aud, None, GatePath::P6, &logged, verdicts);
+        Ok(guard.release(out))
     }
 
-    /// [`facts`](Self::facts) for `aud`, recorded in the read log (P7).
-    pub async fn facts_for(&self, req: FactsRequest, aud: &Audience) -> Result<FactsResponse> {
-        let out = self.facts(req).await?;
-        self.record_json(aud, None, GatePath::P7, &out);
-        Ok(out)
+    /// [`facts`](Self::facts) for `aud`, through the gate and recorded in the read log (P7). A
+    /// fact belongs to no project: it takes the marks of the memory it cites as its source
+    /// (§2.9). A held fact keeps its id, subject and predicate; its object is the label. The
+    /// call says no chat project, so an `outside` project's facts are held here.
+    pub async fn facts_for(
+        &self,
+        req: FactsRequest,
+        aud: &Audience,
+    ) -> Result<Released<FactsResponse>> {
+        let guard = self.guard_for(aud, None).await?;
+        let mut out = self.facts(req).await?;
+        let verdicts = self.gate_facts(&guard, &mut out.facts).await;
+        if verdicts.values().any(|v| v.0 == Outcome::Held) {
+            out.text = facts_text(&out.entity, &out.facts);
+        }
+        self.record_json_with(aud, None, GatePath::P7, &out, verdicts);
+        Ok(guard.release(out))
     }
 
-    /// [`update`](Self::update) for `aud`: the memory it answers with is recorded (P8).
-    pub async fn update_for(&self, req: UpdateRequest, aud: &Audience) -> Result<MemoryFull> {
-        let out = self.update(req).await?;
-        self.record_json(aud, None, GatePath::P8, &out);
-        Ok(out)
+    /// The gate's verdict on facts, by the memory each cites as its source.
+    pub(crate) async fn gate_facts(&self, guard: &Guard, facts: &mut [kg::Fact]) -> Verdicts {
+        let mut verdicts = Verdicts::new();
+        if guard.passes_all() || facts.is_empty() {
+            return verdicts;
+        }
+        let ids: Vec<String> = facts
+            .iter()
+            .filter_map(|f| f.source_memory_id.clone())
+            .collect();
+        let subjects = self
+            .read(move |c| subjects_of(c, &ids))
+            .await
+            .unwrap_or_default();
+        for f in facts {
+            let Some(src) = f.source_memory_id.clone() else {
+                continue;
+            };
+            let info = subjects.get(&src).cloned().unwrap_or_default();
+            let content = format!("{} {} {}", f.subject, f.predicate, f.object);
+            let s = Subject {
+                id: &src,
+                project: &info.project,
+                title: &info.title,
+                topics: &info.topics,
+                full_tokens: alice_core::normalize::estimate_tokens(&content),
+            };
+            let v = guard.decide(&s);
+            verdicts.insert(f.id.clone(), v.log());
+            if let Some(h) = v.held() {
+                f.object = if h.label.is_empty() {
+                    format!("held: {}", h.reason)
+                } else {
+                    format!("held: {} · {}", h.reason, h.label)
+                };
+                f.object_is_entity = false;
+                f.held = Some(h);
+            }
+        }
+        verdicts
     }
 
-    /// [`events`](Self::events) for `aud`: the history is content (texts before and after).
-    pub async fn events_for(&self, req: EventsRequest, aud: &Audience) -> Result<Vec<EventRow>> {
-        let out = self.events(req).await?;
-        self.record_json(aud, None, GatePath::History, &out);
-        Ok(out)
+    /// [`update`](Self::update) for `aud`: the memory it answers with goes through the gate
+    /// (P8, §2.7: a write is not a request to read).
+    pub async fn update_for(&self, req: UpdateRequest, aud: &Audience) -> Result<Released<MemoryFull>> {
+        let guard = self.guard_for(aud, None).await?;
+        let mut out = self.update(req).await?;
+        let mut verdicts = Verdicts::new();
+        if !guard.passes_all() {
+            let m = &out.memory;
+            let v = guard.decide(&Subject::new(&m.id, &m.project, &m.title, &m.body).topics(&m.topics));
+            verdicts.insert(m.id.clone(), v.log());
+            if let Some(h) = v.held() {
+                withhold_memory(&mut out, h);
+            }
+        }
+        self.record_json_with(aud, None, GatePath::P8, &out, verdicts);
+        Ok(guard.release(out))
     }
 
-    /// [`reviews`](Self::reviews) for `aud`, recorded in the read log (P9).
-    pub async fn reviews_for(&self, q: ReviewQuery, aud: &Audience) -> Result<Vec<ReviewItem>> {
-        let out = self.reviews(q).await?;
-        self.record_json(aud, None, GatePath::P9, &out);
-        Ok(out)
+    /// [`merge`](Self::merge) for `aud`: its answer is ids (P8 holds nothing back).
+    pub async fn merge_for(&self, req: MergeRequest, aud: &Audience) -> Result<Released<MergeResponse>> {
+        let guard = self.guard_for(aud, None).await?;
+        Ok(guard.release(self.merge(req).await?))
     }
 
-    /// [`review`](Self::review) for `aud`, recorded in the read log (P9).
-    pub async fn review_for(&self, id: String, aud: &Audience) -> Result<ReviewItem> {
-        let out = self.review(id).await?;
-        self.record_json(aud, None, GatePath::P9, &out);
-        Ok(out)
+    /// [`events`](Self::events) for `aud`: the history is content (texts before and after), so
+    /// an event of a held memory (or of a fact citing one) keeps its fields but not its texts.
+    pub async fn events_for(
+        &self,
+        req: EventsRequest,
+        aud: &Audience,
+    ) -> Result<Released<Vec<EventRow>>> {
+        let guard = self.guard_for(aud, None).await?;
+        let mut out = self.events(req).await?;
+        let verdicts = self.gate_events(&guard, &mut out).await;
+        self.record_json_with(aud, None, GatePath::History, &out, verdicts);
+        Ok(guard.release(out))
+    }
+
+    /// [`events_for`](Self::events_for) for the events of the history stream, one at a time.
+    pub async fn event_for(&self, event: EventRow, aud: &Audience) -> Result<Released<EventRow>> {
+        let guard = self.guard_for(aud, None).await?;
+        let mut out = vec![event];
+        let verdicts = self.gate_events(&guard, &mut out).await;
+        let ev = out.pop().unwrap_or_else(|| unreachable!("one event in, one out"));
+        self.record_json_with(aud, None, GatePath::History, &ev, verdicts);
+        Ok(guard.release(ev))
+    }
+
+    async fn gate_events(&self, guard: &Guard, events: &mut [EventRow]) -> Verdicts {
+        let mut verdicts = Verdicts::new();
+        if guard.passes_all() || events.is_empty() {
+            return verdicts;
+        }
+        let targets: Vec<(String, String)> = events
+            .iter()
+            .map(|e| (e.target_type.clone(), e.target_id.clone()))
+            .collect();
+        let subjects = self
+            .read(move |c| {
+                // A relation's event is the fact's: it takes the marks of its source memory.
+                let mut ids: Vec<String> = Vec::new();
+                let mut via: HashMap<String, String> = HashMap::new();
+                let mut stmt = c.prepare_cached(
+                    "SELECT source_memory_id FROM relations WHERE id = ?1",
+                )?;
+                for (t, id) in &targets {
+                    if t == "relation" {
+                        if let Some(Some(src)) = stmt
+                            .query_row([id], |r| r.get::<_, Option<String>>(0))
+                            .optional()?
+                        {
+                            via.insert(id.clone(), src.clone());
+                            ids.push(src);
+                        }
+                    } else {
+                        ids.push(id.clone());
+                    }
+                }
+                Ok((subjects_of(c, &ids)?, via))
+            })
+            .await;
+        let (subjects, via) = match subjects {
+            Ok(s) => s,
+            // Unreadable: every event's texts are held (fail closed).
+            Err(_) => Default::default(),
+        };
+        for e in events.iter_mut() {
+            let key = via.get(&e.target_id).unwrap_or(&e.target_id).clone();
+            let Some(info) = subjects.get(&key) else {
+                if e.target_type != "memory" && e.target_type != "relation" {
+                    continue;
+                }
+                // A memory or fact not found (deleted since): its project is unknown, so only a
+                // person's mark on it can hold it.
+                let s = Subject::new(&key, "", "", "");
+                let v = guard.decide(&s);
+                verdicts.insert(e.id.clone(), v.log());
+                if let Some(h) = v.held() {
+                    withhold_event(e, h);
+                }
+                continue;
+            };
+            let v = guard.decide(&info.subject(&key));
+            verdicts.insert(e.id.clone(), v.log());
+            if let Some(h) = v.held() {
+                withhold_event(e, h);
+            }
+        }
+        verdicts
+    }
+
+    /// [`reviews`](Self::reviews) for `aud`, through the gate and recorded in the read log (P9).
+    pub async fn reviews_for(
+        &self,
+        q: ReviewQuery,
+        aud: &Audience,
+    ) -> Result<Released<Vec<ReviewItem>>> {
+        let guard = self.guard_for(aud, None).await?;
+        let mut out = self.reviews(q).await?;
+        let verdicts = self.gate_reviews(&guard, &mut out).await;
+        self.record_json_with(aud, None, GatePath::P9, &out, verdicts);
+        Ok(guard.release(out))
+    }
+
+    /// [`review`](Self::review) for `aud`, through the gate and recorded in the read log (P9).
+    pub async fn review_for(&self, id: String, aud: &Audience) -> Result<Released<ReviewItem>> {
+        let guard = self.guard_for(aud, None).await?;
+        let mut out = vec![self.review(id).await?];
+        let verdicts = self.gate_reviews(&guard, &mut out).await;
+        let item = out.pop().unwrap_or_else(|| unreachable!("one item in, one out"));
+        self.record_json_with(aud, None, GatePath::P9, &item, verdicts);
+        Ok(guard.release(item))
+    }
+
+    /// A review item about a held memory keeps its id, type and choices; its payload (texts of
+    /// the memories) is left out and its subjects show labels.
+    async fn gate_reviews(&self, guard: &Guard, items: &mut [ReviewItem]) -> Verdicts {
+        let mut verdicts = Verdicts::new();
+        if guard.passes_all() || items.is_empty() {
+            return verdicts;
+        }
+        let ids: Vec<String> = items
+            .iter()
+            .flat_map(|i| i.subjects.iter().map(|s| s.id.clone()))
+            .collect();
+        let subjects = self
+            .read(move |c| subjects_of(c, &ids))
+            .await
+            .unwrap_or_default();
+        for item in items.iter_mut() {
+            let mut first: Option<alice_core::held::Held> = None;
+            for s in &mut item.subjects {
+                let info = subjects.get(&s.id).cloned().unwrap_or_default();
+                let v = guard.decide(&info.subject(&s.id));
+                let log = v.log();
+                if let Some(h) = v.held() {
+                    s.title = h.label.clone();
+                    first.get_or_insert(h);
+                } else if log.1.is_some() && first.is_none() {
+                    verdicts.insert(item.id.clone(), log);
+                }
+            }
+            if let Some(h) = first {
+                verdicts.insert(item.id.clone(), (Outcome::Held, Some(h.category.clone())));
+                item.payload = serde_json::json!({});
+                item.held = Some(h);
+            }
+        }
+        verdicts
     }
 
     /// [`stats`](Self::stats) for `aud`, recorded in the read log (P9: project names).
-    pub async fn stats_for(&self, aud: &Audience) -> Result<Stats> {
+    pub async fn stats_for(&self, aud: &Audience) -> Result<Released<Stats>> {
+        let guard = self.guard_for(aud, None).await?;
         let out = self.stats().await?;
         // Counts and project names, no item: one row with the answer's size.
         let bytes = serde_json::to_string(&out).map_or(0, |s| s.len());
         self.record(aud, None, Vec::new(), bytes, GatePath::P9);
-        Ok(out)
+        Ok(guard.release(out))
     }
 
     /// [`projects`](Self::projects) for `aud`, recorded in the read log (P9: project names).
-    pub async fn projects_for(&self, aud: &Audience) -> Result<Vec<ResolvedProject>> {
+    pub async fn projects_for(&self, aud: &Audience) -> Result<Released<Vec<ResolvedProject>>> {
+        let guard = self.guard_for(aud, None).await?;
         let out = self.projects().await?;
         // A project is not an item: one row with the answer's size.
         let bytes = serde_json::to_string(&out).map_or(0, |s| s.len());
         self.record(aud, None, Vec::new(), bytes, GatePath::P9);
-        Ok(out)
+        Ok(guard.release(out))
     }
 
     /// Memories by id. A duplicate that was merged into another memory is answered with the
@@ -3323,6 +3760,35 @@ impl Service {
                     shown.push(survivor.id.clone());
                     out.memories.push(full(c, survivor, req.include_provenance)?);
                 }
+            }
+            // An id no memory has may be a raw chunk's (a recall's `raw` result).
+            if !out.missing.is_empty() {
+                let mut stmt = c.prepare_cached(
+                    "SELECT c.id, c.source_id, p.slug, c.text, c.created_at FROM chunks c
+                       JOIN projects p ON p.id = c.project_id WHERE c.id = ?1 OR c.legacy_id = ?1
+                     ORDER BY c.seq LIMIT 1",
+                )?;
+                let mut still = Vec::new();
+                for id in std::mem::take(&mut out.missing) {
+                    let found = stmt
+                        .query_row([&id], |r| {
+                            Ok(ChunkFull {
+                                id: r.get(0)?,
+                                source_id: r.get(1)?,
+                                project: r.get(2)?,
+                                text: r.get(3)?,
+                                created_at: r.get(4)?,
+                                held: None,
+                            })
+                        })
+                        .optional()?;
+                    match found {
+                        Some(ch) if !out.chunks.iter().any(|x| x.id == ch.id) => out.chunks.push(ch),
+                        Some(_) => {}
+                        None => still.push(id),
+                    }
+                }
+                out.missing = still;
             }
             Ok(out)
         })
@@ -3453,27 +3919,7 @@ impl Service {
         let _busy = self.activity.enter();
         self.read(move |c| {
             let facts = kg::query_facts(c, &req)?;
-            let mut text = String::new();
-            if facts.is_empty() {
-                text.push_str(&format!("No facts about \"{}\".\n", req.entity));
-            }
-            for f in &facts {
-                let day = |t: &str| t.chars().take(10).collect::<String>();
-                let until = f
-                    .valid_to
-                    .as_deref()
-                    .map(|t| format!(" until {}", day(t)))
-                    .unwrap_or_default();
-                text.push_str(&format!(
-                    "- {} {} {} (since {}{}) [{}]\n",
-                    f.subject,
-                    f.predicate,
-                    f.object,
-                    day(&f.valid_from),
-                    until,
-                    f.id
-                ));
-            }
+            let text = facts_text(&req.entity, &facts);
             Ok(FactsResponse {
                 entity: req.entity.clone(),
                 facts,
@@ -5133,7 +5579,9 @@ impl Service {
     /// or the `import:<slug>` placeholder when it is stored); a hint no stored project answers
     /// to gives the global briefing, because a read creates nothing. On a local daemon, `cwd`.
     pub async fn capture_briefing(&self, q: BriefingQuery) -> Result<Option<String>> {
-        self.capture_briefing_for(q, &Audience::internal()).await
+        self.capture_briefing_for(q, &Audience::internal())
+            .await
+            .map(Released::into_inner)
     }
 
     /// [`capture_briefing`](Self::capture_briefing) for `aud`, recorded in the read log (P2).
@@ -5141,12 +5589,13 @@ impl Service {
         &self,
         q: BriefingQuery,
         aud: &Audience,
-    ) -> Result<Option<String>> {
+    ) -> Result<Released<Option<String>>> {
         let _busy = self.activity.enter();
+        refuse_off(aud)?;
         if !self.settings().capture.briefing
             || matches!(q.source.as_deref().map(str::trim), Some("resume" | "fork"))
         {
-            return Ok(None);
+            return Ok(Guard::internal().release(None));
         }
         let req = if self.opts.tenant {
             let nonempty = |s: &Option<String>| s.clone().filter(|v| !v.trim().is_empty());
@@ -5185,8 +5634,12 @@ impl Service {
                 ..ContextRequest::default()
             }
         };
-        let (out, items) = self.context_items(req, GatePath::P2).await?;
-        let text = crate::capture::cut_at_line_end(&out.text, BRIEFING_MAX_CHARS).to_string();
+        let (out, items) = self.context_items(req, GatePath::P2, aud).await?;
+        let project = out.get().project.clone();
+        let out = out.map(|o| {
+            Some(crate::capture::cut_at_line_end(&o.text, BRIEFING_MAX_CHARS).to_string())
+        });
+        let text = out.get().as_deref().unwrap_or_default();
         // What the cut left out was not given.
         let items: Vec<Item> = items
             .into_iter()
@@ -5195,8 +5648,8 @@ impl Service {
                 None => text.contains("\n## Team memory\n"),
             })
             .collect();
-        self.record(aud, Some(&out.project), items, text.len(), GatePath::P2);
-        Ok(Some(text))
+        self.record(aud, Some(&project), items, text.len(), GatePath::P2);
+        Ok(out)
     }
 
     /// `alice capture distill <session>` (SP2 spec §8.3): the session (or capture source) is due
@@ -5681,7 +6134,13 @@ fn json_items(v: &serde_json::Value, path: GatePath, out: &mut Vec<Item>) {
                     .find_map(|k| m.get(*k).and_then(|x| x.as_str()))
                     .map(str::to_string);
                 let bytes = serde_json::to_string(v).map_or(0, |s| s.len());
-                out.push(Item::full(path, id, project, bytes));
+                let mut item = Item::full(path, id, project, bytes);
+                // A held item says so in its own JSON (read guard A2).
+                if let Some(h) = m.get("held").and_then(|h| h.as_object()) {
+                    item.outcome = Outcome::Held;
+                    item.category = h.get("category").and_then(|c| c.as_str()).map(String::from);
+                }
+                out.push(item);
                 return;
             }
             for x in m.values() {
@@ -5709,6 +6168,137 @@ fn recall_fence(
             scope.current_id().as_deref(),
         ),
     }
+}
+
+/// The text of a facts answer: one line per fact.
+fn facts_text(entity: &str, facts: &[kg::Fact]) -> String {
+    let mut text = String::new();
+    if facts.is_empty() {
+        text.push_str(&format!("No facts about \"{entity}\".\n"));
+    }
+    for f in facts {
+        let day = |t: &str| t.chars().take(10).collect::<String>();
+        let until = f
+            .valid_to
+            .as_deref()
+            .map(|t| format!(" until {}", day(t)))
+            .unwrap_or_default();
+        text.push_str(&format!(
+            "- {} {} {} (since {}{}) [{}]\n",
+            f.subject,
+            f.predicate,
+            f.object,
+            day(&f.valid_from),
+            until,
+            f.id
+        ));
+    }
+    text
+}
+
+/// An event of a held memory: its fields, without the texts before and after (the label
+/// stands as their title).
+fn withhold_event(e: &mut EventRow, h: alice_core::held::Held) {
+    let label = serde_json::json!({ "title": h.label });
+    e.before = e.before.as_ref().map(|_| label.clone());
+    e.after = e.after.as_ref().map(|_| label.clone());
+    e.held = Some(h);
+}
+
+/// A memory the gate holds in a JSON answer: its old fields, the label as its title, no body,
+/// and `held` (§2.6).
+fn withhold_memory(f: &mut MemoryFull, h: alice_core::held::Held) {
+    let m = &mut f.memory;
+    m.title = h.label.clone();
+    m.body = h.body_text(&m.id);
+    if h.is_error() || h.category == alice_core::held::category::PROJECT_ALWAYS {
+        m.topics.clear();
+    }
+    f.provenance.clear();
+    f.held = Some(h);
+}
+
+/// The gate's verdict on each item of an answer, as the read log records it, by id.
+pub(crate) type Verdicts = HashMap<String, (Outcome, Option<String>)>;
+
+/// The read log's outcome for `id` (released whole when the gate did not look at it).
+pub(crate) fn verdict_of(v: &Verdicts, id: &str) -> (Outcome, Option<String>) {
+    v.get(id).cloned().unwrap_or((Outcome::Full, None))
+}
+
+/// A reader that declared level `off` reads nothing (read guard A2, §2.13).
+pub(crate) fn refuse_off(aud: &Audience) -> Result<()> {
+    if aud.logged() && aud.level == crate::gate::Level::Off {
+        return Err(AliceError::invalid(
+            "reads from Alice are off for this chat (it declared X-Alice-Level: off, or ALICE_AUDIENCE_LEVEL=off); nothing was read",
+        ));
+    }
+    Ok(())
+}
+
+/// The topics of memories, by id.
+fn topics_of(c: &rusqlite::Connection, ids: &[String]) -> Result<HashMap<String, Vec<String>>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let mut stmt =
+        c.prepare_cached("SELECT topic FROM memory_topics WHERE memory_id = ?1 ORDER BY topic")?;
+    for id in ids {
+        let t: Vec<String> = stmt
+            .query_map([id], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        out.insert(id.clone(), t);
+    }
+    Ok(out)
+}
+
+/// The slugs of projects, by id.
+fn slugs_of(c: &rusqlite::Connection, ids: &[String]) -> Result<HashMap<String, String>> {
+    let mut out = HashMap::new();
+    let mut stmt = c.prepare_cached("SELECT slug FROM projects WHERE id = ?1")?;
+    for id in ids {
+        if out.contains_key(id) {
+            continue;
+        }
+        if let Some(s) = stmt.query_row([id], |r| r.get::<_, String>(0)).optional()? {
+            out.insert(id.clone(), s);
+        }
+    }
+    Ok(out)
+}
+
+/// What the gate needs of a stored memory, by the id it was asked by.
+#[derive(Debug, Clone, Default)]
+struct SubjectInfo {
+    project: String,
+    title: String,
+    topics: Vec<String>,
+    body: String,
+}
+
+impl SubjectInfo {
+    fn subject<'a>(&'a self, id: &'a str) -> Subject<'a> {
+        Subject::new(id, &self.project, &self.title, &self.body).topics(&self.topics)
+    }
+}
+
+/// [`SubjectInfo`] of memories (a legacy id finds its memory), by the id asked.
+fn subjects_of(c: &rusqlite::Connection, ids: &[String]) -> Result<HashMap<String, SubjectInfo>> {
+    let mut out = HashMap::new();
+    for m in memories::get_many(c, ids)? {
+        let info = SubjectInfo {
+            project: m.project.clone(),
+            title: m.title.clone(),
+            topics: m.topics.clone(),
+            body: m.body.clone(),
+        };
+        if let Some(l) = &m.legacy_id {
+            out.insert(l.clone(), info.clone());
+        }
+        out.insert(m.id.clone(), info);
+    }
+    Ok(out)
 }
 
 /// A recall result in the read log: a memory (P3) or a raw chunk (P4).

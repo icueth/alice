@@ -73,7 +73,6 @@ impl Level {
 
 /// An answer that went through the gate: the only thing a responder sends to a reader.
 #[derive(Debug, Clone, PartialEq)]
-#[must_use]
 pub struct Released<T>(T);
 
 impl<T> Released<T> {
@@ -88,6 +87,14 @@ impl<T> Released<T> {
     /// Reshapes what was released (packing, formatting). `f` sees only the released value.
     pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Released<U> {
         Released(f(self.0))
+    }
+}
+
+/// Reading what was released is free; only making one is not.
+impl<T> std::ops::Deref for Released<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
     }
 }
 
@@ -244,7 +251,10 @@ impl Guard {
     /// the reader declared nothing (every answer is then exactly what is stored).
     pub fn passes_all(&self) -> bool {
         let i = &self.inner;
-        !i.on || (i.level == Level::Full && matches!(&i.marks, Ok(m) if m.is_empty()))
+        !i.on
+            || (i.fault.is_none()
+                && i.level == Level::Full
+                && matches!(&i.marks, Ok(m) if m.is_empty()))
     }
 
     /// Whether marks are on a project (only then does a call's chat project matter).

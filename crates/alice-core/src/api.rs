@@ -364,6 +364,20 @@ pub struct LinkRef {
     pub direction: String,
 }
 
+/// A raw transcript chunk, whole (`get_memory` with a chunk's id).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ChunkFull {
+    pub id: String,
+    /// The capture source (session) it is part of.
+    pub source_id: String,
+    pub project: String,
+    pub text: String,
+    pub created_at: String,
+    /// Set when the read guard could not release it (its text is then empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<crate::held::Held>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct MemoryFull {
     pub memory: Memory,
@@ -388,6 +402,9 @@ pub struct MemoryFull {
 pub struct GetResponse {
     pub memories: Vec<MemoryFull>,
     pub missing: Vec<String>,
+    /// Raw transcript chunks asked for by id (a recall's `raw` result, read guard A2 §2.7).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunks: Vec<ChunkFull>,
     /// Ids that were asked for but are duplicates merged into another memory: `from` is the id
     /// asked for, `to` the survivor, which is in `memories`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -1095,7 +1095,7 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
                 client_project: None,
                 project_hint: None,
             };
-            let r = client(&home).await?.recall(&req).await?;
+            let r = client(&home).await?.recall(&req).await?.into_inner();
             print(json, &r, || recall_text(&r))
         }
         Command::Remember(a) => {
@@ -1150,7 +1150,7 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
                     client_project: None,
                     project_hint: None,
                 })
-                .await?;
+                .await?.into_inner();
             print(json, &r, || r.text.clone())
         }
         Command::Get(a) => {
@@ -1160,7 +1160,7 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
                     ids: a.ids,
                     include_provenance: a.provenance,
                 })
-                .await?;
+                .await?.into_inner();
             print(json, &r, || {
                 let mut s = String::new();
                 for m in &r.memories {
@@ -1240,7 +1240,7 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
                     update,
                     author: author(&a.agent),
                 })
-                .await?;
+                .await?.into_inner();
             print(json, &r, || {
                 let undo = r
                     .event_id
@@ -1269,7 +1269,7 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
                     as_of: a.as_of,
                     timeline: a.timeline,
                 })
-                .await?;
+                .await?.into_inner();
             print(json, &r, || r.text.clone())
         }
         Command::Fact(a) => {
@@ -1307,7 +1307,7 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
                     before: None,
                     limit: Some(a.limit),
                 })
-                .await?;
+                .await?.into_inner();
             print(json, &r, || {
                 r.iter()
                     .map(|e| {
@@ -1336,7 +1336,7 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
         }
         Command::Review { cmd } => review(&home, cmd, json).await,
         Command::Stats => {
-            let r = client(&home).await?.stats().await?;
+            let r = client(&home).await?.stats().await?.into_inner();
             print(json, &r, || stats_text(&r))
         }
         Command::Gate(GateCmd::Log {
@@ -1370,7 +1370,7 @@ async fn client_command(home: AliceHome, command: Command, json: bool) -> Result
         Command::Projects {
             cmd: None | Some(ProjectsCmd::List),
         } => {
-            let r = client(&home).await?.projects().await?;
+            let r = client(&home).await?.projects().await?.into_inner();
             print(json, &r, || {
                 r.iter()
                     .map(|p| format!("{}\t{}\n", p.slug, p.name))
@@ -1603,7 +1603,7 @@ async fn review(home: &AliceHome, c: Option<ReviewCmd>, json: bool) -> Result<()
                     offset: Some((page - 1) * limit),
                     ..Default::default()
                 })
-                .await?;
+                .await?.into_inner();
             let shown = items.len();
             if all {
                 items.extend(
@@ -1615,7 +1615,7 @@ async fn review(home: &AliceHome, c: Option<ReviewCmd>, json: bool) -> Result<()
                             offset: Some((page - 1) * limit),
                             ..Default::default()
                         })
-                        .await?,
+                        .await?.into_inner(),
                 );
             }
             let value = serde_json::json!({
@@ -1702,7 +1702,7 @@ async fn review(home: &AliceHome, c: Option<ReviewCmd>, json: bool) -> Result<()
             })
         }
         ReviewCmd::Show { id } => {
-            let r = client(home).await?.review(&id).await?;
+            let r = client(home).await?.review(&id).await?.into_inner();
             print(json, &r, || review_full(&r))
         }
         ReviewCmd::Resolve { id, choice } => {
