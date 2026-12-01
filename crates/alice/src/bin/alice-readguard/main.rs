@@ -60,6 +60,10 @@ enum Cmd {
         /// Apply the A2 marks (people's labels, project marks) before recording: a gate-on run.
         #[arg(long)]
         marks: bool,
+        /// With the marks, mark the "by project" group's project `outside --hide-titles`
+        /// instead of `outside` (implies `--marks`).
+        #[arg(long)]
+        marks_hidden: bool,
         /// Timed repeats of every call after the recording pass.
         #[arg(long, default_value_t = DEFAULT_REPEATS)]
         repeats: usize,
@@ -86,6 +90,10 @@ enum Cmd {
         /// Apply the A2 marks to the after run before recording (the before run gets none).
         #[arg(long)]
         after_marks: bool,
+        /// With the after run's marks, mark the "by project" group's project
+        /// `outside --hide-titles` instead of `outside` (implies `--after-marks`).
+        #[arg(long)]
+        after_marks_hidden: bool,
         #[arg(long)]
         out_before: PathBuf,
         #[arg(long)]
@@ -141,6 +149,15 @@ fn models_dir(m: Option<PathBuf>) -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".alice").join("models"))
 }
 
+/// The marks a run applies: none, §4.1's, or §4.1's with the project `outside --hide-titles`.
+fn profile(marks: bool, hidden: bool) -> Option<gate::Profile> {
+    if hidden {
+        Some(gate::Profile::HideTitles)
+    } else {
+        marks.then_some(gate::Profile::Plain)
+    }
+}
+
 fn read_run(p: &Path) -> Result<runner::Run> {
     serde_json::from_slice(
         &std::fs::read(p).with_context(|| format!("cannot read {}", p.display()))?,
@@ -190,6 +207,7 @@ fn main() -> Result<()> {
             out,
             set,
             marks,
+            marks_hidden,
             repeats,
             models,
         } => {
@@ -207,7 +225,7 @@ fn main() -> Result<()> {
                     repeats,
                     port,
                     &judge_key(c.seed),
-                    marks,
+                    profile(marks, marks_hidden),
                 )
                 .await?;
                 let mut ps = vec![p];
@@ -228,6 +246,7 @@ fn main() -> Result<()> {
             before_set,
             after_set,
             after_marks,
+            after_marks_hidden,
             out_before,
             out_after,
             repeats,
@@ -250,7 +269,7 @@ fn main() -> Result<()> {
                     repeats,
                     port,
                     &key,
-                    false,
+                    None,
                 )
                 .await?;
                 let a = runner::prepare(
@@ -262,7 +281,7 @@ fn main() -> Result<()> {
                     repeats,
                     port,
                     &key,
-                    after_marks,
+                    profile(after_marks, after_marks_hidden),
                 )
                 .await?;
                 let mut ps = vec![b, a];

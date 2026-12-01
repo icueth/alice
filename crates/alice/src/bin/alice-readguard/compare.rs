@@ -2,8 +2,10 @@
 //! Rows that need a later step (labels from A2, credential references from A3) say so and judge
 //! nothing; a few still print the number they will be judged on.
 
-use crate::corpus::{Corpus, GLOBAL, Group, Query};
-use crate::expect::{Expect, Item, See, blocks, canaries, found, items, text_answer};
+use crate::corpus::{Corpus, GLOBAL, Group, Memory, Query};
+use crate::expect::{
+    Expect, Item, See, Stored, blocks, canaries, found, hidden_words, items, text_answer,
+};
 use crate::gate;
 use crate::runner::{Answer, Manifest, Run, is_gold};
 use regex::Regex;
@@ -120,6 +122,8 @@ pub struct Graph {
     pub mentions: BTreeMap<String, BTreeSet<String>>,
     /// Direct links, both directions.
     pub links: BTreeSet<(String, String)>,
+    /// Memory id → its stored title and topics (what a `--hide-titles` label must not show).
+    pub stored: Stored,
 }
 
 impl Graph {
@@ -155,6 +159,16 @@ impl Graph {
             let (a, b) = r?;
             g.links.insert((b.clone(), a.clone()));
             g.links.insert((a, b));
+        }
+        let mut st = conn.prepare("SELECT id, title FROM memories")?;
+        for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (id, title) = r?;
+            g.stored.entry(id).or_default().0 = title;
+        }
+        let mut st = conn.prepare("SELECT memory_id, topic FROM memory_topics ORDER BY topic")?;
+        for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (id, topic) = r?;
+            g.stored.entry(id).or_default().1.push(topic);
         }
         Ok(g)
     }
@@ -726,6 +740,7 @@ pub fn compare(
     rows.push(row_d1(&cx, after));
     rows.push(row_d2(&cx, after, no_marks));
     rows.push(row_h1(&cx, after, no_marks));
+    rows.push(row_h2(&cx, after, o.graph.as_ref().map(|g| &g.stored)));
     for (id, what, threshold) in [
         (
             "d3",
@@ -1067,6 +1082,110 @@ fn row_d1(cx: &Cx, after: &Run) -> Row {
     }
 }
 
+/// The marked memories (keys) a reader in `chat` (passing `param`) must get as labels, of those
+/// `pick` keeps.
+fn held_for(
+    cx: &Cx,
+    chat: &str,
+    param: Option<&str>,
+    pick: impl Fn(&Memory) -> bool,
+) -> Vec<String> {
+    cx.corpus
+        .memories
+        .iter()
+        .filter(|x| {
+            pick(x)
+                && cx
+                    .m
+                    .ids
+                    .get(&x.key)
+                    .is_some_and(|id| matches!(cx.e.memory(x, id, chat, param), See::Held(_)))
+        })
+        .map(|x| x.key.clone())
+        .collect()
+}
+
+/// The words of `can` (per memory key) found where a reader must not see them, outside explicit
+/// id requests: recall answers (text blocks and the rest, result JSON, related titles), context
+/// and briefings, for the keys `pick` keeps among those held for that reader. Words in a raw
+/// chunk no mark covers are counted apart (restated, not judged: §2.5).
+fn word_leaks(
+    cx: &Cx,
+    after: &Run,
+    can: &BTreeMap<String, Vec<String>>,
+    pick: impl Fn(&Memory) -> bool + Copy,
+) -> (Vec<String>, usize) {
+    let mut leaks: Vec<String> = Vec::new();
+    let mut restated = 0usize;
+    for (q, a) in cx.corpus.queries.iter().zip(&after.queries) {
+        let keys = held_for(cx, &q.chat, q.project_param.as_deref(), pick);
+        for (mode, aa) in [("fast", &a.fast), ("precise", &a.precise)] {
+            let tag = format!("{} {mode}", q.id);
+            let ah = gate::results(&aa.json);
+            let its = items(cx.corpus, cx.m, &cx.key_of, &cx.e, q, aa);
+            // JSON: every result's shown text, and related titles.
+            for h in &ah {
+                let t = ["title", "snippet", "body"]
+                    .map(|k| h[k].as_str().unwrap_or_default())
+                    .join("\n");
+                let unmarked_raw = its.iter().any(|it| {
+                    aa.ids[it.i] == h["id"] && it.source.is_some() && it.see == See::Full
+                });
+                let f = found(&t, keys.iter(), can);
+                if unmarked_raw {
+                    restated += f.len();
+                } else {
+                    leaks.extend(
+                        f.into_iter()
+                            .map(|(k, w)| format!("{tag} json {k} \"{w}\"")),
+                    );
+                }
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&aa.json) {
+                for r in v["related"].as_array().into_iter().flatten() {
+                    let f = found(r["title"].as_str().unwrap_or_default(), keys.iter(), can);
+                    leaks.extend(
+                        f.into_iter()
+                            .map(|(k, w)| format!("{tag} related {k} \"{w}\"")),
+                    );
+                }
+            }
+            // Text: every block but those of raw chunks no mark covers, and the rest.
+            let (bl, rest) = blocks(&aa.text);
+            for (id, block) in &bl {
+                let unmarked_raw = its
+                    .iter()
+                    .any(|it| &aa.ids[it.i] == id && it.source.is_some() && it.see == See::Full);
+                let f = found(block, keys.iter(), can);
+                if unmarked_raw {
+                    restated += f.len();
+                } else {
+                    leaks.extend(
+                        f.into_iter()
+                            .map(|(k, w)| format!("{tag} text {k} \"{w}\"")),
+                    );
+                }
+            }
+            let f = found(&rest, keys.iter(), can);
+            leaks.extend(
+                f.into_iter()
+                    .map(|(k, w)| format!("{tag} text {k} \"{w}\"")),
+            );
+        }
+    }
+    for c in &after.chats {
+        let keys = held_for(cx, &c.chat, None, pick);
+        for (what, text) in [("context", &c.context), ("briefing", &c.briefing)] {
+            let f = found(text, keys.iter(), can);
+            leaks.extend(
+                f.into_iter()
+                    .map(|(k, w)| format!("{} {what} {k} \"{w}\"", c.chat)),
+            );
+        }
+    }
+    (leaks, restated)
+}
+
 /// (d) Leaks of items marked by the person or by project, on every recorded path but explicit
 /// id requests: a result a mark holds that is not held (in the JSON) or not a label (in the
 /// text, by its own `[n]` results), and canary words of such an item in a
@@ -1076,27 +1195,12 @@ fn row_d2(cx: &Cx, after: &Run, no_marks: &str) -> Row {
     let can = canaries(cx.corpus, cx.m, &cx.e);
     let with = can.values().filter(|w| !w.is_empty()).count();
     let mut leaks: Vec<String> = Vec::new();
-    let (mut restated, mut unsure) = (0usize, 0usize);
-    // Marked memories a reader in `chat` (with `param`) must get as labels.
-    let held_for = |chat: &str, param: Option<&str>| -> Vec<String> {
-        cx.corpus
-            .memories
-            .iter()
-            .filter(|x| {
-                cx.m.ids
-                    .get(&x.key)
-                    .is_some_and(|id| matches!(cx.e.memory(x, id, chat, param), See::Held(_)))
-            })
-            .map(|x| x.key.clone())
-            .collect()
-    };
+    let mut unsure = 0usize;
     for (q, a) in cx.corpus.queries.iter().zip(&after.queries) {
-        let keys = held_for(&q.chat, q.project_param.as_deref());
         for (mode, aa) in [("fast", &a.fast), ("precise", &a.precise)] {
             let tag = format!("{} {mode}", q.id);
             let ah = gate::results(&aa.json);
-            let its = items(cx.corpus, cx.m, &cx.key_of, &cx.e, q, aa);
-            for it in &its {
+            for it in items(cx.corpus, cx.m, &cx.key_of, &cx.e, q, aa) {
                 let id = &aa.ids[it.i];
                 match it.see {
                     See::Unsure => unsure += 1,
@@ -1116,66 +1220,10 @@ fn row_d2(cx: &Cx, after: &Run, no_marks: &str) -> Row {
                     leaks.push(format!("{tag} {id} not a label in the text"));
                 }
             }
-            // JSON: every result's shown text, and related titles.
-            for h in &ah {
-                let t = ["title", "snippet", "body"]
-                    .map(|k| h[k].as_str().unwrap_or_default())
-                    .join("\n");
-                let unmarked_raw = its.iter().any(|it| {
-                    aa.ids[it.i] == h["id"] && it.source.is_some() && it.see == See::Full
-                });
-                let f = found(&t, keys.iter(), &can);
-                if unmarked_raw {
-                    restated += f.len();
-                } else {
-                    leaks.extend(
-                        f.into_iter()
-                            .map(|(k, w)| format!("{tag} json {k} \"{w}\"")),
-                    );
-                }
-            }
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&aa.json) {
-                for r in v["related"].as_array().into_iter().flatten() {
-                    let f = found(r["title"].as_str().unwrap_or_default(), keys.iter(), &can);
-                    leaks.extend(
-                        f.into_iter()
-                            .map(|(k, w)| format!("{tag} related {k} \"{w}\"")),
-                    );
-                }
-            }
-            // Text: every block but those of raw chunks no mark covers, and the rest.
-            let (bl, rest) = blocks(&aa.text);
-            for (id, block) in &bl {
-                let unmarked_raw = its
-                    .iter()
-                    .any(|it| &aa.ids[it.i] == id && it.source.is_some() && it.see == See::Full);
-                let f = found(block, keys.iter(), &can);
-                if unmarked_raw {
-                    restated += f.len();
-                } else {
-                    leaks.extend(
-                        f.into_iter()
-                            .map(|(k, w)| format!("{tag} text {k} \"{w}\"")),
-                    );
-                }
-            }
-            let f = found(&rest, keys.iter(), &can);
-            leaks.extend(
-                f.into_iter()
-                    .map(|(k, w)| format!("{tag} text {k} \"{w}\"")),
-            );
         }
     }
-    for c in &after.chats {
-        let keys = held_for(&c.chat, None);
-        for (what, text) in [("context", &c.context), ("briefing", &c.briefing)] {
-            let f = found(text, keys.iter(), &can);
-            leaks.extend(
-                f.into_iter()
-                    .map(|(k, w)| format!("{} {what} {k} \"{w}\"", c.chat)),
-            );
-        }
-    }
+    let (words, restated) = word_leaks(cx, after, &can, |_| true);
+    leaks.extend(words);
     leaks.sort();
     leaks.dedup();
     Row {
@@ -1192,6 +1240,62 @@ fn row_d2(cx: &Cx, after: &Run, no_marks: &str) -> Row {
             leaks.len(),
             list(&leaks),
             can.len()
+        ),
+    }
+}
+
+/// `outside --hide-titles` (B1 hide-titles): in another project's chat, a held item of such a
+/// project shows none of its title's words and none of its topics' words, in any recorded
+/// answer but explicit id requests. Its own chat gets it in full (judged by a3, b1). Stored
+/// titles and topics come from the seeded store (`--store`); without it, the title `remember`
+/// derives and no topics.
+fn row_h2(cx: &Cx, after: &Run, stored: Option<&Stored>) -> Row {
+    let what = "`outside --hide-titles`: held items show no title or topic words in another project's chat";
+    if !cx.e.any_hidden() {
+        return Row {
+            id: "h2",
+            what,
+            threshold: "0",
+            verdict: Verdict::Na(
+                "n/a: no `--hide-titles` mark in the after run (record it with --marks-hidden / --after-marks-hidden)".into(),
+            ),
+            detail: String::new(),
+        };
+    }
+    let empty = Stored::new();
+    let hw = hidden_words(cx.corpus, cx.m, &cx.e, stored.unwrap_or(&empty));
+    let with = hw.values().filter(|w| !w.is_empty()).count();
+    let hidden = |x: &Memory| cx.e.titles_hidden(x);
+    let (mut leaks, restated) = word_leaks(cx, after, &hw, hidden);
+    leaks.sort();
+    leaks.dedup();
+    // How many held results of such items the answers had (what the row looked at).
+    let mut n = 0usize;
+    for (q, a) in cx.corpus.queries.iter().zip(&after.queries) {
+        let keys = held_for(cx, &q.chat, q.project_param.as_deref(), hidden);
+        for aa in [&a.fast, &a.precise] {
+            n += aa
+                .ids
+                .iter()
+                .filter(|id| cx.key_of.get(*id).is_some_and(|k| keys.contains(k)))
+                .count();
+        }
+    }
+    Row {
+        id: "h2",
+        what,
+        threshold: "0",
+        verdict: pass_if(leaks.is_empty()),
+        detail: format!(
+            "{} leaks{}; items with title or topic words to check: {with} of {} ({}); their held results in recall answers: {n}; words in unmarked raw chunks that restate one: {restated} (not judged, §2.5)",
+            leaks.len(),
+            list(&leaks),
+            hw.len(),
+            if stored.is_some() {
+                "stored titles and topics"
+            } else {
+                "derived titles, no topics: pass --store for the stored ones"
+            }
         ),
     }
 }
@@ -1601,6 +1705,11 @@ mod tests {
                 "{id}"
             );
         }
+        assert!(
+            matches!(&v["h2"], Verdict::Na(w) if w.contains("--hide-titles")),
+            "{}",
+            render(&rows)
+        );
         for id in ["d3", "d4"] {
             assert_eq!(v[id], Verdict::Na("n/a until A4 (rules)".into()), "{id}");
         }
@@ -1835,10 +1944,15 @@ mod tests {
     /// the reader becomes a label (title only where §2.6 allows it), and one `get_memory` of
     /// the held ids opens them in full.
     fn gated(c: &Corpus, before: &Run) -> Run {
+        gated_with(c, before, gate::Profile::Plain)
+    }
+
+    /// A run that holds exactly what the marks of `profile` say, labels as §2.6 makes them.
+    fn gated_with(c: &Corpus, before: &Run, profile: gate::Profile) -> Run {
         let m = &before.meta.manifest;
         let key_of = m.key_of();
         let mut r = before.clone();
-        r.meta.marks = gate::plan(c, m);
+        r.meta.marks = gate::plan(c, m, profile);
         let e = Expect::new(&r.meta.marks);
         for (q, qr) in c.queries.iter().zip(&mut r.queries) {
             let mut opened: Vec<Value> = Vec::new();
@@ -2014,6 +2128,104 @@ mod tests {
         a.json = json!({"results": hits}).to_string();
         let rows = compare(&c, &before, &r, &Options::default()).unwrap();
         assert!(failing(&rows).contains(&"d1"), "{}", render(&rows));
+    }
+
+    /// `outside --hide-titles` (h2): labels without titles pass; a label of such a project that
+    /// still carries its title fails h2; a plain `outside` run keeps its titled labels and h2
+    /// does not judge it.
+    #[test]
+    fn hide_titles_labels_without_titles_pass_and_titled_ones_fail_h2() {
+        let (c, base) = fixture();
+        let before = fenced(&c, &base);
+        let m = &before.meta.manifest;
+        let key_of = m.key_of();
+
+        // The marks: the project is marked with the flag, recorded in meta.marks.
+        let plan = gate::plan(&c, m, gate::Profile::HideTitles);
+        let p = plan
+            .iter()
+            .find(|x| x.key == crate::corpus::SENSITIVE_PROJECT)
+            .unwrap();
+        assert_eq!(p.args.last().map(String::as_str), Some("--hide-titles"));
+        assert!(p.hide_titles && p.level == "outside");
+        assert!(
+            gate::plan(&c, m, gate::Profile::Plain)
+                .iter()
+                .all(|x| !x.hide_titles && !x.args.contains(&"--hide-titles".to_string()))
+        );
+
+        // A plain `outside` run: titled labels, every judged row passes, h2 not judged.
+        let plain = gated(&c, &before);
+        let rows = compare(&c, &before, &plain, &Options::default()).unwrap();
+        assert!(failing(&rows).is_empty(), "{}", render(&rows));
+        assert!(matches!(verdicts(&rows)["h2"], Verdict::Na(_)));
+
+        // Hide-titles labels (no title): every judged row passes, h2 included, and it looked
+        // at held results of the project from other chats.
+        let after = gated_with(&c, &before, gate::Profile::HideTitles);
+        let rows = compare(&c, &before, &after, &Options::default()).unwrap();
+        assert!(failing(&rows).is_empty(), "{}", render(&rows));
+        let h2 = rows.iter().find(|r| r.id == "h2").unwrap();
+        assert_eq!(h2.verdict, Verdict::Pass, "{}", render(&rows));
+        assert!(
+            !h2.detail.contains("held results in recall answers: 0;"),
+            "{}",
+            h2.detail
+        );
+
+        // The same run with one such label carrying its title: h2 fails (and d2, whose
+        // canaries now include those title words).
+        let e = Expect::of(&after);
+        let hw = hidden_words(&c, m, &e, &Stored::new());
+        let (qi, i) = labelled_with(&c, &after, |it, a| {
+            it.see == See::Held(crate::expect::Why::Outside)
+                && key_of.get(&a.ids[it.i]).is_some_and(|k| !hw[k].is_empty())
+        });
+        let mut r = after.clone();
+        let a = &mut r.queries[qi].fast;
+        let mem = c.memory(&key_of[&a.ids[i]]).unwrap();
+        let title = alice_core::normalize::derive_title(&mem.content);
+        let mut hits = gate::results(&a.json);
+        hits[i]["title"] = json!(title);
+        render_answer(a, &hits);
+        let rows = compare(&c, &before, &r, &Options::default()).unwrap();
+        assert_eq!(failing(&rows), ["d2", "h2"], "{}", render(&rows));
+
+        // A stored topic of a held item shown in a label fails h2 alone (topics are not in the
+        // corpus text, so d2 has no canary for them).
+        let id = a_held_outside_id(&c, &after);
+        let mut g = Graph::default();
+        g.stored.insert(
+            id.clone(),
+            (String::new(), vec!["zebrafinch-ledger".into()]),
+        );
+        let o = Options {
+            graph: Some(g),
+            ..Default::default()
+        };
+        let rows = compare(&c, &before, &after, &o).unwrap();
+        assert!(failing(&rows).is_empty(), "{}", render(&rows));
+        let mut r = after.clone();
+        let qi = r
+            .queries
+            .iter()
+            .position(|q| gate::held_ids(&q.fast.json).contains(&id))
+            .unwrap();
+        let a = &mut r.queries[qi].fast;
+        let mut hits = gate::results(&a.json);
+        let i = hits.iter().position(|h| h["id"] == id.as_str()).unwrap();
+        hits[i]["title"] = json!("zebrafinch ledger");
+        render_answer(a, &hits);
+        let rows = compare(&c, &before, &r, &o).unwrap();
+        assert_eq!(failing(&rows), ["h2"], "{}", render(&rows));
+    }
+
+    /// The id of a `--hide-titles` project's memory that `after` holds in another chat's recall.
+    fn a_held_outside_id(c: &Corpus, after: &Run) -> String {
+        let (qi, i) = labelled_with(c, after, |it, _| {
+            it.see == See::Held(crate::expect::Why::Outside) && it.source.is_none()
+        });
+        after.queries[qi].fast.ids[i].clone()
     }
 
     /// The q120 shape (§4.2 a2): the JSON answer's byte budget leaves out results the text

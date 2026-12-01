@@ -36,6 +36,8 @@ pub struct Expect {
     person: BTreeSet<String>,
     /// Project → `outside` | `always`.
     projects: BTreeMap<String, String>,
+    /// Projects marked with `--hide-titles`: their labels show no title and no topics.
+    hidden: BTreeSet<String>,
     pub marks: usize,
 }
 
@@ -52,6 +54,9 @@ impl Expect {
                 }
                 "project" if m.level == "outside" || m.level == "always" => {
                     e.projects.insert(m.key.clone(), m.level.clone());
+                    if m.hide_titles {
+                        e.hidden.insert(m.key.clone());
+                    }
                 }
                 _ => {}
             }
@@ -98,9 +103,21 @@ impl Expect {
         self.person.contains(id) || self.projects.contains_key(&mem.project)
     }
 
-    /// Whether the label of `mem` may show its stored title (§2.6 (3); not for `always`).
+    /// Whether the label of `mem` may show its stored title (§2.6 (3); not for `always`, nor
+    /// for a project marked with `--hide-titles`).
     pub fn title_allowed(&self, mem: &Memory) -> bool {
         self.projects.get(&mem.project).map(String::as_str) != Some("always")
+            && !self.hidden.contains(&mem.project)
+    }
+
+    /// Whether `mem`'s project is marked with `--hide-titles`.
+    pub fn titles_hidden(&self, mem: &Memory) -> bool {
+        self.hidden.contains(&mem.project)
+    }
+
+    /// Whether any project is marked with `--hide-titles`.
+    pub fn any_hidden(&self) -> bool {
+        !self.hidden.is_empty()
     }
 }
 
@@ -168,16 +185,18 @@ fn words(s: &str) -> impl Iterator<Item = String> + '_ {
         .filter(|w| w.chars().count() >= 5 && !w.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// Per marked memory key: words of its text that nothing else a reader may get holds — no
-/// unmarked memory, no query, no title a label may show. A label may show a memory's stored
-/// title (§2.6 (3)), except in an `always` project, so those words are not canaries. Thai has
-/// no spaces between words, so a word is dropped when any of that text merely contains it.
-pub fn canaries(corpus: &Corpus, m: &Manifest, e: &Expect) -> BTreeMap<String, Vec<String>> {
-    let marked: Vec<&Memory> = corpus
+fn marked<'a>(corpus: &'a Corpus, m: &Manifest, e: &Expect) -> Vec<&'a Memory> {
+    corpus
         .memories
         .iter()
         .filter(|x| m.ids.get(&x.key).is_some_and(|id| e.marked(x, id)))
-        .collect();
+        .collect()
+}
+
+/// Everything a reader may get besides the marked items, case folded: unmarked memories,
+/// queries, chunks no group drew from, project names, label words and the titles a label may
+/// show (§2.6 (3); not in an `always` or `--hide-titles` project).
+fn common_text(corpus: &Corpus, e: &Expect, marked: &[&Memory]) -> String {
     let mut common: Vec<String> = Vec::new();
     for x in &corpus.memories {
         if !marked.iter().any(|y| y.key == x.key) {
@@ -196,16 +215,66 @@ pub fn canaries(corpus: &Corpus, m: &Manifest, e: &Expect) -> BTreeMap<String, V
     }
     common.extend(corpus.projects.iter().cloned());
     common.push(crate::gate::LABEL_WORDS.to_lowercase());
-    for x in &marked {
+    for x in marked {
         if e.title_allowed(x) {
             common.push(alice_core::normalize::derive_title(&x.content).to_lowercase());
         }
     }
-    let common = common.join("\n");
+    common.join("\n")
+}
+
+/// Per marked memory key: words of its text that nothing else a reader may get holds — no
+/// unmarked memory, no query, no title a label may show. A label may show a memory's stored
+/// title (§2.6 (3)), except in an `always` or `--hide-titles` project, so those words are not
+/// canaries. Thai has no spaces between words, so a word is dropped when any of that text
+/// merely contains it.
+pub fn canaries(corpus: &Corpus, m: &Manifest, e: &Expect) -> BTreeMap<String, Vec<String>> {
+    let marked = marked(corpus, m, e);
+    let common = common_text(corpus, e, &marked);
     marked
         .iter()
         .map(|x| {
             let mut w: Vec<String> = words(&x.content)
+                .filter(|w| !common.contains(w.as_str()))
+                .collect();
+            w.sort();
+            w.dedup();
+            (x.key.clone(), w)
+        })
+        .collect()
+}
+
+/// A memory's stored title and topics, as the store holds them (read from the seeded store).
+pub type Stored = BTreeMap<String, (String, Vec<String>)>;
+
+/// Per memory key of a `--hide-titles` project: the words of its title and its topics that
+/// nothing else a reader may get holds (as [`canaries`]). The title is the stored one when
+/// `stored` has the memory, else the one `remember` derives; topics come from `stored` only
+/// (the corpus writes none). A topic slug counts as its words (`release-notes` → `release`, `notes`); as for
+/// canaries, words under five characters are not checked.
+pub fn hidden_words(
+    corpus: &Corpus,
+    m: &Manifest,
+    e: &Expect,
+    stored: &Stored,
+) -> BTreeMap<String, Vec<String>> {
+    let marked = marked(corpus, m, e);
+    let common = common_text(corpus, e, &marked);
+    marked
+        .iter()
+        .filter(|x| e.titles_hidden(x))
+        .map(|x| {
+            let id = &m.ids[&x.key];
+            let (title, topics) = match stored.get(id) {
+                Some((t, tp)) => (t.clone(), tp.clone()),
+                None => (alice_core::normalize::derive_title(&x.content), Vec::new()),
+            };
+            let mut text = title;
+            for t in topics {
+                text.push(' ');
+                text.push_str(&t.replace(['-', '_'], " "));
+            }
+            let mut w: Vec<String> = words(&text)
                 .filter(|w| !common.contains(w.as_str()))
                 .collect();
             w.sort();
@@ -321,6 +390,7 @@ mod tests {
             args: vec![],
             exit: 0,
             output: String::new(),
+            hide_titles: false,
         }]);
         assert_eq!(e.by_project("p", "p", None), See::Full);
         assert_eq!(e.by_project("p", "q", None), See::Held(Why::Outside));

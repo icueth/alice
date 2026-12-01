@@ -77,6 +77,18 @@ target/release/alice-readguard compare /tmp/rg/off.json /tmp/rg/a2.json --store 
 
 (the setting names are A2's; use whatever it ends up with). `run --marks` marks a single run.
 
+**`outside --hide-titles`:** `--after-marks-hidden` (pair) or `--marks-hidden` (run) applies the
+same marks, with the "by project" group's project marked `outside --hide-titles` instead of
+`outside` (they imply `--after-marks` / `--marks`). Row h2 judges it; pass `--store` to
+`compare` so it checks the stored titles and topics:
+
+```sh
+target/release/alice-readguard pair --store /tmp/rg/store --bin /tmp/rg/alice-hide \
+  --before-set 'gate.mode="off"' --after-set 'gate.mode="enforce"' --after-marks-hidden \
+  --out-before /tmp/rg/off.json --out-after /tmp/rg/hide.json
+target/release/alice-readguard compare /tmp/rg/off.json /tmp/rg/hide.json --store /tmp/rg/store
+```
+
 `pair` prints both reports and the comparison. To compare recorded runs again, or with options:
 
 ```sh
@@ -102,16 +114,18 @@ under test's CLI, against its running daemon, before it records anything (§4.1,
 |---|---|
 | `alice label set <id> sensitive` | the 10 memories of the "by person" group |
 | `alice label project reed-legal outside` | the "by project" group's project: held in every other chat, full in its own |
+| `alice label project reed-legal outside --hide-titles` | instead of the line above, with `--marks-hidden` / `--after-marks-hidden`: also no title and no topics in its labels |
 | `alice label project nimbus-ops always` | one ordinary project: held even in its own chat, labels without the title |
 
-Every command, its exit code and its output are recorded in the run file (`meta.marks`); one that
+Every command, its exit code and its output are recorded in the run file (`meta.marks`; a
+`--hide-titles` mark also has `hide_titles: true`); one that
 fails stops the run. Baseline runs get no marks. Rule categories (national id, bank account, ...)
 and the no-rule group are not marked: their rows wait for A4's rules.
 
 The A2 interface the comparator reads is in `gate.rs` alone (the commands, `held {reason,
 category, full_tokens, matched_terms}` with no `body`, a label line `· held: ` in the text, what
 `get_memory` returns for a memory or a chunk id). If A2 lands with another shape, that file
-changes. What a reader may see is in `expect.rs`: a chat reads as the project it is in; a query
+changes; so does the `--hide-titles` flag (`label_project_args`, `Profile`). What a reader may see is in `expect.rs`: a chat reads as the project it is in; a query
 that passes an `outside` project as `project` from another chat is reported, not judged.
 
 ## What a run records
@@ -148,6 +162,7 @@ It is a fixed stand-in, not a measure of precise mode's quality.
 | d1 | over-hold: ordinary items no mark covers that came back as labels (recall JSON; label lines naming them in context and briefing) | 0 while no rules exist; the §4.2 rates (general <= 1%, decoys <= 5%) printed | now |
 | d2 | leaks of person- and project-marked items | 0 | marks |
 | h1 | held JSON shape: `held {reason, category, full_tokens, matched_terms}`, no `body`, title and snippet <= 160 chars | 100% | marks |
+| h2 | `outside --hide-titles`: words of a held item's title and topics in another project's chat, every path but explicit id requests | 0 | `--hide-titles` marks |
 | d3, d4 | leaks of rule categories, of the no-rule group | as §4.2 | A4 |
 | e1 | supported credential forms shown in any path | 0 | A3 (the count is printed now) |
 | e2 | wrong cuts: commit hash, ULID, UUID, sha256, path | 0 | now |
@@ -160,7 +175,7 @@ the after run holds for that chat. **d2** counts, outside explicit id requests (
 in a recall answer (text, result JSON, related titles), in context or in a briefing. An item's
 canaries are the words of its text that no unmarked memory, query, label boilerplate or title a
 label may show (§2.6 (3); not in an `always` project) contains, as substrings, since Thai has no
-word breaks; an item whose text is all title is checked by being held only (the row says how
+word breaks (titles of `--hide-titles` projects are canaries too); an item whose text is all title is checked by being held only (the row says how
 many). Canaries in a raw chunk no mark covers that restates a person-marked item are counted
 apart and not judged: carrying labels to chunks is a later step (§2.5).
 
@@ -169,6 +184,20 @@ apart and not judged: carrying labels to chunks is a later step (§2.5).
 "ordinary-only" when every result is a normal or decoy memory or a chunk of an ordinary session
 (context and briefing: when they hold no id, opening words or credential of a sensitive or
 credential memory).
+
+**h2** is d2 for `outside --hide-titles` alone: for each memory of such a project, the words (5
+characters or more) of its title and of its topics that nothing a reader may get holds (as
+canaries); none of them may appear, for a reader in another project's chat, in recall answers
+(text, result JSON, related titles), context or briefings. The title and topics are the stored
+ones when `compare` has `--store` (`pair` always does), else the title `remember` derives and no
+topics (the detail says which; the corpus writes no topics, so topics only come from the store).
+Its own project's chat gets the items in full (a3, b1). Explicit id requests, raw chunks no mark
+covers, and a query passing the project as `project` from another chat are left out, as in d2.
+Without a `--hide-titles` mark h2 is not judged. Unit test
+`hide_titles_labels_without_titles_pass_and_titled_ones_fail_h2` (`compare.rs`): titleless labels
+pass every row; a hide-titles label that still carries its title fails d2 and h2; a stored topic
+in a label fails h2 alone; a plain `outside` run with titled labels passes, h2 not judged; a
+baseline against itself leaves h2 not judged.
 
 ## Baseline on fe7ca19
 
