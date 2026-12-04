@@ -951,6 +951,12 @@ impl DaemonClient {
         let _queued: serde_json::Value = self.call("/api/v1/capture/notify", n, timeout).await?;
         Ok(())
     }
+    /// `POST /api/v1/capture/declare` (`alice hook`, AL-2): the daemon keeps what the
+    /// session's launcher declared for it, and captures nothing.
+    pub async fn capture_declare(&self, r: &CaptureDeclare, timeout: Duration) -> Result<()> {
+        let _kept: serde_json::Value = self.call("/api/v1/capture/declare", r, timeout).await?;
+        Ok(())
+    }
     /// `GET /api/v1/capture/briefing`: the SessionStart briefing, or `None` when there is none to
     /// give (`204`: `capture.briefing` is off, or the session is resumed or forked).
     pub async fn capture_briefing(
@@ -1137,7 +1143,7 @@ fn spool_cause(e: &AliceError) -> Option<(String, String)> {
 /// with each call, whatever else it declares: a program started inside a bounded session (the
 /// `alice` CLI in the agent's shell, a hook) is bounded as the session is.
 pub(crate) fn env_bounds() -> crate::gate::Bounds {
-    crate::gate::Bounds::from_vars(|k| std::env::var(k).ok())
+    crate::gate::Bounds::from_vars(crate::gate::env_text)
 }
 
 /// `remember` through `client` (or the reason there is none), spooled when the daemon is

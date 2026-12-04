@@ -134,7 +134,7 @@ impl Applier for Service {
         match entry {
             SpoolEntry::Remember(r) => self.remember_spooled(r).await.map(|_| ()),
             SpoolEntry::Ingest(r) => self.ingest_spooled(r).await.map(|_| ()),
-            SpoolEntry::CaptureNotify(n) => self.capture_notify_spooled(n),
+            SpoolEntry::CaptureNotify(n) => self.capture_notify_spooled(n).await,
         }
     }
 

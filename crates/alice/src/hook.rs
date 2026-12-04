@@ -111,22 +111,21 @@ pub fn run(args: HookArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Whether this session's launcher declared that it writes nothing.
-fn writes_off() -> bool {
-    alice_daemon::gate::Bounds::from_vars(|k| std::env::var(k).ok()).write
-        == alice_daemon::gate::WriteScope::Nothing
-}
-
 fn hook(home: &AliceHome, args: &HookArgs, log: &Log, started: Instant) {
-    let n = match read_input(started + HOOK_DEADLINE).and_then(|input| notice(&input, args)) {
+    let mut n = match read_input(started + HOOK_DEADLINE).and_then(|input| notice(&input, args)) {
         Ok(n) => n,
         Err(why) => return log.line(&why),
     };
-    // A session whose launcher turned its writes off (`ALICE_WRITE=none`, AL-2) is not captured:
-    // a captured session becomes memories. Its briefing is a read, and is still given.
-    let captured = !writes_off();
+    // What the session's launcher declared for it (AL-2) goes with the notice, in the spool
+    // too: the daemon keeps it for the session, so what it distils from the session later
+    // carries the session's labels and stays within its bounds.
+    n.declared = alice_daemon::gate::Bounds::declared_vars(alice_daemon::gate::env_text);
+    // A session whose launcher turned its writes off (`ALICE_WRITE=none`, or labels that
+    // cannot be applied) is not captured: a captured session becomes memories. The daemon is
+    // told so, and nothing is spooled. Its briefing is a read, and is still given.
+    let captured = captured(n.declared.as_ref());
     if !captured {
-        log.line("not captured: this session's launcher declared ALICE_WRITE=none");
+        log.line("not captured: this session's launcher declared that Alice writes nothing for it (ALICE_WRITE, ALICE_TOPICS)");
     }
     let taken = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -145,6 +144,16 @@ fn hook(home: &AliceHome, args: &HookArgs, log: &Log, started: Instant) {
     if !taken && captured {
         spool_and_start(home, n, log);
     }
+}
+
+/// Whether a session with this declaration is captured: not one that writes nothing, and not
+/// one whose labels cannot be applied.
+fn captured(declared: Option<&alice_core::api::SessionDeclared>) -> bool {
+    declared.is_none_or(|d| {
+        alice_daemon::gate::Bounds::from_declared(d)
+            .check_write("capture")
+            .is_ok()
+    })
 }
 
 /// `deliver`'s answer, or `false` when it panics (a bug here or in a library; the panic hook has
@@ -247,6 +256,7 @@ fn notice(input: &[u8], args: &HookArgs) -> Result<CaptureNotify, String> {
         agent_transcript_path: text("agent_transcript_path"),
         source: text("source"),
         reason: text("reason"),
+        declared: None,
     })
 }
 
@@ -282,7 +292,21 @@ async fn deliver(
         &alice_daemon::gate::Audience::from_env(alice_daemon::gate::Channel::Hook, "alice-hook")
             .or_session(&n.session_id),
     );
-    if captured {
+    if !captured {
+        // No notice carries the declaration, so it is sent by itself: a later capture of this
+        // session, by any way, finds it. A daemon that does not know the route captures nothing
+        // either, since no notice is sent.
+        let declare = alice_core::api::CaptureDeclare {
+            agent: n.agent.clone(),
+            session_id: n.session_id.clone(),
+            declared: n.declared.clone().unwrap_or_default(),
+        };
+        if let Err(e) = daemon.capture_declare(&declare, HOOK_REQUEST).await {
+            log.line(&format!(
+                "the daemon did not record that this session writes nothing (the next event says it again): {e}"
+            ));
+        }
+    } else {
         match daemon.capture_notify(n, HOOK_REQUEST).await {
             Ok(()) => {}
             Err(AliceError::Invalid(why)) => {
@@ -510,6 +534,7 @@ mod tests {
                 agent_transcript_path: Some("/t/a7.jsonl".into()),
                 source: Some("startup".into()),
                 reason: Some("exit".into()),
+                declared: None,
             }
         );
         let n = notice(

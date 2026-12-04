@@ -526,7 +526,7 @@ impl Audience {
 
     /// What this process's environment declares, for `channel` and `client`.
     pub fn from_env(channel: Channel, client: &str) -> Self {
-        Self::from_vars(channel, client, |k| std::env::var(k).ok())
+        Self::from_vars(channel, client, env_text)
     }
 
     /// [`from_env`](Self::from_env) with the variables read by `var`.

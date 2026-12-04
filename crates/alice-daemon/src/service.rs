@@ -6031,7 +6031,20 @@ impl Service {
         q: TranscriptQuery,
         body: axum::body::Bytes,
     ) -> Result<std::result::Result<TranscriptAnswer, u64>> {
-        let report = self.capture_upload(q, body).await?;
+        self.capture_transcript_for(q, body, &Audience::internal())
+            .await
+    }
+
+    /// [`capture_transcript`](Self::capture_transcript) for `aud`: what the upload's headers
+    /// declare for its session (AL-2) is kept with the session, and a session that writes
+    /// nothing is not captured (see [`capture_upload_for`](Self::capture_upload_for)).
+    pub async fn capture_transcript_for(
+        &self,
+        q: TranscriptQuery,
+        body: axum::body::Bytes,
+        aud: &Audience,
+    ) -> Result<std::result::Result<TranscriptAnswer, u64>> {
+        let report = self.capture_upload_for(q, body, aud).await?;
         Ok(match report.behind {
             Some(cursor) => Err(cursor),
             None => Ok(report.answer()),
@@ -6056,6 +6069,20 @@ impl Service {
         q: TranscriptQuery,
         body: axum::body::Bytes,
     ) -> Result<PassReport> {
+        self.capture_upload_for(q, body, &Audience::internal())
+            .await
+    }
+
+    /// [`capture_upload`](Self::capture_upload) for `aud` (AL-2): the labels and bounds the
+    /// upload declares are kept for its session before anything is read. The pass itself asks
+    /// what is kept: a session declared to write nothing, now or by an earlier upload, is not
+    /// captured (`dropped`), and the client moves past the body.
+    pub async fn capture_upload_for(
+        &self,
+        q: TranscriptQuery,
+        body: axum::body::Bytes,
+        aud: &Audience,
+    ) -> Result<PassReport> {
         let _busy = self.activity.enter();
         let agent = alice_core::capture::AgentKind::parse(&q.agent).ok_or_else(|| {
             AliceError::invalid(format!(
@@ -6066,6 +6093,8 @@ impl Service {
         crate::capture::check_ids(&q.session, q.subagent.as_deref())?;
         crate::capture::check_event(&q.event)?;
         crate::capture::check_offset(q.offset)?;
+        self.declare_session(agent.as_str(), &q.session, aud.session.clone(), &aud.bounds)
+            .await?;
         if q.no_capture.is_some_and(|v| v != 0) {
             let uri = agent.source_uri(&q.session, q.subagent.as_deref());
             return PassReport::not_captured(uri, q.offset, &body);
@@ -6257,23 +6286,140 @@ impl Service {
     /// Refused (`Invalid`) for a bad notification, and on a server tenant, which cannot read the
     /// client's files.
     pub async fn capture_notify(&self, n: CaptureNotify) -> Result<()> {
+        self.capture_notify_for(n, &Audience::internal())
+            .await
+            .map(|_| ())
+    }
+
+    /// [`capture_notify`](Self::capture_notify) for `aud` (AL-2). What the session's launcher
+    /// declared, in the notice (`declared`) and in the request's headers together, is kept
+    /// for the session before its pass is queued: what is distilled from it later carries its
+    /// labels and stays within its bounds. `false`: the session writes nothing, so no pass was
+    /// queued (the declaration is kept all the same, and holds for every later notice).
+    pub async fn capture_notify_for(&self, n: CaptureNotify, aud: &Audience) -> Result<bool> {
         let _busy = self.activity.enter();
-        self.capture_notify_spooled(n)
+        self.capture_notify_declared(n, aud).await
     }
 
     /// [`capture_notify`](Self::capture_notify) for the spool drain, which is not activity.
-    pub(crate) fn capture_notify_spooled(&self, n: CaptureNotify) -> Result<()> {
+    pub(crate) async fn capture_notify_spooled(&self, n: CaptureNotify) -> Result<()> {
+        self.capture_notify_declared(n, &Audience::internal())
+            .await
+            .map(|_| ())
+    }
+
+    async fn capture_notify_declared(&self, mut n: CaptureNotify, aud: &Audience) -> Result<bool> {
         if self.opts.tenant {
             return Err(AliceError::Invalid(
                 crate::capture::TENANT_NOTIFY_REFUSAL.into(),
             ));
         }
-        match &self.capture_worker {
-            Some(w) => w.queue(n),
-            None => Err(AliceError::Other(
+        let Some(w) = &self.capture_worker else {
+            return Err(AliceError::Other(
                 "the capture worker is not running; restart the daemon".into(),
-            )),
+            ));
+        };
+        let declared = n.declared.take();
+        let job = w.job(n)?;
+        let said = declared
+            .as_ref()
+            .map(crate::gate::Bounds::from_declared)
+            .unwrap_or_default()
+            .tightened(&aud.bounds);
+        let label = declared
+            .and_then(|d| d.session)
+            .as_deref()
+            .and_then(crate::gate::declared)
+            .or_else(|| aud.session.clone());
+        self.declare_session(job.agent.as_str(), &job.session, label, &said)
+            .await?;
+        // What is kept for the session, by this notice or an earlier one (the pass asks again).
+        if self
+            .session_declared(job.agent.as_str(), &job.session)
+            .await?
+            .check_write("capture")
+            .is_err()
+        {
+            return Ok(false);
         }
+        w.notify(job);
+        Ok(true)
+    }
+
+    /// Keeps what the launcher of the session `session` of `agent` declared for it (AL-2):
+    /// `bounds`, and `label`, the session it named when that is not the agent's own id. Added
+    /// to what is kept already ([`crate::gate::Bounds::tightened`]). Nothing declared: nothing
+    /// is written. A failure fails the caller: a session is not captured while what was
+    /// declared for it cannot be kept.
+    pub(crate) async fn declare_session(
+        &self,
+        agent: &str,
+        session: &str,
+        label: Option<String>,
+        bounds: &crate::gate::Bounds,
+    ) -> Result<()> {
+        if !bounds.declared() {
+            return Ok(());
+        }
+        let label = label.filter(|l| l != session);
+        let (a, s) = (agent.to_string(), session.to_string());
+        let had = self
+            .read(move |c| alice_core::store::session_bounds::get(c, &a, &s))
+            .await?;
+        let row = crate::gate::Bounds::from_stored(had.as_ref())
+            .tightened(bounds)
+            .to_stored(had.as_ref().and_then(|h| h.label.clone()).or_else(|| label.clone()));
+        // Every hook event of a session declares the same again.
+        if had.as_ref() == Some(&row) {
+            return Ok(());
+        }
+        self.writer
+            .submit(WriteOp::DeclareSession {
+                agent: agent.to_string(),
+                session: session.to_string(),
+                label,
+                bounds: Box::new(bounds.clone()),
+            })
+            .await
+            .map(|_| ())
+    }
+
+    /// `POST /api/v1/capture/declare` (AL-2): keeps what `r` and the request's headers
+    /// declare for a session, captures nothing, and answers what is kept for it now.
+    pub async fn capture_declare(
+        &self,
+        r: CaptureDeclare,
+        aud: &Audience,
+    ) -> Result<crate::gate::Bounds> {
+        let agent = alice_core::capture::AgentKind::parse(&r.agent).ok_or_else(|| {
+            AliceError::invalid(format!(
+                "unknown agent \"{}\"; use claude-code or codex",
+                r.agent
+            ))
+        })?;
+        crate::capture::check_ids(&r.session_id, None)?;
+        let said = crate::gate::Bounds::from_declared(&r.declared).tightened(&aud.bounds);
+        let label = r
+            .declared
+            .session
+            .as_deref()
+            .and_then(crate::gate::declared)
+            .or_else(|| aud.session.clone());
+        self.declare_session(agent.as_str(), &r.session_id, label, &said)
+            .await?;
+        self.session_declared(agent.as_str(), &r.session_id).await
+    }
+
+    /// What is kept as declared for the session `session` of `agent`; nothing kept is
+    /// [`crate::gate::Bounds::default`].
+    pub async fn session_declared(&self, agent: &str, session: &str) -> Result<crate::gate::Bounds> {
+        let (a, s) = (agent.to_string(), session.to_string());
+        self.read(move |c| {
+            Ok(crate::gate::Bounds::from_stored(
+                alice_core::store::session_bounds::get(c, &a, &s)?.as_ref(),
+            ))
+        })
+        .await
     }
 
     /// What the local capture worker counted since the daemon started (zeros on a tenant).

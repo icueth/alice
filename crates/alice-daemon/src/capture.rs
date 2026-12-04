@@ -69,6 +69,9 @@ pub const ABANDONED: Duration = Duration::from_secs(6 * 3600);
 /// arithmetic can overflow and no cursor is stored saturated (SQLite integers are signed).
 pub const MAX_OFFSET: u64 = 1 << 53;
 
+/// Why a pass of a session whose launcher declared that it writes nothing is dropped (AL-2).
+pub const WRITES_OFF: &str = "the session's launcher declared that Alice writes nothing for it";
+
 /// The events a transcript upload can be for (spec §5.2).
 pub const UPLOAD_EVENTS: &[&str] = &[
     "session-start",
@@ -419,6 +422,33 @@ impl CaptureCtl {
         };
         let state = self.readers.with(|c| store::by_uri(c, uri))?;
         report.source_id = state.as_ref().map(|s| s.source_id.clone());
+        // AL-2: a session whose launcher declared that it writes nothing (by this pass's
+        // request, or any earlier one) is not captured, by whatever way the pass came: a hook, a
+        // sweep, an upload, a backfill. What is kept cannot be read: the pass fails (nothing is
+        // captured for a session that may be one of those).
+        let declared = self.readers.with(|c| {
+            alice_core::store::session_bounds::get(c, input.agent.as_str(), &input.session)
+        })?;
+        if crate::gate::Bounds::from_stored(declared.as_ref())
+            .check_write("capture")
+            .is_err()
+        {
+            let read = &input.bytes[..input.bytes.len().min(MAX_PASS_BYTES)];
+            let mut report = PassReport::not_captured(uri.to_owned(), input.offset, read)?;
+            report.source_id = state.as_ref().map(|s| s.source_id.clone());
+            report.dropped = Some(WRITES_OFF);
+            // A source registered before the declaration: its end still lands, so the sweep
+            // stops passing it.
+            if let Some(s) = state.as_ref().filter(|s| input.end && !s.ended) {
+                self.writer.submit_blocking(WriteOp::CaptureStateUpdate {
+                    source_id: s.source_id.clone(),
+                    change: CaptureChange::Ended,
+                })?;
+                report.writes += 1;
+                report.ended = true;
+            }
+            return Ok(report);
+        }
         let cursor = state.as_ref().map_or(0, |s| s.byte_offset);
         if input.offset < cursor {
             report.behind = Some(cursor);
@@ -1655,8 +1685,13 @@ mod local {
 
         /// Checks a notification and queues its pass; the file is read later (spec §4.2).
         pub fn queue(&self, n: CaptureNotify) -> Result<()> {
-            self.notify(notify_job(n, self.cfg.settle)?);
+            self.notify(self.job(n)?);
             Ok(())
+        }
+
+        /// Checks a notification and makes its job, for [`notify`](Self::notify).
+        pub fn job(&self, n: CaptureNotify) -> Result<Job> {
+            notify_job(n, self.cfg.settle)
         }
 
         /// Queues `job`, coalesced with the one waiting for its source.

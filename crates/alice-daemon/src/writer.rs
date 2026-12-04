@@ -445,6 +445,16 @@ pub enum WriteOp {
         source_id: String,
         change: CaptureChange,
     },
+    /// What the launcher of the session `session` of `agent` declared for it (AL-2,
+    /// [`crate::gate::Bounds`]), kept with what was declared before: a declaration only ever
+    /// tightens. `label` is the session the launcher named, kept when none was. Answers
+    /// `Count`: 1 when the kept row changed.
+    DeclareSession {
+        agent: String,
+        session: String,
+        label: Option<String>,
+        bounds: Box<crate::gate::Bounds>,
+    },
     Shutdown,
 }
 
@@ -2051,6 +2061,27 @@ fn capture_slice(conn: &Connection, slice: Box<CaptureSlice>, st: &mut State) ->
     }))
 }
 
+/// `WriteOp::DeclareSession`: the session's kept declaration with `bounds` added to it
+/// ([`crate::gate::Bounds::tightened`]); 1 when the row changed.
+fn declare_session(
+    conn: &Connection,
+    agent: &str,
+    session: &str,
+    label: Option<String>,
+    bounds: &crate::gate::Bounds,
+) -> Result<usize> {
+    use alice_core::store::session_bounds;
+    let had = session_bounds::get(conn, agent, session)?;
+    let row = crate::gate::Bounds::from_stored(had.as_ref())
+        .tightened(bounds)
+        .to_stored(had.as_ref().and_then(|h| h.label.clone()).or(label));
+    if had.as_ref() == Some(&row) {
+        return Ok(0);
+    }
+    session_bounds::put(conn, agent, session, &row)?;
+    Ok(1)
+}
+
 /// `WriteOp::CaptureStateUpdate`: the rows changed (0: no such capture source).
 fn capture_state_update(
     conn: &Connection,
@@ -2395,6 +2426,12 @@ fn apply(
         WriteOp::CaptureStateUpdate { source_id, change } => {
             WriteOutcome::Count(capture_state_update(conn, &source_id, &change)?)
         }
+        WriteOp::DeclareSession {
+            agent,
+            session,
+            label,
+            bounds,
+        } => WriteOutcome::Count(declare_session(conn, &agent, &session, label, &bounds)?),
         WriteOp::Shutdown => WriteOutcome::Done,
     };
     Ok(Applied::Done(outcome))

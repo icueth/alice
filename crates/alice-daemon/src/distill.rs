@@ -848,6 +848,15 @@ impl DistillCtl {
         if src.no_distill {
             return Ok(Allowance::Excluded);
         }
+        // AL-2: nothing is written for a session whose launcher declared so, whenever it did
+        // (its chunks may have been captured before). What is kept cannot be read: the run
+        // fails and is tried again.
+        if session_declared(&self.ctx, src)?
+            .check_write("distillation")
+            .is_err()
+        {
+            return Ok(Allowance::Excluded);
+        }
         let (verdict, _) = crate::capture::source_verdict(
             &self.ctx.readers,
             &self.ctx.settings,
@@ -1356,6 +1365,12 @@ pub(crate) fn write_memory(
         tracing::warn!(error = %e, "a project's rules could not be read; its distilled memories are screened closed");
         Some(ProjectTree::unreadable(slug.clone(), None))
     });
+    // AL-2: the session's labels go on what is distilled from it, and its bounds hold: nothing
+    // for a session that writes nothing, and nothing outside the project of a session bounded
+    // to it. A distilled memory is never shared (the writer is this person's store).
+    let declared = session_declared(ctx, src)?;
+    declared.check_write("distillation")?;
+    let to_global = m.to_global && declared.read != crate::gate::ReadScope::Project;
     let r = ctx.redactors.for_root(tree.as_ref());
     let body = r.check("content", &m.body)?;
     // A rule added since the capture may redact the title: it never keeps a marker (Task 12d).
@@ -1373,9 +1388,10 @@ pub(crate) fn write_memory(
         },
         origin: Origin::Distill,
         provenance: m.chunk_ids.clone(),
+        topics: declared.stored_topics(),
         ..Default::default()
     };
-    let project = ProjectChoice::Slug(if m.to_global { "global".into() } else { slug });
+    let project = ProjectChoice::Slug(if to_global { "global".into() } else { slug });
     match ctx.writer.submit_blocking(WriteOp::Distilled {
         input,
         project,
@@ -1388,6 +1404,17 @@ pub(crate) fn write_memory(
             other.name()
         ))),
     }
+}
+
+/// What the launcher of `src`'s session declared for it (AL-2), as it is kept
+/// ([`alice_core::store::session_bounds`]); a subagent's source carries its session's agent and
+/// id. Nothing kept: nothing declared.
+fn session_declared(ctx: &DistillCtx, src: &CaptureState) -> Result<crate::gate::Bounds> {
+    ctx.readers.with(|c| {
+        Ok(crate::gate::Bounds::from_stored(
+            alice_core::store::session_bounds::get(c, &src.agent, &src.session_id)?.as_ref(),
+        ))
+    })
 }
 
 /// The other names of project `project_id` for distillation's routing guard (spec §6.5): its

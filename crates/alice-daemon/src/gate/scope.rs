@@ -25,9 +25,11 @@
 //! the audience it is not proof of anything: a program that holds the daemon's token and calls
 //! the HTTP API without the headers is not bound.
 
+use alice_core::api::SessionDeclared;
 use alice_core::error::{AliceError, Result};
 use alice_core::model::limits;
 use alice_core::normalize::normalize_topic;
+use alice_core::store::session_bounds::SessionBounds;
 
 pub const TOPICS_HEADER: &str = "x-alice-topics";
 pub const READ_SCOPE_HEADER: &str = "x-alice-read-scope";
@@ -56,6 +58,13 @@ pub const MAX_SESSION_TOPICS: usize = 8;
 /// What `headers()` sends for topics that could not be read: not a valid topic, so the daemon
 /// finds the same fault.
 const FAULT_MARK: &str = "!";
+
+/// The variable `name` of this process's environment, for a label or a bound. One that is set
+/// but is not text is still declared: it is read as text that no known value and no name
+/// matches, so it counts as the strictest (an unset variable alone declares nothing).
+pub fn env_text(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
+}
 
 /// Which projects a session may read. Ordered: a later one is stricter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -115,6 +124,15 @@ impl WriteScope {
             WriteScope::Any => "any",
             WriteScope::Private => "private",
             WriteScope::Nothing => "none",
+        }
+    }
+
+    /// A value as [`Bounds::to_stored`] keeps it: `any` is read back, anything unknown is
+    /// `none`.
+    fn from_stored(s: &str) -> Self {
+        match s {
+            "any" => WriteScope::Any,
+            other => Self::parse(other),
         }
     }
 
@@ -258,6 +276,89 @@ impl Bounds {
             }
             self.topics.push(t);
         }
+    }
+
+    /// What a hook's notice says its session's launcher declared ([`SessionDeclared`]), read
+    /// as the environment it was taken from is.
+    pub fn from_declared(d: &SessionDeclared) -> Self {
+        Self::from_vars(|k| match k {
+            TOPICS_ENV => d.topics.clone(),
+            READ_SCOPE_ENV => d.read_scope.clone(),
+            WRITE_ENV => d.write.clone(),
+            SHARE_ENV => d.share.clone(),
+            _ => None,
+        })
+    }
+
+    /// What the variables read by `var` declare, as a hook's notice carries it; `None` when
+    /// none of them is set.
+    pub fn declared_vars(var: impl Fn(&str) -> Option<String>) -> Option<SessionDeclared> {
+        let d = SessionDeclared {
+            session: var(SESSION_LABEL_ENV),
+            topics: var(TOPICS_ENV),
+            read_scope: var(READ_SCOPE_ENV),
+            write: var(WRITE_ENV),
+            share: var(SHARE_ENV),
+        };
+        (d != SessionDeclared::default()).then_some(d)
+    }
+
+    /// Whether the launcher declared anything: a bound, labels, or labels that cannot be
+    /// applied.
+    pub fn declared(&self) -> bool {
+        self.bounded() || self.labelled()
+    }
+
+    /// Both declarations of one session together: each bound at its strictest, the topics of
+    /// both (these first, as many as a session may declare), a fault of either.
+    pub fn tightened(&self, other: &Bounds) -> Bounds {
+        let mut topics = self.topics.clone();
+        for t in &other.topics {
+            if topics.len() < MAX_SESSION_TOPICS && !topics.contains(t) {
+                topics.push(t.clone());
+            }
+        }
+        Bounds {
+            read: self.read.max(other.read),
+            write: self.write.max(other.write),
+            share: self.share.max(other.share),
+            topics,
+            fault: self.fault.clone().or_else(|| other.fault.clone()),
+        }
+    }
+
+    /// The declaration as it is kept for a captured session
+    /// ([`alice_core::store::session_bounds`]), with the session its launcher named. Labels
+    /// that cannot be applied are kept as a session that writes nothing: what Alice writes
+    /// for it later would lack them.
+    pub fn to_stored(&self, label: Option<String>) -> SessionBounds {
+        let write = match self.fault {
+            Some(_) => WriteScope::Nothing,
+            None => self.write,
+        };
+        SessionBounds {
+            label,
+            topics: self.topics.clone(),
+            read_scope: self.read.as_str().to_string(),
+            write_scope: write.as_str().to_string(),
+            share: self.share.as_str().to_string(),
+        }
+    }
+
+    /// The declaration kept for a captured session; no row is no declaration. A value this
+    /// build does not know is the strictest, and a topic that is not a name is a fault.
+    pub fn from_stored(row: Option<&SessionBounds>) -> Self {
+        let Some(row) = row else {
+            return Self::default();
+        };
+        let mut out = Self {
+            read: ReadScope::parse(&row.read_scope),
+            write: WriteScope::from_stored(&row.write_scope),
+            share: Share::parse(&row.share),
+            ..Self::default()
+        };
+        out.add_topics(&row.topics.join(","), "as they were recorded");
+        out
     }
 
     /// Whether any bound is declared (labels alone do not bound a session).
@@ -708,6 +809,99 @@ mod tests {
         assert_eq!(home_global.ids(), [alice_core::store::projects::GLOBAL_ID]);
         let e = g.refusal("recall").to_string();
         assert!(e.contains("\"app\"") && e.contains("global") && !e.contains("other"), "{e}");
+    }
+
+    #[test]
+    fn a_declaration_is_kept_and_read_back_and_only_tightens() {
+        // Nothing kept: nothing declared.
+        assert_eq!(Bounds::from_stored(None), Bounds::default());
+        let none = Bounds::default().to_stored(None);
+        assert_eq!(
+            (none.read_scope.as_str(), none.write_scope.as_str(), none.share.as_str()),
+            ("all", "any", "allow")
+        );
+        assert_eq!(Bounds::from_stored(Some(&none)), Bounds::default());
+        let b = Bounds::from_declared(&SessionDeclared {
+            session: Some("pane-7".into()),
+            topics: Some("alula:bot:coder,alula:pane:7".into()),
+            read_scope: Some("project+global".into()),
+            write: Some("private".into()),
+            share: Some("deny".into()),
+        });
+        assert!(b.declared() && b.fault.is_none());
+        let kept = b.to_stored(Some("pane-7".into()));
+        assert_eq!(kept.label.as_deref(), Some("pane-7"));
+        assert_eq!(Bounds::from_stored(Some(&kept)), b);
+        // A value another build wrote and this one does not know: the strictest.
+        let odd = SessionBounds {
+            read_scope: "galaxy".into(),
+            write_scope: "everywhere".into(),
+            share: "maybe".into(),
+            ..kept.clone()
+        };
+        let read = Bounds::from_stored(Some(&odd));
+        assert_eq!(
+            (read.read, read.write, read.share),
+            (ReadScope::Project, WriteScope::Nothing, Share::Deny)
+        );
+        // Labels that cannot be applied are kept as a session that writes nothing.
+        let faulty = Bounds::from_declared(&SessionDeclared {
+            topics: Some("not a name".into()),
+            ..Default::default()
+        });
+        assert!(faulty.declared());
+        let kept = faulty.to_stored(None);
+        assert_eq!(kept.write_scope, "none");
+        assert!(Bounds::from_stored(Some(&kept)).check_write("x").is_err());
+        // Two declarations of one session: the strictest of each, the topics of both.
+        let later = Bounds {
+            read: ReadScope::All,
+            write: WriteScope::Nothing,
+            share: Share::Allow,
+            topics: vec!["alula:pane:9".into(), "alula:bot:coder".into()],
+            fault: None,
+        };
+        for both in [b.tightened(&later), later.tightened(&b)] {
+            assert_eq!(
+                (both.read, both.write, both.share),
+                (ReadScope::ProjectGlobal, WriteScope::Nothing, Share::Deny)
+            );
+            assert_eq!(both.topics.len(), 3, "{:?}", both.topics);
+        }
+        assert_eq!(b.tightened(&Bounds::default()), b, "nothing declared loosens nothing");
+        assert_eq!(
+            b.tightened(&later).topics,
+            ["alula:bot:coder", "alula:pane:7", "alula:pane:9"]
+        );
+        // The topics of both stay within what one session may declare.
+        let many = Bounds {
+            topics: (0..MAX_SESSION_TOPICS).map(|i| format!("t{i}")).collect(),
+            ..Bounds::default()
+        };
+        assert_eq!(many.tightened(&b).topics, many.topics);
+    }
+
+    #[test]
+    fn a_notice_carries_what_the_environment_declares() {
+        assert_eq!(Bounds::declared_vars(|_| None), None);
+        // Variables that are not labels or bounds are not a declaration.
+        assert_eq!(
+            Bounds::declared_vars(|k| (k == "ALICE_AUDIENCE_SESSION").then(|| "s".to_string())),
+            None
+        );
+        let d = Bounds::declared_vars(|k| match k {
+            SESSION_LABEL_ENV => Some("pane-7".into()),
+            WRITE_ENV => Some(String::new()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(d.session.as_deref(), Some("pane-7"));
+        assert_eq!(d.write.as_deref(), Some(""), "set and empty is declared");
+        assert_eq!(Bounds::from_declared(&d).write, WriteScope::Nothing);
+        assert_eq!(
+            Bounds::from_declared(&SessionDeclared::default()),
+            Bounds::default()
+        );
     }
 
     #[test]

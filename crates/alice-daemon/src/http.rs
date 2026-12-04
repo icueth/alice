@@ -202,13 +202,13 @@ pub const BOUNDED_ROUTES: &[&str] = &[
     "/api/v1/update",
     "/api/v1/facts/assert",
     "/api/v1/capture/briefing",
-    // A session's own transcript, captured by its hook: refused below when its writes are off.
+    // A session's own transcript, sent by its hook: the declaration is kept for the session,
+    // and the session is not captured when its writes are off (`capture_notify_for`,
+    // `capture_upload_for`, `declare_session`).
     "/api/v1/capture/notify",
     "/api/v1/capture/transcript",
+    "/api/v1/capture/declare",
 ];
-/// Of [`BOUNDED_ROUTES`], those that write for a session without going through the service's
-/// own check: refused when the session writes nothing.
-const BOUNDED_WRITES: &[&str] = &["/api/v1/capture/notify", "/api/v1/capture/transcript"];
 
 /// Refuses a bounded session every route outside [`BOUNDED_ROUTES`]. A request that declares no
 /// bound passes untouched.
@@ -220,11 +220,6 @@ pub async fn bounds_guard(req: Request, next: Next) -> Response {
             let e = crate::gate::refuse_bounded(&bounds, path)
                 .err()
                 .unwrap_or_else(|| AliceError::invalid("refused"));
-            return ApiError(e).into_response();
-        }
-        if BOUNDED_WRITES.contains(&path)
-            && let Err(e) = bounds.check_write("capturing this session")
-        {
             return ApiError(e).into_response();
         }
     }
@@ -825,7 +820,9 @@ async fn capture_transcript(
             .into_response();
         }
     };
-    match st.svc.capture_transcript(q, body).await {
+    // What the upload declares for its session (AL-2) is kept with it.
+    let aud = Audience::from_headers(&headers);
+    match st.svc.capture_transcript_for(q, body, &aud).await {
         Ok(Ok(answer)) => Json(answer).into_response(),
         Ok(Err(cursor)) => (
             StatusCode::CONFLICT,
@@ -838,16 +835,43 @@ async fn capture_transcript(
 
 /// `POST /api/v1/capture/notify` (SP2 spec §4.2): `202 {"queued": true}` at once; the daemon
 /// reads the transcript later. `400` for a bad notification, and on a server tenant.
+///
+/// What the session's launcher declared (AL-2: the notice's `declared`, the request's
+/// `X-Alice-*` headers) is kept for the session first. A session declared to write nothing is
+/// not captured: `202 {"queued": false}`.
 async fn capture_notify(
     State(st): State<AppState>,
+    headers: HeaderMap,
     ApiJson(n): ApiJson<CaptureNotify>,
 ) -> Result<Response, ApiError> {
-    st.svc.capture_notify(n).await?;
+    let aud = Audience::from_headers(&headers);
+    let queued = st.svc.capture_notify_for(n, &aud).await?;
     Ok((
         StatusCode::ACCEPTED,
-        Json(serde_json::json!({ "queued": true })),
+        Json(serde_json::json!({ "queued": queued })),
     )
         .into_response())
+}
+
+/// `POST /api/v1/capture/declare` (AL-2): `{agent, session_id, declared}` keeps what a
+/// session's launcher declared for it, and captures nothing. `alice hook` sends it for a
+/// session that writes nothing, which has no notice to carry the declaration: a later capture
+/// of that session, by any way, then finds it. `200 {"declared": <what is kept now>}`.
+async fn capture_declare(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(r): ApiJson<CaptureDeclare>,
+) -> ApiResult<serde_json::Value> {
+    let aud = Audience::from_headers(&headers);
+    let kept = st.svc.capture_declare(r, &aud).await?;
+    Ok(Json(serde_json::json!({
+        "declared": {
+            "topics": kept.topics,
+            "read_scope": kept.read.as_str(),
+            "write": kept.write.as_str(),
+            "share": kept.share.as_str(),
+        }
+    })))
 }
 
 /// `GET /api/v1/capture/status`.
@@ -1371,6 +1395,7 @@ pub fn router(svc: Arc<Service>, token: String, port: u16, shutdown: Cancellatio
             post(capture_transcript).layer(DefaultBodyLimit::max(TRANSCRIPT_BODY_LIMIT)),
         )
         .route("/api/v1/capture/notify", post(capture_notify))
+        .route("/api/v1/capture/declare", post(capture_declare))
         .route("/api/v1/capture/status", get(capture_status))
         .route("/api/v1/capture/distill", post(capture_distill))
         .route("/api/v1/capture/briefing", get(capture_briefing))
@@ -1454,15 +1479,14 @@ mod tests {
             "a route added after the bounds guard's layer is not guarded"
         );
         assert!(guarded.matches(".route(").count() > 40);
+        // `.route(` and its path may be on two lines.
+        let guarded: String = guarded.split_whitespace().collect();
         for r in BOUNDED_ROUTES {
             assert!(!r.contains('{'), "{r}: the guard compares exact paths");
             assert!(
                 guarded.contains(&format!(".route(\"{r}\"")),
                 "BOUNDED_ROUTES names `{r}`, no such private route"
             );
-        }
-        for w in BOUNDED_WRITES {
-            assert!(BOUNDED_ROUTES.contains(w), "{w}");
         }
     }
 

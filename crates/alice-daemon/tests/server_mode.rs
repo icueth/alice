@@ -1777,7 +1777,9 @@ async fn a_session_that_may_not_share_writes_nothing_to_the_team_store() {
     let with_secret: i64 = team_db
         .query_row(
             "SELECT (SELECT count(*) FROM memories WHERE body LIKE '%deploy token%')
-                  + (SELECT count(*) FROM events WHERE payload_json LIKE '%deploy token%')",
+                  + (SELECT count(*) FROM events
+                     WHERE coalesce(before_json, '') || coalesce(after_json, '')
+                           LIKE '%deploy token%')",
             [],
             |r| r.get(0),
         )
