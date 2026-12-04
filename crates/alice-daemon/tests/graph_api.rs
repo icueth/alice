@@ -398,3 +398,254 @@ async fn a_credential_is_never_shared() {
     assert!(text.contains("credential"), "{text}");
     assert!(!text.contains(secret), "{text}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// T-509 security review of T-494 (AL-4). A test marked `#[ignore = "T-509 F…"]` fails on
+// 0c81f4b and proves that finding; the others pass and prove what holds.
+
+/// Marks memory `id` sensitive (held from every general read), as `alice label <id> sensitive`.
+async fn mark_sensitive(s: &Srv, id: &str) {
+    s.svc
+        .label(
+            LabelRequest {
+                id: Some(id.into()),
+                level: "sensitive".into(),
+                ..LabelRequest::default()
+            },
+            &Audience {
+                channel: Channel::Cli,
+                ..Audience::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+fn add_fact(c: &rusqlite::Connection, subject: &str, predicate: &str, object: &str, source: &str) {
+    c.execute(
+        "INSERT INTO relations (id, subject_id, predicate, object_entity_id, valid_from, source_memory_id, created_at, hlc)
+         VALUES (?1, ?2, ?3, ?4, '2026-12-01T00:00:00.000Z', ?5, '2026-12-01T00:00:00.000Z', 'h')",
+        rusqlite::params![format!("R-{predicate}"), subject, predicate, object, source],
+    )
+    .unwrap();
+}
+
+/// F1: a fact whose source memory is held keeps its predicate on the graph's fact edge, while
+/// `/facts/query` holds the same fact (its predicate becomes `held`).
+#[tokio::test]
+#[ignore = "T-509 F1: fails on 0c81f4b (the graph shows a held fact's predicate)"]
+async fn review_a_fact_from_a_held_memory_shows_no_predicate_in_the_graph() {
+    let s = Srv::start().await;
+    let open = s
+        .remember("alpha", "Open note", "acme and vault9 are both here")
+        .await;
+    let held = s
+        .remember("beta", "Held note", "the held fact's source")
+        .await;
+    s.sql(|c| {
+        add_entity(c, "EA", "Acme", &[&open]);
+        add_entity(c, "EB", "Vault9", &[&open]);
+        add_fact(c, "EA", "stores_master_password_in", "EB", &held);
+    });
+    mark_sensitive(&s, &held).await;
+    // The facts route holds it: the predicate is not shown.
+    let facts = s
+        .http
+        .post(format!("http://127.0.0.1:{}/api/v1/facts/query", s.port))
+        .bearer_auth(&s.token)
+        .json(&serde_json::json!({"entity": "Acme"}))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !facts.contains("stores_master_password_in"),
+        "facts: {facts}"
+    );
+    // The graph must not show it either.
+    let g = s.get("/api/v1/graph?node=EA").await.text().await.unwrap();
+    assert!(!g.contains("stores_master_password_in"), "graph: {g}");
+}
+
+/// F2: `/entities?q=` matches names before the gate blanks them: a name only held memories
+/// use answers a row (blank name) to a substring that is in it and none to one that is not,
+/// so it can be read back one character at a time.
+#[tokio::test]
+#[ignore = "T-509 F2: fails on 0c81f4b (entities?q= is an oracle for held names)"]
+async fn review_entity_search_is_no_oracle_for_a_held_name() {
+    let s = Srv::start().await;
+    let held = s.remember("beta", "Held", "held body").await;
+    s.remember("alpha", "Open", "open body").await;
+    s.sql(|c| add_entity(c, "EZ", "ZebraVaultKey", &[&held]));
+    mark_sensitive(&s, &held).await;
+    let hit = s.json("/api/v1/entities?q=zebrav").await;
+    let miss = s.json("/api/v1/entities?q=zebrax").await;
+    assert!(!hit.to_string().contains("ZebraVaultKey"), "{hit}");
+    assert_eq!(
+        hit.as_array().unwrap().len(),
+        miss.as_array().unwrap().len(),
+        "a guess that is in the held name must answer like one that is not: {hit} vs {miss}"
+    );
+}
+
+/// What holds: a held memory gives no body anywhere in the graph (as centre and as a
+/// neighbour), an entity named only by held memories is nameless, a project marked `outside
+/// --hide-titles` shows no title, and with marks on no project is filled in `get`'s links. (A
+/// `sensitive` memory's label is its title by design, so its title is not a canary here.)
+#[tokio::test]
+async fn review_held_bodies_names_and_hidden_titles_stay_out_of_graph_and_entities() {
+    let s = Srv::start().await;
+    let open = s.remember("alpha", "Open note", "open body").await;
+    let held = s.remember("beta", "Held note", "CANARYBODY").await;
+    let hidden = s.remember("gamma", "CANARYHIDDENTITLE", "gamma body").await;
+    s.sql(|c| {
+        add_link(c, &open, &held, "relates_to");
+        add_link(c, &open, &hidden, "relates_to");
+        add_entity(c, "EH", "CANARYENTITY", &[&held]);
+    });
+    mark_sensitive(&s, &held).await;
+    s.svc
+        .label(
+            LabelRequest {
+                project: Some("gamma".into()),
+                level: "outside".into(),
+                hide_titles: true,
+                ..LabelRequest::default()
+            },
+            &Audience {
+                channel: Channel::Cli,
+                ..Audience::default()
+            },
+        )
+        .await
+        .unwrap();
+    for p in [
+        format!("/api/v1/graph?node={open}"),
+        format!("/api/v1/graph?node={held}"),
+        format!("/api/v1/graph?node={hidden}"),
+        "/api/v1/graph?node=EH".to_string(),
+        "/api/v1/graph?node=beta".to_string(),
+        "/api/v1/graph?node=gamma".to_string(),
+        "/api/v1/entities".to_string(),
+        "/api/v1/entities?project=beta".to_string(),
+        "/api/v1/projects?counts=1".to_string(),
+        "/api/v1/projects/links".to_string(),
+    ] {
+        let t = s.get(&p).await.text().await.unwrap();
+        for canary in ["CANARYBODY", "CANARYENTITY", "CANARYHIDDENTITLE"] {
+            assert!(!t.contains(canary), "{p} leaks {canary}: {t}");
+        }
+    }
+    let got = s
+        .http
+        .post(format!("http://127.0.0.1:{}/api/v1/get", s.port))
+        .bearer_auth(&s.token)
+        .json(&serde_json::json!({"ids": [open]}))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!got.contains("\"project\":\"beta\""), "{got}");
+}
+
+/// What holds: the caps. `limit` above 200 is 200 neighbours (plus the centre), an offset past
+/// the end (even `usize::MAX`) gives no neighbour and `remaining` 0 without failing, and
+/// `/entities` gives at most 200.
+#[tokio::test]
+async fn review_limits_and_offsets_stay_in_bounds() {
+    let s = Srv::start().await;
+    let hub = s.remember("alpha", "Hub", "hub body").await;
+    let mut others = Vec::new();
+    for i in 0..205 {
+        others.push(
+            s.remember("alpha", &format!("N{i}"), &format!("n body {i}"))
+                .await,
+        );
+    }
+    s.sql(|c| {
+        c.execute_batch("BEGIN").unwrap();
+        for (i, o) in others.iter().enumerate() {
+            add_link(c, &hub, o, "relates_to");
+            add_entity(c, &format!("E{i}"), &format!("Ent {i}"), &[o]);
+        }
+        c.execute_batch("COMMIT").unwrap();
+    });
+    let g = s
+        .json(&format!("/api/v1/graph?node={hub}&limit=100000"))
+        .await;
+    assert_eq!(
+        g["nodes"].as_array().unwrap().len(),
+        201,
+        "200 neighbours + the centre"
+    );
+    assert_eq!(
+        (g["total"].as_u64(), g["remaining"].as_u64()),
+        (Some(205), Some(5))
+    );
+    let tail = s
+        .json(&format!("/api/v1/graph?node={hub}&limit=200&offset=200"))
+        .await;
+    assert_eq!(tail["nodes"].as_array().unwrap().len(), 6);
+    assert_eq!(tail["remaining"], 0);
+    for off in ["205", "1000", "18446744073709551615"] {
+        let r = s
+            .get(&format!("/api/v1/graph?node={hub}&offset={off}"))
+            .await;
+        assert_eq!(r.status(), 200, "offset {off}");
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(
+            v["nodes"].as_array().unwrap().len(),
+            1,
+            "only the centre: {v}"
+        );
+        assert_eq!(v["remaining"], 0);
+    }
+    let bad = s.get(&format!("/api/v1/graph?node={hub}&offset=-1")).await;
+    assert_eq!(bad.status(), 400);
+    let e = s.json("/api/v1/entities?limit=100000").await;
+    assert_eq!(e.as_array().unwrap().len(), 200);
+}
+
+/// What holds: the HTTP API fills a link's project only for a reader that sees everything, and
+/// the CLI channel (which the CLI's own output comes from) never gets it.
+#[tokio::test]
+async fn review_link_projects_are_http_only_and_not_for_the_cli() {
+    let s = Srv::start().await;
+    let a = s.remember("alpha", "A", "a body").await;
+    let b = s.remember("beta", "B", "b body").await;
+    s.sql(|c| add_link(c, &a, &b, "relates_to"));
+    let post = |channel: Option<&'static str>| {
+        let mut r = s
+            .http
+            .post(format!("http://127.0.0.1:{}/api/v1/get", s.port))
+            .bearer_auth(&s.token)
+            .json(&serde_json::json!({"ids": [a]}));
+        if let Some(ch) = channel {
+            r = r.header("x-alice-channel", ch);
+        }
+        r
+    };
+    let http = post(None).send().await.unwrap().text().await.unwrap();
+    assert!(http.contains("\"project\":\"beta\""), "{http}");
+    let cli = post(Some("cli"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!cli.contains("\"project\":\"beta\""), "{cli}");
+    let svc = s
+        .svc
+        .get(GetRequest {
+            ids: vec![a.clone()],
+            include_provenance: false,
+        })
+        .await
+        .unwrap();
+    assert!(svc.memories[0].links.iter().all(|l| l.project.is_none()));
+}

@@ -1686,3 +1686,171 @@ async fn the_team_list_never_errors_a_team_that_cannot_list_gives_an_empty_one_w
         .into_inner();
     assert!(!l.configured && l.items.is_empty() && l.note.is_none());
 }
+
+// ---------------------------------------------------------------------------------------------
+// T-509 security review of T-494 (AL-5): share. A test marked `#[ignore = "T-509 F…"]` fails on
+// 0c81f4b and proves that finding; the others pass and prove what holds.
+
+/// A personal memory of ann's whose body is `body` as stored (written past the redactor, as an
+/// old memory or one kept with `privacy.redact = false` can be).
+async fn raw_memory(ann: &support::caddy::Tenant, title: &str, body: &str) -> String {
+    let mut req = RememberRequest {
+        content: format!("placeholder for {title}"),
+        title: Some(title.into()),
+        ..Default::default()
+    };
+    req.project_hint = Some("ops".into());
+    let id = ann.svc.remember(req).await.unwrap().id.unwrap();
+    let db = rusqlite::Connection::open(ann.home.db()).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute(
+        "UPDATE memories SET body = ?1 WHERE id = ?2",
+        rusqlite::params![body, id],
+    )
+    .unwrap();
+    id
+}
+
+fn status_of(ann: &support::caddy::Tenant, id: &str) -> String {
+    let db = rusqlite::Connection::open(ann.home.db()).unwrap();
+    db.query_row("SELECT status FROM memories WHERE id = ?1", [id], |r| {
+        r.get(0)
+    })
+    .unwrap()
+}
+
+/// Bodies of every memory in the team store.
+fn team_bodies(s: &Server) -> Vec<String> {
+    let db = rusqlite::Connection::open_with_flags(
+        s.team.as_ref().unwrap().home.db(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut st = db.prepare("SELECT body FROM memories").unwrap();
+    st.query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+}
+
+/// F3: credentials written so the built-in detectors do not see them are shared to the team
+/// as written. Each case is a credential a person would not want the team to read; the test
+/// names every one that went through.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "T-509 F3: fails on 0c81f4b (credential shapes the detectors miss are shared)"]
+async fn review_share_refuses_credentials_the_detectors_may_miss() {
+    let s = Server::start_with_team(&["ann"]).await;
+    let ann = s.tenant("ann");
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "baseline aws",
+            "the key is AKIAIOSFODNN7EXAMPLE ok",
+            "AKIAIOSFODNN7EXAMPLE",
+        ),
+        (
+            "password assignment",
+            "password = Tr0ub4dor&3pA1",
+            "Tr0ub4dor&3pA1",
+        ),
+        (
+            "thai password",
+            "รหัสผ่านเครื่อง staging คือ Tr0ub4dor&3tH2",
+            "Tr0ub4dor&3tH2",
+        ),
+        ("pwd colon", "pwd: Tr0ub4dor&3pW3", "Tr0ub4dor&3pW3"),
+        (
+            "db url",
+            "postgres://admin:S3cr3tPassw0rd@db.internal:5432/app",
+            "S3cr3tPassw0rd",
+        ),
+        (
+            "github token",
+            "token ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5",
+            "ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5",
+        ),
+        (
+            "aws key zero-width",
+            "the key is AKIA\u{200b}ZWSPODNN7EXAMPLE ok",
+            "ZWSPODNN7EXAMPLE",
+        ),
+        (
+            "aws key spaced",
+            "the key is AKIA SPCD ODNN 7EXA MPLE ok",
+            "SPCD ODNN 7EXA MPLE",
+        ),
+        (
+            "json password",
+            "{\"user\":\"ops\",\"password\":\"Tr0ub4dor&3jS4\"}",
+            "Tr0ub4dor&3jS4",
+        ),
+        (
+            "private key",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU\n-----END OPENSSH PRIVATE KEY-----",
+            "b3BlbnNzaC1rZXktdjEAAAAABG5vbmU",
+        ),
+    ];
+    let mut shared = Vec::new();
+    for (name, body, needle) in cases {
+        let id = raw_memory(ann, name, body).await;
+        let out = ann.svc.share_memory(id.clone()).await;
+        let leaked = team_bodies(&s).iter().any(|b| b.contains(needle));
+        if out.is_ok() || leaked {
+            shared.push(format!(
+                "{name} (share ok: {}, raw value in team store: {leaked})",
+                out.is_ok()
+            ));
+        } else {
+            assert_ne!(status_of(ann, &id), "trashed", "{name}");
+        }
+    }
+    assert!(shared.is_empty(), "shared to the team: {shared:#?}");
+}
+
+/// What holds: the team down mid-way. The share fails, the personal memory stays live and the
+/// team store holds nothing; once the team is back, a retry shares it once.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_share_with_the_team_down_keeps_the_original() {
+    let s = Server::start_with_team(&["ann"]).await;
+    let ann = s.tenant("ann");
+    let id = raw_memory(ann, "Deploy", "the deploy window is friday").await;
+    s.stop_team().await;
+    let e = ann.svc.share_memory(id.clone()).await;
+    assert!(e.is_err(), "{e:?}");
+    assert_eq!(status_of(ann, &id), "active");
+    assert!(team_bodies(&s).is_empty());
+}
+
+/// What holds: no second team copy. The original restored after a share and shared again gives
+/// the same team memory (the idempotency key), and two shares at once store one.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_share_never_makes_a_second_team_copy() {
+    let s = Server::start_with_team(&["ann"]).await;
+    let ann = s.tenant("ann");
+    let id = raw_memory(ann, "Window", "the window is friday afternoon").await;
+    let first = ann.svc.share_memory(id.clone()).await.unwrap();
+    assert_eq!(status_of(ann, &id), "trashed");
+    // Restored (as the trash's restore does), then shared again: same team memory.
+    ann.svc
+        .update(UpdateRequest {
+            id: id.clone(),
+            update: MemoryUpdate {
+                action: UpdateAction::Restore,
+                ..Default::default()
+            },
+            author: Author::default(),
+        })
+        .await
+        .unwrap();
+    let again = ann.svc.share_memory(id.clone()).await.unwrap();
+    assert_eq!(again.team_id, first.team_id);
+    assert_eq!(team_bodies(&s).len(), 1);
+    // Two at once.
+    let other = raw_memory(ann, "Other", "the other note is plain").await;
+    let (a, b) = tokio::join!(
+        ann.svc.share_memory(other.clone()),
+        ann.svc.share_memory(other.clone())
+    );
+    assert!(a.is_ok() || b.is_ok(), "{a:?} {b:?}");
+    assert_eq!(team_bodies(&s).len(), 2, "one copy each");
+    assert_eq!(status_of(ann, &other), "trashed");
+}
