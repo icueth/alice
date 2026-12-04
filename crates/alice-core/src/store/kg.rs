@@ -242,9 +242,104 @@ pub fn predicate_names(conn: &Connection, limit: usize) -> Result<Vec<String>> {
 const CLOSED_AT: &str =
     "MAX(?3, COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', valid_from, '+0.001 seconds'), valid_from))";
 
+/// The facts a writer with bounded reads may touch (session bounds, `docs/session-bounds.md`):
+/// a fact is its source memory's, so it is in reach when that memory is of one of `projects`;
+/// a fact that cites no memory is general memory, in reach only with `unsourced`; a fact whose
+/// source no memory has is out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactReach {
+    /// Ids of the projects in reach.
+    pub projects: Vec<String>,
+    /// Whether the general memory is in reach.
+    pub unsourced: bool,
+}
+
+impl FactReach {
+    /// Whether a fact that cites `source` is in reach.
+    pub fn holds(&self, conn: &Connection, source: Option<&str>) -> Result<bool> {
+        let Some(source) = source else {
+            return Ok(self.unsourced);
+        };
+        let project: Option<String> = conn
+            .query_row(
+                "SELECT project_id FROM memories WHERE id = ?1 OR legacy_id = ?1 ORDER BY seq LIMIT 1",
+                [source],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(project.is_some_and(|p| self.projects.contains(&p)))
+    }
+
+    /// Refuses a fact this writer may not record: one that cites a memory outside the reach
+    /// (answered like an id no memory has) or, without the general memory, no memory at all.
+    /// `end` records nothing.
+    pub fn check_source(&self, conn: &Connection, f: &AssertFact) -> Result<()> {
+        if f.action == FactAction::End {
+            return Ok(());
+        }
+        match given(&f.source_memory_id) {
+            Some(src) if !self.holds(conn, Some(src))? => Err(source_not_found(src)),
+            None if !self.unsourced => Err(AliceError::invalid(
+                "a fact with no source belongs to the general memory, which this session does not write (its launcher bounded it to its project); pass source_memory_id: the id of a memory of this project the fact comes from",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Of `rows` (`(relation id, its source)`), the ids in reach, in order.
+    fn of(&self, conn: &Connection, rows: Vec<(String, Option<String>)>) -> Result<Vec<String>> {
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, source) in rows {
+            if self.holds(conn, source.as_deref())? {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The answer for a source memory a bounded writer may not cite: the one an id no memory has
+/// gets, whether the memory exists outside the reach or not at all.
+pub fn source_not_found(id: &str) -> AliceError {
+    AliceError::NotFound(format!(
+        "memory {id}; check the id returned by recall or remember"
+    ))
+}
+
+/// Closes the open relation `id` at `at` (see [`CLOSED_AT`]); its `valid_to`, or `None` when it
+/// was closed already.
+fn close_relation(conn: &Connection, id: &str, at: &str, hlc: &str) -> Result<Option<String>> {
+    // (`?2` is not used: `CLOSED_AT` names the close time `?3`.)
+    Ok(conn
+        .query_row(
+            &format!(
+                "UPDATE relations SET valid_to = {CLOSED_AT}, hlc = ?4
+                 WHERE id = ?1 AND valid_to IS NULL RETURNING valid_to"
+            ),
+            params![id, rusqlite::types::Null, at, hlc],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 /// Add, supersede or end a fact. `hlc` stamps every relation this call creates or closes, so
 /// sync sees the change.
 pub fn assert_fact(conn: &Connection, f: &AssertFact, hlc: String) -> Result<FactOutcome> {
+    assert_fact_within(conn, f, hlc, None)
+}
+
+/// [`assert_fact`] for a writer whose reads are bounded to `reach` (`None`: not bounded). Such a
+/// writer works among the facts in reach only, as it reads them: the fact it adds cites a
+/// memory in reach (or nothing, when the general memory is in reach), an equal fact outside
+/// the reach is not the current one (the writer's own is recorded), and `supersede` and `end`
+/// close facts in reach and leave every other as it is. The predicate is the one the
+/// vocabulary resolves to here, in the write, whatever spelling was sent.
+pub fn assert_fact_within(
+    conn: &Connection,
+    f: &AssertFact,
+    hlc: String,
+    reach: Option<&FactReach>,
+) -> Result<FactOutcome> {
     // Check every part before writing anything.
     if f.subject.trim().is_empty() {
         return Err(AliceError::invalid(
@@ -263,7 +358,10 @@ pub fn assert_fact(conn: &Connection, f: &AssertFact, hlc: String) -> Result<Fac
         None => now_rfc3339(),
     };
     if f.action == FactAction::End {
-        return end_fact(conn, f, predicate, &object, &at, &hlc);
+        return end_fact(conn, f, predicate, &object, &at, &hlc, reach);
+    }
+    if let Some(r) = reach {
+        r.check_source(conn, f)?;
     }
 
     let subject = ensure_entity(conn, &f.subject)?;
@@ -278,6 +376,64 @@ pub fn assert_fact(conn: &Connection, f: &AssertFact, hlc: String) -> Result<Fac
     } else {
         (None, Some(object))
     };
+    if let Some(r) = reach {
+        // Among the facts in reach: the same statements, one relation at a time.
+        let rows = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<Vec<String>> {
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt
+                .query_map(params, |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<(String, Option<String>)>, _>>()?;
+            r.of(conn, rows)
+        };
+        let open = |same_object: bool| match same_object {
+            true => rows(
+                "SELECT id, source_memory_id FROM relations
+                 WHERE subject_id = ?1 AND predicate = ?2 AND valid_to IS NULL
+                   AND object_entity_id IS ?3 AND object_literal IS ?4 ORDER BY id",
+                params![subject, predicate, obj_entity, obj_literal],
+            ),
+            false => rows(
+                "SELECT id, source_memory_id FROM relations
+                 WHERE subject_id = ?1 AND predicate = ?2 AND valid_to IS NULL ORDER BY id",
+                params![subject, predicate],
+            ),
+        };
+        let current = open(true)?.into_iter().next();
+        let mut ended = 0;
+        let mut valid_from = at.clone();
+        if f.action == FactAction::Supersede {
+            for id in open(false)? {
+                if current.as_deref() == Some(id.as_str()) {
+                    continue;
+                }
+                if let Some(closed) = close_relation(conn, &id, &at, &hlc)? {
+                    ended += 1;
+                    valid_from = valid_from.max(closed);
+                }
+            }
+        }
+        if let Some(id) = current {
+            return Ok(FactOutcome {
+                relation_id: Some(id),
+                ended,
+                predicate,
+                suggestion: None,
+            });
+        }
+        let id = new_id();
+        // (A blank source is no source, as `check_source` took it.)
+        conn.execute(
+            "INSERT INTO relations (id, subject_id, predicate, object_entity_id, object_literal, valid_from, source_memory_id, created_at, hlc)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, subject, predicate, obj_entity, obj_literal, valid_from, given(&f.source_memory_id), now_rfc3339(), hlc],
+        )?;
+        return Ok(FactOutcome {
+            relation_id: Some(id),
+            ended,
+            predicate,
+            suggestion: None,
+        });
+    }
     let current: Option<String> = conn
         .query_row(
             "SELECT id FROM relations WHERE subject_id = ?1 AND predicate = ?2 AND valid_to IS NULL
@@ -483,6 +639,7 @@ fn end_fact(
     object: &str,
     at: &str,
     hlc: &str,
+    reach: Option<&FactReach>,
 ) -> Result<FactOutcome> {
     let outcome = |predicate: String, ended: usize| FactOutcome {
         relation_id: None,
@@ -501,6 +658,26 @@ fn end_fact(
         ObjectKind::Auto | ObjectKind::Entity => find_entity(conn, object)?.map(|(id, _)| id),
     };
     let obj_literal = (f.object_kind != ObjectKind::Entity).then_some(object);
+    if let Some(r) = reach {
+        // Only the facts in reach end; the others stay as they are, and are not counted.
+        let mut stmt = conn.prepare(
+            "SELECT id, source_memory_id FROM relations
+             WHERE subject_id = ?1 AND predicate = ?2 AND valid_to IS NULL
+               AND (object_entity_id = ?3 OR object_literal = ?4) ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map(params![subject, predicate, obj_entity, obj_literal], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<std::result::Result<Vec<(String, Option<String>)>, _>>()?;
+        let mut ended = 0;
+        for id in r.of(conn, rows)? {
+            if close_relation(conn, &id, at, hlc)?.is_some() {
+                ended += 1;
+            }
+        }
+        return Ok(outcome(predicate, ended));
+    }
     let ended = conn.execute(
         &format!(
             "UPDATE relations SET valid_to = {CLOSED_AT}, hlc = ?4
@@ -1600,5 +1777,146 @@ mod tests {
             "aliases are not listed; most used first"
         );
         assert_eq!(predicate_names(&c, 1).unwrap(), ["uses"]);
+    }
+
+    /// Session bounds (AL-2): a writer bounded to a project works among the facts whose source
+    /// is a memory of that project. It cites only such a memory (an id outside the reach is
+    /// answered like an id no memory has), its `add` of a fact another project holds records
+    /// its own, and its `supersede` and `end` close its own facts and no other, by the
+    /// predicate the vocabulary resolves to.
+    #[test]
+    fn a_bounded_writer_works_among_the_facts_in_its_reach() {
+        use crate::model::Kind;
+        use crate::project::ProjectRef;
+        use crate::store::memories::{self, InsertOutcome, NewMemoryInput};
+        use crate::store::projects;
+        const T: &str = "2026-10-01T00:00:00.000Z";
+        const UNKNOWN: &str = "01JZZZZZZZZZZZZZZZZZZZZZZZ";
+        let (_d, c) = conn();
+        let memory = |slug: &str, n: u32| -> (String, String) {
+            let p = projects::upsert_project(
+                &c,
+                &ProjectRef {
+                    key: format!("key-{slug}"),
+                    slug: slug.into(),
+                    name: slug.into(),
+                    root: None,
+                    remote: None,
+                },
+            )
+            .unwrap();
+            let m = memories::prepare(
+                NewMemoryInput {
+                    content: format!("a note of {slug}"),
+                    kind: Some(Kind::Fact),
+                    ..Default::default()
+                },
+                &p,
+                format!("{:013}-0000-dev", n),
+            )
+            .unwrap();
+            let InsertOutcome::New { id, .. } = memories::insert(&c, &m).unwrap() else {
+                panic!("duplicate")
+            };
+            (p.id, id)
+        };
+        let ((alpha, a1), (_, b1)) = (memory("alpha", 1), memory("beta", 2));
+        let with = |o: &str, action: FactAction, src: Option<&str>| AssertFact {
+            source_memory_id: src.map(str::to_string),
+            ..fact("svc", "runs on", o, action, T)
+        };
+        let id_of = |out: FactOutcome| out.relation_id.unwrap();
+        // The person's: a fact of beta's, and a general one.
+        let theirs = id_of(
+            assert_fact(&c, &with("host-b", FactAction::Add, Some(&b1)), "h1".into()).unwrap(),
+        );
+        let general =
+            id_of(assert_fact(&c, &with("host-g", FactAction::Add, None), "h2".into()).unwrap());
+        let open = || open_relation_ids(&c, "svc", "runs on").unwrap();
+        let reach = FactReach {
+            projects: vec![alpha],
+            unsourced: false,
+        };
+        let bounded =
+            |f: &AssertFact, r: &FactReach| assert_fact_within(&c, f, "h3".into(), Some(r));
+
+        // The source: a memory in reach. Outside it and unknown answer alike; none is refused.
+        let shape = |e: AliceError, id: &str| e.to_string().replace(id, "<id>");
+        let outside = bounded(&with("x", FactAction::Add, Some(&b1)), &reach).unwrap_err();
+        let unknown = bounded(&with("x", FactAction::Add, Some(UNKNOWN)), &reach).unwrap_err();
+        assert!(matches!(outside, AliceError::NotFound(_)), "{outside}");
+        assert_eq!(shape(outside, &b1), shape(unknown, UNKNOWN));
+        for src in [None, Some(""), Some("  ")] {
+            let e = bounded(&with("x", FactAction::Supersede, src), &reach).unwrap_err();
+            assert!(e.to_string().contains("no source"), "{e}");
+        }
+        assert_eq!(
+            open(),
+            {
+                let mut v = vec![theirs.clone(), general.clone()];
+                v.sort();
+                v
+            },
+            "a refused fact writes nothing"
+        );
+
+        // `add` of the fact beta holds: the writer's own relation, once.
+        let own = id_of(bounded(&with("host-b", FactAction::Add, Some(&a1)), &reach).unwrap());
+        assert_ne!(own, theirs);
+        let again = bounded(&with("host-b", FactAction::Add, Some(&a1)), &reach).unwrap();
+        assert_eq!(
+            (again.relation_id.as_deref(), again.ended),
+            (Some(own.as_str()), 0)
+        );
+        assert_eq!(open().len(), 3);
+
+        // `supersede` replaces its own value, whatever spelling of the predicate is sent.
+        let out = bounded(
+            &AssertFact {
+                predicate: " RUNS-ON ".into(),
+                ..with("host-a", FactAction::Supersede, Some(&a1))
+            },
+            &reach,
+        )
+        .unwrap();
+        assert_eq!((out.ended, out.predicate.as_str()), (1, "runs_on"));
+        let newer = id_of(out);
+        let mut left = vec![theirs.clone(), general.clone(), newer.clone()];
+        left.sort();
+        assert_eq!(
+            open(),
+            left,
+            "beta's and the general fact are still current"
+        );
+
+        // `end` of a fact out of reach ends nothing; of its own, its own.
+        for o in ["host-b", "host-g"] {
+            let out = bounded(&with(o, FactAction::End, None), &reach).unwrap();
+            assert_eq!(out.ended, 0, "{o}");
+        }
+        assert_eq!(open(), left);
+        let out = bounded(&with("host-a", FactAction::End, None), &reach).unwrap();
+        assert_eq!(out.ended, 1);
+
+        // With the general memory in reach, a fact with no source is the writer's to write
+        // and to end; beta's still is not.
+        let wider = FactReach {
+            unsourced: true,
+            ..reach.clone()
+        };
+        let out = bounded(&with("host-n", FactAction::Supersede, None), &wider).unwrap();
+        assert_eq!(out.ended, 1, "the general fact, not beta's");
+        let mut left = vec![theirs.clone(), id_of(out)];
+        left.sort();
+        assert_eq!(open(), left);
+
+        // Not bounded: as ever, every current value of the subject and predicate is replaced.
+        let out = assert_fact(
+            &c,
+            &with("host-z", FactAction::Supersede, None),
+            "h4".into(),
+        )
+        .unwrap();
+        assert_eq!(out.ended, 2);
     }
 }

@@ -2,9 +2,12 @@
 //!
 //! The fixture (alpha, beta, global; a memory of alpha supersedes one of beta; a beta duplicate
 //! merged into another; one fact per project) is a copy of `session_scope.rs`'s, so these tests
-//! stand alone. The tests that pass are guards found to hold. The `#[ignore]`d ones state what a
-//! bounded session should get and fail on 26bf8ff; each names its finding in REPORT.md
-//! (`/tmp/al-scoper/REPORT.md`). Run them with `cargo test --test review_al_scope -- --ignored`.
+//! stand alone. G1 and G2 are guards found to hold. R1 to R7 state what a bounded session should
+//! get: they failed on 26bf8ff (each names its finding in the review's report) and pass since
+//! the findings were fixed (facts are written among the facts in reach, in the write itself;
+//! `move`, `superseded_by` and a fact's source answer alike for an id outside the reach and an
+//! id no memory has; `/api/v1/health` counts nothing for a bounded session; a `get` names where
+//! a merged id leads, not through what).
 
 #![allow(deprecated, dead_code, unused_imports)]
 
@@ -388,7 +391,6 @@ async fn all_facts(f: &Fx) -> Vec<alice_core::store::kg::Fact> {
 /// answers "unknown id" for a memory outside the reach and "cannot move" for an id nothing
 /// has: the error tells a bounded session that the id exists in another project.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "R1 (fails on 26bf8ff): update_memory action move is an existence oracle"]
 async fn r1_move_answers_alike_for_an_id_outside_the_reach_and_an_unknown_id() {
     let f = fx(&[]).await;
     let aud = bounded(&f);
@@ -411,7 +413,6 @@ async fn r1_move_answers_alike_for_an_id_outside_the_reach_and_an_unknown_id() {
 
 /// R1b. The same question through `superseded_by` (an in-reach memory superseded by an id).
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "R1 (fails on 26bf8ff): update_memory superseded_by is an existence oracle"]
 async fn r1b_superseded_by_answers_alike_for_an_id_outside_the_reach_and_an_unknown_id() {
     let f = fx(&[]).await;
     let aud = bounded(&f);
@@ -440,7 +441,6 @@ async fn r1b_superseded_by_answers_alike_for_an_id_outside_the_reach_and_an_unkn
 /// R2. `assert_fact` with a `source_memory_id`: a memory outside the reach and an id nothing
 /// has must get the same answer.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "R2 (fails on 26bf8ff): assert_fact source_memory_id is an existence oracle"]
 async fn r2_a_fact_source_answers_alike_for_an_id_outside_the_reach_and_an_unknown_id() {
     let f = fx(&[]).await;
     let aud = bounded(&f);
@@ -472,7 +472,6 @@ async fn r2_a_fact_source_answers_alike_for_an_id_outside_the_reach_and_an_unkno
 /// project's fact (its `relation_id`) and stores nothing of the session's: an oracle for
 /// "is (subject, predicate, object) known elsewhere", and the session's fact is lost.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "R3 (fails on 26bf8ff): assert_fact add hands over the id of a fact outside the reach"]
 async fn r3_adding_a_fact_another_project_holds_does_not_answer_with_it() {
     let f = fx(&[]).await;
     let aud = bounded(&f);
@@ -508,7 +507,6 @@ async fn r3_adding_a_fact_another_project_holds_does_not_answer_with_it() {
 /// memory (a fact without a source counts as `global`), which this session may neither read
 /// nor, by `remember`, write. Every other session of the person then reads it.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "R4 (fails on 26bf8ff): a project-bounded session writes general-memory facts"]
 async fn r4_a_project_bounded_session_cannot_write_a_general_fact() {
     let f = fx(&[]).await;
     let aud = bounded(&f);
@@ -553,7 +551,6 @@ async fn r4_a_project_bounded_session_cannot_write_a_general_fact() {
 /// spelling is sent. On 26bf8ff `store` (new, mapped to `stores` by the heuristic judge in the
 /// write) passes the check and ends beta's `stores` fact.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "R5 (fails on 26bf8ff): supersede with a predicate the judge maps ends another project's fact"]
 async fn r5_supersede_never_ends_a_fact_outside_the_reach_whatever_the_predicate_spelling() {
     for p in [
         "stores",
@@ -595,7 +592,6 @@ async fn r5_supersede_never_ends_a_fact_outside_the_reach_whatever_the_predicate
 /// R6. `/api/v1/health` is on the bounded list and answers the whole store's counts
 /// (memories, chunks, projects): a bounded session watches the other projects grow.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "R6 (fails on 26bf8ff): /api/v1/health gives a bounded session the counts of every project"]
 async fn r6_health_gives_a_bounded_session_no_count_of_other_projects() {
     let f = fx(&[]).await;
     let http = Http::start(&f.svc).await;
@@ -629,7 +625,6 @@ async fn r6_health_gives_a_bounded_session_no_count_of_other_projects() {
 /// R7. A merge chain that passes through a memory outside the reach (alpha → beta → alpha)
 /// lists the beta hop's id in `redirects`.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "R7 (fails on 26bf8ff): get's redirects name a hop outside the reach"]
 async fn r7_a_merge_chain_through_another_project_does_not_name_its_hop() {
     let f = fx(&[]).await;
     let add = |content: &str| {

@@ -268,6 +268,10 @@ pub enum WriteOp {
         /// Created with the fact: the judge saw a similar predicate but was not sure enough to
         /// map it.
         review: Option<NewReview>,
+        /// The facts the writing session may touch, when its reads are bounded (AL-2): checked
+        /// here, in the write, against the predicate the vocabulary resolves to and the facts
+        /// as they are now.
+        reach: Option<kg::FactReach>,
     },
     /// Reverse an event (and its group); a changed target yields a review item instead.
     Undo {
@@ -1269,6 +1273,7 @@ fn assert_fact(
     actor: &Actor,
     alias: Option<(String, String)>,
     review: Option<NewReview>,
+    reach: Option<&kg::FactReach>,
     st: &mut State,
 ) -> Result<WriteOutcome> {
     st.matcher = None; // the entity list may change
@@ -1309,7 +1314,7 @@ fn assert_fact(
     for id in &open {
         befores.push((id.as_str(), snap_relation(conn, id)?));
     }
-    let out = kg::assert_fact(conn, fact, st.hlc.tick())?;
+    let out = kg::assert_fact_within(conn, fact, st.hlc.tick(), reach)?;
     for (id, before) in befores {
         let after = snap_relation(conn, id)?;
         if after != before {
@@ -2294,7 +2299,8 @@ fn apply(
             actor,
             alias,
             review,
-        } => assert_fact(conn, &fact, &actor, alias, review, st)?,
+            reach,
+        } => assert_fact(conn, &fact, &actor, alias, review, reach.as_ref(), st)?,
         WriteOp::Undo { event_id, actor } => undo(conn, &event_id, &actor, st)?,
         WriteOp::ResolveReview {
             id,
@@ -4228,6 +4234,7 @@ mod tests {
             actor: Actor::User,
             alias: None,
             review: None,
+            reach: None,
         })
         .unwrap();
         let seq = store("Hostlink reconnects after sleep");
@@ -4498,6 +4505,7 @@ mod tests {
                 actor: Actor::User,
                 alias: None,
                 review: None,
+                reach: None,
             })
             .unwrap();
         }
@@ -4518,6 +4526,7 @@ mod tests {
             actor: Actor::Agent("codex".into()),
             alias: None,
             review: None,
+            reach: None,
         })
         .unwrap();
         let n: i64 = f.read("SELECT count(*) FROM events", []);
@@ -4533,6 +4542,7 @@ mod tests {
             actor: Actor::Agent("codex".into()),
             alias: None,
             review: None,
+            reach: None,
         });
         assert!(
             matches!(ended, Ok(WriteOutcome::Fact(ref o)) if o.ended == 1),
@@ -5173,6 +5183,7 @@ mod tests {
                 actor: Actor::User,
                 alias: None,
                 review: None,
+                reach: None,
             })
             .unwrap();
         }
@@ -5658,6 +5669,7 @@ mod tests {
                 actor: Actor::User,
                 alias: None,
                 review: None,
+                reach: None,
             })
             .unwrap();
         }

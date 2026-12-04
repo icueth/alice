@@ -381,8 +381,10 @@ async fn ping(
         capabilities,
     }))
 }
-async fn health(State(st): State<AppState>) -> ApiResult<Health> {
-    Ok(Json(st.svc.health().await?))
+async fn health(State(st): State<AppState>, headers: HeaderMap) -> ApiResult<Health> {
+    Ok(Json(
+        st.svc.health_for(&Audience::from_headers(&headers)).await?,
+    ))
 }
 /// What `alice doctor` asks the daemon: the checks only it can make.
 async fn doctor(State(st): State<AppState>) -> ApiResult<crate::doctor::DoctorReport> {

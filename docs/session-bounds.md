@@ -68,13 +68,22 @@ deny`.
 |---|---|
 | `recall` | Only memories, raw chunks, related memories and team results of the projects in reach. Naming another project is refused, the same way whether it exists or not. |
 | `context`, `memory://context`, the SessionStart briefing | The session's project. "Your preferences" (general memory) only with `project+global`; the count of open review items is left out; the team's briefing only with `project+global`. |
-| `get_memory`, `memory://m/<id>` | An id outside the reach (or merged into a memory outside it) is answered as an id nothing has. Links name only memories in reach. |
+| `get_memory`, `memory://m/<id>` | An id outside the reach (or merged into a memory outside it) is answered as an id nothing has. Links name only memories in reach. A merged id is answered with where it leads (`redirects`: the id asked, the memory shown), not with the memories on the way. |
 | `query_facts` | A fact belongs to its source memory's project; a fact with no source is general memory. |
 | `remember` | Naming a project outside the reach is refused. A `supersedes` id outside the reach is left untouched, like an unknown id. An idempotency key that answers with a memory outside the reach is refused without the id. |
-| `update_memory` | An id outside the reach is an unknown id. Moving a memory between projects is refused. |
-| `assert_fact` | May cite only a memory in reach; `supersede` and `end` are refused when they would end a fact the session cannot see. |
+| `update_memory` | An id outside the reach is an unknown id, and so is a `superseded_by` outside it. Moving a memory between projects is refused, whatever the id. |
+| `assert_fact` | The session works among the facts in its reach, as `query_facts` shows them. Its fact cites a memory in reach (`source_memory_id`; an id outside the reach and an id no memory has get the same answer); with `project`, a fact with no source is refused, since it would be general memory. `add` of a fact another project holds records the session's own. `supersede` and `end` close facts in reach and leave every other as it is (they are not counted in `ended`). |
 
 Items outside the reach are removed, not shown as held labels: a bounded session cannot tell that they exist.
+
+The reach of a fact write is applied in the write itself: against the predicate the vocabulary resolves to there
+(whatever spelling was sent, and whatever the judge mapped it to), and against the facts as they are at that moment.
+The vocabulary is not per project: a predicate or an entity a bounded session names is created for everyone, as
+before, and a new predicate may be mapped to an existing one.
+
+`GET /api/v1/health` answers a bounded request with which daemon this is and whether it serves (instance, version,
+models, read-only), and with nothing counted over the store: the numbers of memories, chunks and projects, the
+backlogs, and the capture, backup and settings state are left out (zero or absent).
 
 **Writes.** `none`: `remember`, `update_memory` and `assert_fact` are refused, nothing is queued while the daemon is
 away, and the session is not captured (below). `private`: writes go to the person's own store only.
@@ -156,7 +165,8 @@ sends other sessions' transcripts.
   person would import its transcript (not distilled unless asked).
 * Sessions captured through the tenant script are declared by the script's worker, a moment before their first
   upload; an upload that some other client sends for the same session id before that is captured as undeclared.
-* A fact with no source memory counts as general memory, as in the read guard.
+* A fact with no source memory counts as general memory, as in the read guard: a session with `project+global`
+  reads and writes such facts, one with `project` does neither.
 * Labels without a bound restrict nothing, so such a session can still merge, move, archive or forget memories, undo
   and resolve review items: changes that put no label on anything. A launcher that wants every change of a session
   held to `remember`, `update_memory` and `assert_fact` declares a bound (`ALICE_SHARE=deny` is enough).

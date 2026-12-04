@@ -1027,9 +1027,29 @@ async fn a_bounded_session_writes_only_inside_its_project() {
         .await
         .unwrap_err()
         .to_string();
-    assert!(e.contains("check the id"), "{e}");
+    // (What an id no memory has gets there: `review_al_scope` compares the two.)
+    assert!(e.contains("(superseded_by)"), "{e}");
+    // Nor does the newer id answer for itself when the memory to supersede is one nothing has.
+    const NO_SUCH: [&str; 2] = ["01JZZZZZZZZZZZZZZZZZZZZZZZ", "01JYYYYYYYYYYYYYYYYYYYYYYY"];
+    let mut answers = Vec::new();
+    for by in [f.b1.as_str(), NO_SUCH[1]] {
+        let e = f
+            .svc
+            .update_for(
+                update(serde_json::json!({
+                    "id": NO_SUCH[0], "action": "supersede", "superseded_by": by,
+                })),
+                &aud,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        answers.push(e.replace(by, "<by>"));
+    }
+    assert_eq!(answers[0], answers[1]);
 
-    // assert_fact: a beta memory cannot be cited; a fact it cannot see cannot be ended.
+    // assert_fact: a beta memory cannot be cited, and the session works among the facts it
+    // sees: a fact of beta's is neither ended, nor replaced, nor handed over.
     let assert = |v: serde_json::Value| {
         let (svc, aud) = (f.svc.clone(), aud.clone());
         async move { svc.assert_fact_for(fact(v), &aud).await }
@@ -1041,18 +1061,51 @@ async fn a_bounded_session_writes_only_inside_its_project() {
     .unwrap_err()
     .to_string();
     assert!(e.contains("check the id"), "{e}");
-    for action in ["supersede", "end"] {
-        let e = assert(serde_json::json!({
-            "subject": "zebrafish", "predicate": "stores", "object": BETA_FACT, "action": action,
+    let beta_fact = |f: &Fx| {
+        let svc = f.svc.clone();
+        async move {
+            let q: FactsRequest = serde_json::from_value(
+                serde_json::json!({"entity": "zebrafish", "predicate": "stores", "timeline": true}),
+            )
+            .unwrap();
+            let all = svc.facts(q).await.unwrap().facts;
+            all.into_iter().find(|x| x.object == BETA_FACT).unwrap()
+        }
+    };
+    let theirs = beta_fact(&f).await;
+    // `end` of beta's fact ends nothing; so does a predicate the vocabulary maps in the write.
+    for predicate in ["stores", "store"] {
+        let out = assert(serde_json::json!({
+            "subject": "zebrafish", "predicate": predicate, "object": BETA_FACT, "action": "end",
         }))
         .await
-        .unwrap_err()
-        .to_string();
-        assert!(
-            e.contains("a fact this session cannot see"),
-            "{action}: {e}"
-        );
+        .unwrap();
+        assert_eq!(out.ended, 0, "{predicate}");
     }
+    // `add` of the same fact records the session's own, with another id.
+    let own_fact = assert(serde_json::json!({
+        "subject": "zebrafish", "predicate": "stores", "object": BETA_FACT,
+        "source_memory_id": f.a1,
+    }))
+    .await
+    .unwrap();
+    assert_ne!(own_fact.relation_id.as_deref(), Some(theirs.id.as_str()));
+    // `supersede` replaces the session's own value and leaves beta's.
+    let out = assert(serde_json::json!({
+        "subject": "zebrafish", "predicate": "stores", "object": "an alpha value",
+        "action": "supersede", "source_memory_id": f.a1,
+    }))
+    .await
+    .unwrap();
+    assert_eq!(out.ended, 1, "its own fact, not beta's");
+    // And its own `end` ends its own.
+    let out = assert(serde_json::json!({
+        "subject": "zebrafish", "predicate": "stores", "object": "an alpha value", "action": "end",
+    }))
+    .await
+    .unwrap();
+    assert_eq!(out.ended, 1);
+    assert_eq!(beta_fact(&f).await, theirs, "beta's fact is as it was");
     let q: FactsRequest =
         serde_json::from_value(serde_json::json!({"entity": "zebrafish"})).unwrap();
     let still = f.svc.facts(q).await.unwrap();

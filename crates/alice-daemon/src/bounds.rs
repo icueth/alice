@@ -8,6 +8,8 @@
 //!   refused, the same way whether that project exists or not.
 //! * `get_memory`, `memory://m/<id>`: an id outside the reach is answered as an id nothing has.
 //! * `query_facts`: a fact is its source memory's; one without a source is general memory.
+//!   `assert_fact` works among the same facts, and the writer applies that in the write
+//!   ([`kg::assert_fact_within`]).
 //! * `remember`, `update_memory`, `assert_fact`: nothing with `X-Alice-Write: none`; never the
 //!   team store with `private` or `X-Alice-Share: deny`; and with bounded reads, only inside the
 //!   reach (a memory outside it cannot be superseded, edited or cited).
@@ -240,18 +242,22 @@ impl Service {
             None
         };
         if let Some(r) = &reach {
-            if found.as_ref().is_some_and(|m| !r.allows(&m.slug)) {
-                return Err(not_found(&req.id));
-            }
+            // Refused whatever the id is: the answer says nothing about it.
             if req.update.action == UpdateAction::Move || req.update.project.is_some() {
                 return Err(AliceError::invalid(
                     "a session bounded to its project cannot move a memory between projects; the user can, with `alice update <id> --action move --project <slug>`",
                 ));
             }
-            if let Some(by) = req.update.superseded_by.clone()
+            if found.as_ref().is_some_and(|m| !r.allows(&m.slug)) {
+                return Err(not_found(&req.id));
+            }
+            // A newer memory outside the reach is answered as the write answers an id no memory
+            // has, and only where the write would get to it (the memory itself exists).
+            if found.is_some()
+                && let Some(by) = req.update.superseded_by.clone()
                 && !self.within(r, &by).await?
             {
-                return Err(not_found(&by));
+                return Err(memories::superseded_by_not_found(&by));
             }
         }
         if let (Some(sent), Some(m)) = (&req.update.topics, &found) {
@@ -260,42 +266,24 @@ impl Service {
         Ok(())
     }
 
-    /// `assert_fact` for `aud`. With bounded reads a fact may cite only a memory in reach, and
-    /// `supersede` and `end` may end only facts the session can see.
+    /// `assert_fact` for `aud`. With bounded reads the session works among the facts in its
+    /// reach only, as it reads them ([`kg::assert_fact_within`]): its fact cites a memory in
+    /// reach (or none, when the general memory is in reach), and `supersede` and `end` close
+    /// facts in reach and leave every other as it is. The writer applies this in the write.
     pub async fn assert_fact_for(
         &self,
         mut req: AssertFactRequest,
         aud: &Audience,
     ) -> Result<kg::FactOutcome> {
         aud.bounds.check_write("assert_fact")?;
-        if let Some(reach) = self.reach_for(aud, None).await? {
-            if let Some(src) = req.source_memory_id.clone()
-                && !self.within(&reach, &src).await?
-            {
-                return Err(not_found(&src));
-            }
-            if req.action != kg::FactAction::Add {
-                let mut current = self
-                    .facts(FactsRequest {
-                        entity: req.subject.clone(),
-                        predicate: Some(req.predicate.clone()),
-                        ..Default::default()
-                    })
-                    .await?
-                    .facts;
-                let before = current.len();
-                self.bound_facts(&reach, &mut current).await;
-                if current.len() != before {
-                    return Err(AliceError::invalid(
-                        "assert_fact with action supersede or end would end a fact this session cannot see (its launcher bounded its reads to its project); record the new fact with action add",
-                    ));
-                }
-            }
-        }
+        let reach = self.reach_for(aud, None).await?.map(|r| kg::FactReach {
+            projects: r.ids(),
+            unsourced: r.allows(GLOBAL_SLUG),
+        });
         if let Some(s) = &aud.session {
             req.author.session = Some(s.clone());
         }
-        self.assert_fact(req).await
+        self.assert_fact_within(req, reach).await
     }
 
     /// Takes the facts outside `reach` out: a fact is its source memory's; one that cites no

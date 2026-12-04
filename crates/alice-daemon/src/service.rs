@@ -4718,7 +4718,16 @@ impl Service {
                     out.missing.push(asked);
                     continue;
                 }
-                for (i, hop) in followed.hops.into_iter().enumerate() {
+                // A bounded session is told where the id leads, not through what: a memory on
+                // the way may be out of its reach.
+                let hops = match &reach {
+                    Some(_) => vec![Redirect {
+                        from: asked.clone(),
+                        to: followed.last.id.clone(),
+                    }],
+                    None => followed.hops,
+                };
+                for (i, hop) in hops.into_iter().enumerate() {
                     let hop = if i == 0 {
                         Redirect { from: asked.clone(), to: hop.to }
                     } else {
@@ -4922,8 +4931,25 @@ impl Service {
         .await
     }
 
-    pub async fn assert_fact(&self, mut req: AssertFactRequest) -> Result<FactOutcome> {
+    pub async fn assert_fact(&self, req: AssertFactRequest) -> Result<FactOutcome> {
+        self.assert_fact_within(req, None).await
+    }
+
+    /// [`assert_fact`](Self::assert_fact) for a session whose reads are bounded to `reach`
+    /// (`None`: not bounded): it works among the facts in reach only
+    /// ([`kg::assert_fact_within`]). The writer checks the reach in the write itself; the
+    /// source is checked here too, first, so a fact that is refused asks no judge and reads no
+    /// other project's rules.
+    pub(crate) async fn assert_fact_within(
+        &self,
+        mut req: AssertFactRequest,
+        reach: Option<kg::FactReach>,
+    ) -> Result<FactOutcome> {
         let _busy = self.activity.enter();
+        if let Some(r) = reach.clone() {
+            let fact = req.clone();
+            self.read(move |c| r.check_source(c, &fact)).await?;
+        }
         let actor = Actor::from_author(&req.author);
         // Facts belong to no project; the one a fact cites as its source (if any) sets the rules.
         let r = match req.source_memory_id.clone() {
@@ -4941,6 +4967,7 @@ impl Service {
                 actor,
                 alias: verdict.alias,
                 review: verdict.review,
+                reach,
             })
             .await?
         {
@@ -6385,6 +6412,38 @@ impl Service {
                 .collect()
         })
         .await
+    }
+
+    /// [`health`](Self::health) for `aud`. A bounded session gets which daemon this is and
+    /// whether it serves, and nothing that is counted or reported over the whole store: the
+    /// counts, the backlogs and the capture, backup and settings state follow what happens in
+    /// projects out of its reach.
+    pub async fn health_for(&self, aud: &Audience) -> Result<Health> {
+        let h = self.health().await?;
+        if !aud.bounds.bounded() {
+            return Ok(h);
+        }
+        Ok(Health {
+            memories: 0,
+            chunks: 0,
+            projects: 0,
+            embed_backlog: 0,
+            judge_backlog: 0,
+            judge_warning: None,
+            reembed: None,
+            embedding_error: None,
+            embed_skipped_cloud: 0,
+            maintenance_warning: None,
+            reviews_open: 0,
+            spool_pending: 0,
+            last_backup: None,
+            memory_bytes: None,
+            settings_warnings: Vec::new(),
+            settings_errors: Vec::new(),
+            team_warning: None,
+            capture: None,
+            ..h
+        })
     }
 
     pub async fn health(&self) -> Result<Health> {
