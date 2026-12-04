@@ -110,11 +110,27 @@ with no request of the session's at hand. So the daemon keeps what a session's l
   Labels that cannot be applied are kept as "writes nothing".
 * The briefing is a read: a session that writes nothing still gets it, within its read scope.
 
-The author of a distilled memory stays the agent and **the agent's own session id** (Claude Code's or Codex's), as
-before: the session's best set (its size, its evictions, its one handoff) is read by it. A launcher that wants one id
-on both kinds of memory declares the agent's session id as `ALICE_SESSION` (Alula starts Claude Code with
-`--session-id`). When the declared session differs, it is kept as the row's `label`, and the session's topics are the
-way to find its distilled memories.
+### One session id: a condition on the launcher
+
+The two kinds of memory get their author session (`author_session`) from two places:
+
+| Memory | `author_session` is |
+|---|---|
+| saved by a tool call (`remember`, a fact, an update) | what the launcher declared: `ALICE_SESSION` / `X-Alice-Session` |
+| distilled from the transcript | **the agent's own session id** (Claude Code's or Codex's), whatever was declared |
+
+Distillation does not take the declared name, because the session's best set (its size, its evictions, its one
+handoff) is read by the agent's session id, and a transcript is found by it.
+
+So **a launcher that needs one id on both kinds must set `ALICE_SESSION` to the agent's own session id**: the id it
+starts the agent with (`claude --session-id <id>`) or the one the agent reports. Alula does this. Then every memory
+of the session, saved or distilled, has the same `author_session` and the same topics (test
+`a_session_declared_by_the_agents_own_id_is_one_author_on_saved_and_distilled_memories`).
+
+When the launcher declares another name, nothing is refused and nothing is lost, but the two kinds differ: saved
+memories have the declared name, distilled ones the agent's id. The declared name is kept beside the agent's id
+(`session_bounds.label`, empty when the two are the same), and the session's topics, which both kinds carry, are then
+the way to find all of them.
 
 **The tenant script** (`alice-capture.sh`, for machines that capture into a server tenant): its worker declares the
 hook's session (`/capture/declare`) before it sends that session's transcript, does not send a session that writes

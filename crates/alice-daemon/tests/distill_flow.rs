@@ -4504,6 +4504,99 @@ async fn a_labelled_sessions_distilled_memories_carry_its_topics() {
     d.shutdown();
 }
 
+/// One id on both kinds of memory (docs/session-bounds.md, "One session id"): the launcher
+/// declares the agent's own session id as the session, as Alula does (it starts the agent with
+/// the id it declares). A memory the session saves by a tool call and the memories distilled
+/// from its transcript then have the same author session and the same topics.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_declared_by_the_agents_own_id_is_one_author_on_saved_and_distilled_memories() {
+    const SID: &str = "8f14e45f-ceea-467a-9575-6b6f2b8e3c21";
+    const TOPICS: &str = "alula:bot:coder, alula:pane:7";
+    let d = Daemon::start(Opts::jev(), DistillScript::new(ANSWERS));
+    // Saved by a tool call: the session and its topics come from the request's headers.
+    let aud = headers_audience(&[
+        ("x-alice-session", SID),
+        ("x-alice-topics", TOPICS),
+        ("x-alice-read-scope", "project+global"),
+        ("x-alice-write", "private"),
+        ("x-alice-share", "deny"),
+    ]);
+    let saved = d
+        .svc
+        .remember_for(
+            RememberRequest {
+                content: "The staging database is restored from the weekly dump every Monday at six."
+                    .into(),
+                title: Some("Staging database: restored every Monday".into()),
+                kind: Some(alice_core::model::Kind::Fact),
+                cwd: Some(d.repo("shop").to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            &aud,
+        )
+        .await
+        .unwrap()
+        .id
+        .expect("a new memory");
+    // Distilled: the transcript is the agent's, under the same id.
+    let t = decision_and_bugfix("own");
+    let path = d.write_transcript(SID, &t);
+    let said = declared(&[
+        ("session", SID),
+        ("topics", TOPICS),
+        ("read_scope", "project+global"),
+        ("write", "private"),
+        ("share", "deny"),
+    ]);
+    assert!(
+        d.notify_declared("shop", SID, &path, "session-end", Some(said))
+            .await
+    );
+    until("the session is distilled", || {
+        d.has_state(&uri(SID)) && d.state(&uri(SID)).state == "done"
+    })
+    .await;
+    let mut by_session: Vec<(String, String, Option<String>)> = {
+        let c = d.db();
+        let mut st = c
+            .prepare(
+                "SELECT id, origin, author_agent FROM memories
+                 WHERE author_session = ?1 AND status != 'trashed' ORDER BY seq",
+            )
+            .unwrap();
+        st.query_map([SID], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(by_session.len(), 3, "one saved, two distilled: {by_session:?}");
+    for (id, _, _) in &by_session {
+        assert_eq!(d.topics(id), ["alula-bot-coder", "alula-pane-7"], "{id}");
+    }
+    by_session.retain(|(_, origin, _)| origin == "distill");
+    assert_eq!(by_session.len(), 2, "{by_session:?}");
+    assert!(by_session
+        .iter()
+        .all(|(id, _, agent)| *id != saved && agent.as_deref() == Some("claude-code")));
+    let distilled = d.distilled();
+    assert_eq!(distilled.len(), 2);
+    assert!(
+        distilled.iter().all(|m| m.session.as_deref() == Some(SID)),
+        "{distilled:?}"
+    );
+    // The kept declaration is under the same id, so no other name is kept beside it.
+    let (rows, label): (i64, Option<String>) = d
+        .db()
+        .query_row(
+            "SELECT count(*), max(label) FROM session_bounds WHERE agent = 'claude-code' AND session_id = ?1",
+            [SID],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((rows, label), (1, None));
+    d.shutdown();
+}
+
 /// A session whose launcher declared that it writes nothing is not captured and not distilled,
 /// by whatever way its transcript comes, then and later: the hook's notice, a notice that
 /// declares nothing (the session resumed outside its launcher), an upload, a backfill. An
