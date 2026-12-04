@@ -951,17 +951,20 @@ impl Service {
         let topic = normalize_topic(&room);
         let r = self
             // The session's labels go on the memory (AL-2).
-            .remember_for(RememberRequest {
-                content,
-                kind: Some(kind_for_room(&room)),
-                project: target.project.clone(),
-                topics: topic.iter().cloned().collect(),
-                cwd: call.cwd.clone(),
-                client_project: None,
-                project_hint: call.project_hint.clone(),
-                author: self.author(call, added_by),
-                ..Default::default()
-            }, aud)
+            .remember_for(
+                RememberRequest {
+                    content,
+                    kind: Some(kind_for_room(&room)),
+                    project: target.project.clone(),
+                    topics: topic.iter().cloned().collect(),
+                    cwd: call.cwd.clone(),
+                    client_project: None,
+                    project_hint: call.project_hint.clone(),
+                    author: self.author(call, added_by),
+                    ..Default::default()
+                },
+                aud,
+            )
             .await
             .map_err(write_error)?;
         let mut notes: Vec<String> = Vec::new();
@@ -1078,23 +1081,20 @@ impl Service {
             return Ok(json!({ "success": true, "drawer_id": drawer_id, "noop": true }));
         }
         let mut req = UpdateRequest {
-                id,
-                update: MemoryUpdate {
-                    action: UpdateAction::Edit,
-                    body: content,
-                    topics,
-                    ..Default::default()
-                },
-                author: self.author(call, None),
-            };
+            id,
+            update: MemoryUpdate {
+                action: UpdateAction::Edit,
+                body: content,
+                topics,
+                ..Default::default()
+            },
+            author: self.author(call, None),
+        };
         // A session's labels stay on the memory, and its bounds apply (AL-2).
         self.bound_update(&mut req, g.aud)
             .await
             .map_err(write_error)?;
-        let done = self
-            .update(req)
-            .await
-            .map_err(write_error)?;
+        let done = self.update(req).await.map_err(write_error)?;
         let m = done.memory;
         // As `update_for` does: the updated memory is read in general, and a bare label
         // (titles hidden, or `always`) shows none of its topics.
@@ -1132,21 +1132,18 @@ impl Service {
         let merged = self.merged_note(&drawer_id, &current);
         let id = current.id;
         let mut req = UpdateRequest {
-                id: id.clone(),
-                update: MemoryUpdate {
-                    action: UpdateAction::Forget,
-                    ..Default::default()
-                },
-                author: self.author(call, None),
-            };
+            id: id.clone(),
+            update: MemoryUpdate {
+                action: UpdateAction::Forget,
+                ..Default::default()
+            },
+            author: self.author(call, None),
+        };
         // A session's labels stay on the memory, and its bounds apply (AL-2).
         self.bound_update(&mut req, aud)
             .await
             .map_err(write_error)?;
-        let done = self
-            .update(req)
-            .await
-            .map_err(write_error)?;
+        let done = self.update(req).await.map_err(write_error)?;
         let mut out = json!({
             "success": true,
             "drawer_id": drawer_id,
@@ -1199,22 +1196,25 @@ impl Service {
         );
         let r = self
             // The session's labels go on the memory (AL-2).
-            .remember_for(RememberRequest {
-                content: entry,
-                kind: Some(Kind::Diary),
-                title: Some(title),
-                project: target.project.clone(),
-                topics: topic.iter().filter_map(|t| normalize_topic(t)).collect(),
-                importance: Some(2),
-                cwd: call.cwd.clone(),
-                client_project: None,
-                project_hint: call.project_hint.clone(),
-                author: Author {
-                    agent: Some(agent.clone()),
+            .remember_for(
+                RememberRequest {
+                    content: entry,
+                    kind: Some(Kind::Diary),
+                    title: Some(title),
+                    project: target.project.clone(),
+                    topics: topic.iter().filter_map(|t| normalize_topic(t)).collect(),
+                    importance: Some(2),
+                    cwd: call.cwd.clone(),
+                    client_project: None,
+                    project_hint: call.project_hint.clone(),
+                    author: Author {
+                        agent: Some(agent.clone()),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
-                ..Default::default()
-            }, aud)
+                aud,
+            )
             .await
             .map_err(write_error)?;
         let mut notes: Vec<String> = Vec::new();
@@ -1456,16 +1456,19 @@ impl Service {
         };
         let author = self.author(call, None);
         let added = self
-            .assert_fact_for(AssertFact {
-                subject: subject.clone(),
-                predicate: predicate.clone(),
-                object: object.clone(),
-                valid_from,
-                action: FactAction::Add,
-                source_memory_id,
-                author: author.clone(),
-                ..Default::default()
-            }, aud)
+            .assert_fact_for(
+                AssertFact {
+                    subject: subject.clone(),
+                    predicate: predicate.clone(),
+                    object: object.clone(),
+                    valid_from,
+                    action: FactAction::Add,
+                    source_memory_id,
+                    author: author.clone(),
+                    ..Default::default()
+                },
+                aud,
+            )
             .await
             .map_err(write_error)?;
         let fact = self.fact_text(&subject, &added.predicate, &object);
@@ -1479,15 +1482,18 @@ impl Service {
         }
         if let Some(until) = valid_to {
             let ended = self
-                .assert_fact_for(AssertFact {
-                    subject,
-                    predicate,
-                    object,
-                    valid_from: Some(until),
-                    action: FactAction::End,
-                    author,
-                    ..Default::default()
-                }, aud)
+                .assert_fact_for(
+                    AssertFact {
+                        subject,
+                        predicate,
+                        object,
+                        valid_from: Some(until),
+                        action: FactAction::End,
+                        author,
+                        ..Default::default()
+                    },
+                    aud,
+                )
                 .await;
             let problem = match ended {
                 Ok(e) if e.ended > 0 => None,
@@ -1528,15 +1534,18 @@ impl Service {
             .clone()
             .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
         let r = self
-            .assert_fact_for(AssertFact {
-                subject: subject.clone(),
-                predicate: predicate.clone(),
-                object: object.clone(),
-                valid_from: ended,
-                action: FactAction::End,
-                author: self.author(call, None),
-                ..Default::default()
-            }, aud)
+            .assert_fact_for(
+                AssertFact {
+                    subject: subject.clone(),
+                    predicate: predicate.clone(),
+                    object: object.clone(),
+                    valid_from: ended,
+                    action: FactAction::End,
+                    author: self.author(call, None),
+                    ..Default::default()
+                },
+                aud,
+            )
             .await
             .map_err(write_error)?;
         let mut out = json!({
@@ -1595,15 +1604,18 @@ impl Service {
             ))
         };
         let r = self
-            .assert_fact_for(AssertFact {
-                subject: subject.clone(),
-                predicate: predicate.clone(),
-                object: new_object.clone(),
-                valid_from: at,
-                action: FactAction::Supersede,
-                author: self.author(call, None),
-                ..Default::default()
-            }, g.aud)
+            .assert_fact_for(
+                AssertFact {
+                    subject: subject.clone(),
+                    predicate: predicate.clone(),
+                    object: new_object.clone(),
+                    valid_from: at,
+                    action: FactAction::Supersede,
+                    author: self.author(call, None),
+                    ..Default::default()
+                },
+                g.aud,
+            )
             .await
             .map_err(write_error)?;
         let mut out = json!({

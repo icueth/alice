@@ -1569,9 +1569,17 @@ mod tests {
         let global = projects::upsert_project(&f.c, &crate::project::ProjectRef::global()).unwrap();
         let (app, _) = f.add(&f.app, Kind::Decision, "zebra rollout decided for the app");
         let (other, _) = f.add(&f.other, Kind::Decision, "zebra rollout decided elsewhere");
-        let (general, _) = f.add(&global, Kind::Preference, "zebra rollout notes are kept short");
+        let (general, _) = f.add(
+            &global,
+            Kind::Preference,
+            "zebra rollout notes are kept short",
+        );
         f.chunk(&f.app, "s-app", "zebra rollout chatter in the app session");
-        f.chunk(&f.other, "s-other", "zebra rollout chatter in the other session");
+        f.chunk(
+            &f.other,
+            "s-other",
+            "zebra rollout chatter in the other session",
+        );
         let ids = |scope: Option<Vec<String>>, filter: Option<String>| {
             let out = f.search(&SearchParams {
                 project_scope_ids: scope,
@@ -1591,14 +1599,20 @@ mod tests {
         assert!(all.contains(&app) && all.contains(&other) && all.contains(&general));
         assert_eq!(all_projects, ["app", "global", "other"]);
         let (only_app, p) = ids(Some(vec![f.app.id.clone()]), None);
-        assert!(only_app.contains(&app) && !only_app.contains(&other) && !only_app.contains(&general));
+        assert!(
+            only_app.contains(&app) && !only_app.contains(&other) && !only_app.contains(&general)
+        );
         assert_eq!(p, ["app"], "memories and raw chunks alike");
         let (with_global, p) = ids(Some(vec![f.app.id.clone(), GLOBAL_ID.to_string()]), None);
         assert!(with_global.contains(&app) && with_global.contains(&general));
         assert_eq!(p, ["app", "global"]);
         assert_eq!(ids(Some(Vec::new()), None).0, Vec::<String>::new());
         // A named project outside the bound: nothing. Inside it: that project only.
-        assert!(ids(Some(vec![f.app.id.clone()]), Some(f.other.id.clone())).0.is_empty());
+        assert!(
+            ids(Some(vec![f.app.id.clone()]), Some(f.other.id.clone()))
+                .0
+                .is_empty()
+        );
         let (named, p) = ids(
             Some(vec![f.app.id.clone(), GLOBAL_ID.to_string()]),
             Some(GLOBAL_ID.to_string()),

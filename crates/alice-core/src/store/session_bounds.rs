@@ -97,7 +97,11 @@ mod tests {
         };
         put(&c, "claude-code", "s1", &first).unwrap();
         assert_eq!(get(&c, "claude-code", "s1").unwrap(), Some(first.clone()));
-        assert_eq!(get(&c, "codex", "s1").unwrap(), None, "another agent's session");
+        assert_eq!(
+            get(&c, "codex", "s1").unwrap(),
+            None,
+            "another agent's session"
+        );
         assert_eq!(get(&c, "claude-code", "s2").unwrap(), None);
         let second = SessionBounds {
             write_scope: "none".into(),

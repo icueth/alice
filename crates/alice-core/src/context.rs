@@ -506,9 +506,11 @@ mod tests {
         review_items(&c, "r", 2);
         let now = chrono::Utc::now();
         let whole = build_gated(&c, &app, 1_200, now, &hold_none).unwrap().0;
-        assert!(whole.contains("Reply in Thai") && whole.contains("## Review"), "{whole}");
-        let (same, _) =
-            build_bounded(&c, &app, 1_200, now, &hold_none, Parts::default()).unwrap();
+        assert!(
+            whole.contains("Reply in Thai") && whole.contains("## Review"),
+            "{whole}"
+        );
+        let (same, _) = build_bounded(&c, &app, 1_200, now, &hold_none, Parts::default()).unwrap();
         assert_eq!(same, whole, "the default parts are the briefing of before");
         let none = Parts {
             preferences: false,
@@ -516,14 +518,20 @@ mod tests {
         };
         let (text, items) = build_bounded(&c, &app, 1_200, now, &hold_none, none).unwrap();
         assert!(text.contains("Rust single binary"), "{text}");
-        assert!(!text.contains("Reply in Thai") && !text.contains("Review"), "{text}");
+        assert!(
+            !text.contains("Reply in Thai") && !text.contains("Review"),
+            "{text}"
+        );
         assert!(items.iter().all(|i| i.project == "app"), "{items:?}");
         let prefs = Parts {
             preferences: true,
             reviews: false,
         };
         let (text, _) = build_bounded(&c, &app, 1_200, now, &hold_none, prefs).unwrap();
-        assert!(text.contains("Reply in Thai") && !text.contains("## Review"), "{text}");
+        assert!(
+            text.contains("Reply in Thai") && !text.contains("## Review"),
+            "{text}"
+        );
     }
 
     #[test]

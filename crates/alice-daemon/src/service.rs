@@ -6829,7 +6829,11 @@ impl Service {
             .await?;
         let row = crate::gate::Bounds::from_stored(had.as_ref())
             .tightened(bounds)
-            .to_stored(had.as_ref().and_then(|h| h.label.clone()).or_else(|| label.clone()));
+            .to_stored(
+                had.as_ref()
+                    .and_then(|h| h.label.clone())
+                    .or_else(|| label.clone()),
+            );
         // Every hook event of a session declares the same again.
         if had.as_ref() == Some(&row) {
             return Ok(());
@@ -6873,7 +6877,11 @@ impl Service {
 
     /// What is kept as declared for the session `session` of `agent`; nothing kept is
     /// [`crate::gate::Bounds::default`].
-    pub async fn session_declared(&self, agent: &str, session: &str) -> Result<crate::gate::Bounds> {
+    pub async fn session_declared(
+        &self,
+        agent: &str,
+        session: &str,
+    ) -> Result<crate::gate::Bounds> {
         let (a, s) = (agent.to_string(), session.to_string());
         self.read(move |c| {
             Ok(crate::gate::Bounds::from_stored(

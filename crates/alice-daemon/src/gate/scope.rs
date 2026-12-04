@@ -200,7 +200,10 @@ pub struct Bounds {
 }
 
 /// The strictest of the values a bound was declared with; `None` when it was not declared.
-fn strictest<T: Ord>(values: impl Iterator<Item = Option<String>>, parse: fn(&str) -> T) -> Option<T>
+fn strictest<T: Ord>(
+    values: impl Iterator<Item = Option<String>>,
+    parse: fn(&str) -> T,
+) -> Option<T>
 where
     T: Copy,
 {
@@ -620,7 +623,10 @@ mod tests {
         }
         // Bytes that are not text are unknown too.
         let mut h = HeaderMap::new();
-        h.insert(READ_SCOPE_HEADER, HeaderValue::from_bytes(b"\xffall").unwrap());
+        h.insert(
+            READ_SCOPE_HEADER,
+            HeaderValue::from_bytes(b"\xffall").unwrap(),
+        );
         assert_eq!(Bounds::from_headers(&h).read, ReadScope::Project);
     }
 
@@ -647,7 +653,10 @@ mod tests {
             (ReadScope::ProjectGlobal, WriteScope::Nothing, Share::Deny)
         );
         // An empty repeat does not loosen either.
-        let b = Bounds::from_headers(&headers(&[(READ_SCOPE_HEADER, "all"), (READ_SCOPE_HEADER, "")]));
+        let b = Bounds::from_headers(&headers(&[
+            (READ_SCOPE_HEADER, "all"),
+            (READ_SCOPE_HEADER, ""),
+        ]));
         assert_eq!(b.read, ReadScope::Project);
     }
 
@@ -793,11 +802,17 @@ mod tests {
         assert!(r.allows("app") && !r.allows("global") && !r.allows("other") && !r.allows(""));
         assert!(r.allows_named(" App ") && !r.allows_named("other") && !r.allows_named(""));
         assert_eq!(r.ids(), ["P1"]);
-        let g = Reach { global: true, ..r.clone() };
+        let g = Reach {
+            global: true,
+            ..r.clone()
+        };
         assert!(g.allows("global") && g.allows_named("Global") && !g.allows("other"));
         assert_eq!(g.ids(), ["P1", alice_core::store::projects::GLOBAL_ID]);
         // A project the store never saw: nothing of its own, global only when declared.
-        let unstored = Reach { home_id: None, ..r.clone() };
+        let unstored = Reach {
+            home_id: None,
+            ..r.clone()
+        };
         assert!(unstored.ids().is_empty());
         // A session that works in no project works in `global`.
         let home_global = Reach {
@@ -808,7 +823,10 @@ mod tests {
         assert!(home_global.allows("global") && !home_global.allows("app"));
         assert_eq!(home_global.ids(), [alice_core::store::projects::GLOBAL_ID]);
         let e = g.refusal("recall").to_string();
-        assert!(e.contains("\"app\"") && e.contains("global") && !e.contains("other"), "{e}");
+        assert!(
+            e.contains("\"app\"") && e.contains("global") && !e.contains("other"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -817,7 +835,11 @@ mod tests {
         assert_eq!(Bounds::from_stored(None), Bounds::default());
         let none = Bounds::default().to_stored(None);
         assert_eq!(
-            (none.read_scope.as_str(), none.write_scope.as_str(), none.share.as_str()),
+            (
+                none.read_scope.as_str(),
+                none.write_scope.as_str(),
+                none.share.as_str()
+            ),
             ("all", "any", "allow")
         );
         assert_eq!(Bounds::from_stored(Some(&none)), Bounds::default());
@@ -868,7 +890,11 @@ mod tests {
             );
             assert_eq!(both.topics.len(), 3, "{:?}", both.topics);
         }
-        assert_eq!(b.tightened(&Bounds::default()), b, "nothing declared loosens nothing");
+        assert_eq!(
+            b.tightened(&Bounds::default()),
+            b,
+            "nothing declared loosens nothing"
+        );
         assert_eq!(
             b.tightened(&later).topics,
             ["alula:bot:coder", "alula:pane:7", "alula:pane:9"]
@@ -910,9 +936,18 @@ mod tests {
         let labelled = Bounds::from_vars(|k| (k == TOPICS_ENV).then(|| "a:b".to_string()));
         assert!(refuse_bounded(&labelled, "stats").is_ok());
         for b in [
-            Bounds { read: ReadScope::ProjectGlobal, ..Bounds::default() },
-            Bounds { write: WriteScope::Private, ..Bounds::default() },
-            Bounds { share: Share::Deny, ..Bounds::default() },
+            Bounds {
+                read: ReadScope::ProjectGlobal,
+                ..Bounds::default()
+            },
+            Bounds {
+                write: WriteScope::Private,
+                ..Bounds::default()
+            },
+            Bounds {
+                share: Share::Deny,
+                ..Bounds::default()
+            },
         ] {
             let e = refuse_bounded(&b, "stats").unwrap_err().to_string();
             assert!(e.starts_with("stats is not available"), "{e}");

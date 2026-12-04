@@ -4468,14 +4468,21 @@ async fn a_labelled_sessions_distilled_memories_carry_its_topics() {
     };
     assert_eq!(of("lb1").len(), 2, "{mems:?}");
     for m in of("lb1") {
-        assert_eq!(d.topics(&m.id), ["alula-bot-coder", "alula-pane-7"], "{m:?}");
+        assert_eq!(
+            d.topics(&m.id),
+            ["alula-bot-coder", "alula-pane-7"],
+            "{m:?}"
+        );
         assert_eq!(m.agent.as_deref(), Some("claude-code"));
         assert_eq!(m.project, "shop");
     }
     assert_eq!(of("lb2").len(), 1, "{mems:?}");
     assert_eq!(d.topics(&of("lb2")[0].id), ["alula-bot-reviewer"]);
     assert_eq!(of("lb3").len(), 1, "{mems:?}");
-    assert!(d.topics(&of("lb3")[0].id).is_empty(), "nothing declared: as before");
+    assert!(
+        d.topics(&of("lb3")[0].id).is_empty(),
+        "nothing declared: as before"
+    );
     // What is kept, and the session the launcher named.
     let kept = d.svc.session_declared("claude-code", "lb1").await.unwrap();
     assert_eq!(kept.topics, ["alula:bot:coder", "alula:pane:7"]);
@@ -4525,8 +4532,9 @@ async fn a_session_declared_by_the_agents_own_id_is_one_author_on_saved_and_dist
         .svc
         .remember_for(
             RememberRequest {
-                content: "The staging database is restored from the weekly dump every Monday at six."
-                    .into(),
+                content:
+                    "The staging database is restored from the weekly dump every Monday at six."
+                        .into(),
                 title: Some("Staging database: restored every Monday".into()),
                 kind: Some(alice_core::model::Kind::Fact),
                 cwd: Some(d.repo("shop").to_string_lossy().into_owned()),
@@ -4569,15 +4577,21 @@ async fn a_session_declared_by_the_agents_own_id_is_one_author_on_saved_and_dist
             .map(Result::unwrap)
             .collect()
     };
-    assert_eq!(by_session.len(), 3, "one saved, two distilled: {by_session:?}");
+    assert_eq!(
+        by_session.len(),
+        3,
+        "one saved, two distilled: {by_session:?}"
+    );
     for (id, _, _) in &by_session {
         assert_eq!(d.topics(id), ["alula-bot-coder", "alula-pane-7"], "{id}");
     }
     by_session.retain(|(_, origin, _)| origin == "distill");
     assert_eq!(by_session.len(), 2, "{by_session:?}");
-    assert!(by_session
-        .iter()
-        .all(|(id, _, agent)| *id != saved && agent.as_deref() == Some("claude-code")));
+    assert!(
+        by_session
+            .iter()
+            .all(|(id, _, agent)| *id != saved && agent.as_deref() == Some("claude-code"))
+    );
     let distilled = d.distilled();
     assert_eq!(distilled.len(), 2);
     assert!(
@@ -4640,7 +4654,11 @@ async fn a_session_that_writes_nothing_is_not_captured_or_distilled() {
     }
     settle().await;
     assert_eq!(d.chunk_count(), 0, "nothing was captured");
-    assert_eq!(d.script.distill_calls(), 0, "nothing was sent to be distilled");
+    assert_eq!(
+        d.script.distill_calls(),
+        0,
+        "nothing was sent to be distilled"
+    );
     assert!(d.distilled().is_empty());
     d.shutdown();
 }

@@ -4409,7 +4409,11 @@ fn json_in(e: &Env, args: &[&str], vars: &[(&str, &str)]) -> serde_json::Value {
     let mut all = vec!["--json"];
     all.extend_from_slice(args);
     let o = run_in(e, &all, vars);
-    assert!(o.status.success(), "alice {args:?} {vars:?}: {}", stderr(&o));
+    assert!(
+        o.status.success(),
+        "alice {args:?} {vars:?}: {}",
+        stderr(&o)
+    );
     serde_json::from_slice(&o.stdout).unwrap()
 }
 
@@ -4435,7 +4439,10 @@ fn db_rows(e: &Env, sql: &str) -> Vec<String> {
 #[test]
 fn the_cli_in_a_bounded_session_is_bounded_as_the_session_is() {
     let e = Env::new();
-    let mine = e.json(&["remember", "The numbat ledger of work is kept in ledger.toml"])["id"]
+    let mine = e.json(&[
+        "remember",
+        "The numbat ledger of work is kept in ledger.toml",
+    ])["id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -4479,23 +4486,38 @@ fn the_cli_in_a_bounded_session_is_bounded_as_the_session_is() {
         p
     };
     let recall = ["recall", "numbat", "--limit", "20"];
-    assert_eq!(projects(&e.json(&recall)), ["global", "other", "work"], "nothing declared");
+    assert_eq!(
+        projects(&e.json(&recall)),
+        ["global", "other", "work"],
+        "nothing declared"
+    );
     let project = [("ALICE_READ_SCOPE", "project")];
     assert_eq!(projects(&json_in(&e, &recall, &project)), ["work"]);
     assert_eq!(
-        projects(&json_in(&e, &recall, &[("ALICE_READ_SCOPE", "project+global")])),
+        projects(&json_in(
+            &e,
+            &recall,
+            &[("ALICE_READ_SCOPE", "project+global")]
+        )),
         ["global", "work"]
     );
     // An empty or unknown value is the strictest, not the loosest.
     for v in ["", "everything"] {
-        assert_eq!(projects(&json_in(&e, &recall, &[("ALICE_READ_SCOPE", v)])), ["work"], "{v:?}");
+        assert_eq!(
+            projects(&json_in(&e, &recall, &[("ALICE_READ_SCOPE", v)])),
+            ["work"],
+            "{v:?}"
+        );
     }
     // Another project cannot be named, the same way whether it exists or not.
     for name in ["other", "no-such-project"] {
         let o = run_in(&e, &["recall", "numbat", "--project", name], &project);
         assert!(!o.status.success(), "{name}");
         let err = stderr(&o);
-        assert!(err.contains("names a project outside") && !err.contains("brass key"), "{err}");
+        assert!(
+            err.contains("names a project outside") && !err.contains("brass key"),
+            "{err}"
+        );
     }
     // An id out of reach is an id nothing has.
     let got = json_in(&e, &["get", &mine, &other, &general], &project);
@@ -4508,7 +4530,12 @@ fn the_cli_in_a_bounded_session_is_bounded_as_the_session_is() {
     assert_eq!(ids, [mine.as_str()], "{got}");
     assert!(!got.to_string().contains("brass key"), "{got}");
     // The commands that span every project are refused.
-    for args in [&["stats"][..], &["projects", "list"], &["history"], &["review", "list"]] {
+    for args in [
+        &["stats"][..],
+        &["projects", "list"],
+        &["history"],
+        &["review", "list"],
+    ] {
         let o = run_in(&e, args, &project);
         let err = stderr(&o);
         assert!(
@@ -4521,7 +4548,11 @@ fn the_cli_in_a_bounded_session_is_bounded_as_the_session_is() {
     let count = || db_rows(&e, "SELECT id FROM memories").len();
     let before = count();
     for v in ["none", "", "anything"] {
-        let o = run_in(&e, &["remember", "numbat not to be saved"], &[("ALICE_WRITE", v)]);
+        let o = run_in(
+            &e,
+            &["remember", "numbat not to be saved"],
+            &[("ALICE_WRITE", v)],
+        );
         assert!(
             !o.status.success() && stderr(&o).contains("may not write to Alice"),
             "{v:?}: {}",
@@ -4539,7 +4570,14 @@ fn the_cli_in_a_bounded_session_is_bounded_as_the_session_is() {
     ];
     let id = json_in(
         &e,
-        &["remember", "--topic", "alula:bot:reviewer", "--topic", "ledger", "The numbat ledger is balanced on Fridays"],
+        &[
+            "remember",
+            "--topic",
+            "alula:bot:reviewer",
+            "--topic",
+            "ledger",
+            "The numbat ledger is balanced on Fridays",
+        ],
         &labelled,
     )["id"]
         .as_str()
@@ -4547,7 +4585,11 @@ fn the_cli_in_a_bounded_session_is_bounded_as_the_session_is() {
         .to_string();
     let got = e.json(&["get", &id]);
     let m = &got["memories"][0];
-    let m = if m["memory"].is_object() { &m["memory"] } else { m };
+    let m = if m["memory"].is_object() {
+        &m["memory"]
+    } else {
+        m
+    };
     assert_eq!(
         m["topics"],
         serde_json::json!(["alula-bot-coder", "alula-pane-7", "ledger"]),
@@ -4557,15 +4599,30 @@ fn the_cli_in_a_bounded_session_is_bounded_as_the_session_is() {
     e.ok(&["daemon", "stop"]);
     let away = [("ALICE_WRITE", "none"), ("ALICE_NO_AUTOSTART", "1")];
     let o = run_in(&e, &["remember", "numbat not to be queued"], &away);
-    assert!(!o.status.success() && stderr(&o).contains("may not write to Alice"), "{}", stderr(&o));
+    assert!(
+        !o.status.success() && stderr(&o).contains("may not write to Alice"),
+        "{}",
+        stderr(&o)
+    );
     assert_eq!(spooled(&e), 0);
     // A labelled write that is queued carries its labels into the queue.
     let mut queued = labelled.to_vec();
     queued.push(("ALICE_NO_AUTOSTART", "1"));
-    let o = run_in(&e, &["remember", "The numbat ledger is queued while the daemon is away"], &queued);
+    let o = run_in(
+        &e,
+        &[
+            "remember",
+            "The numbat ledger is queued while the daemon is away",
+        ],
+        &queued,
+    );
     assert!(o.status.success(), "{}", stderr(&o));
     let entry = the_spooled_entry(&e);
-    assert_eq!(entry["topics"], serde_json::json!(["alula-bot-coder", "alula-pane-7"]), "{entry}");
+    assert_eq!(
+        entry["topics"],
+        serde_json::json!(["alula-bot-coder", "alula-pane-7"]),
+        "{entry}"
+    );
     assert_eq!(entry["author"]["session"], "pane-7", "{entry}");
 }
 
@@ -4586,10 +4643,17 @@ fn hook_of_a_session_that_writes_nothing_captures_nothing() {
     };
     stop("s-off-1", "numbatlantern", &[("ALICE_WRITE", "none")]);
     stop("s-off-2", "numbatlantern", &[("ALICE_WRITE", "")]);
-    stop("s-off-3", "numbatlantern", &[("ALICE_WRITE", "private"), ("ALICE_TOPICS", "not a name")]);
+    stop(
+        "s-off-3",
+        "numbatlantern",
+        &[("ALICE_WRITE", "private"), ("ALICE_TOPICS", "not a name")],
+    );
     assert_eq!(spooled(&e), 0, "hook.log: {:?}", hook_log(&e));
     assert_eq!(
-        db_rows(&e, "SELECT session_id FROM session_bounds WHERE write_scope = 'none' ORDER BY 1"),
+        db_rows(
+            &e,
+            "SELECT session_id FROM session_bounds WHERE write_scope = 'none' ORDER BY 1"
+        ),
         ["s-off-1", "s-off-2", "s-off-3"],
         "the daemon keeps what was declared; hook.log: {:?}",
         hook_log(&e)
@@ -4602,9 +4666,16 @@ fn hook_of_a_session_that_writes_nothing_captures_nothing() {
         || !raw_hits(&e, "wombatlantern").is_empty(),
         "the undeclared session in the raw tier",
     );
-    assert!(raw_hits(&e, "numbatlantern").is_empty(), "{:?}", raw_hits(&e, "numbatlantern"));
+    assert!(
+        raw_hits(&e, "numbatlantern").is_empty(),
+        "{:?}",
+        raw_hits(&e, "numbatlantern")
+    );
     assert_eq!(
-        db_rows(&e, "SELECT uri FROM sources WHERE uri LIKE 'claude-code:session:s-o%'"),
+        db_rows(
+            &e,
+            "SELECT uri FROM sources WHERE uri LIKE 'claude-code:session:s-o%'"
+        ),
         ["claude-code:session:s-on-1"]
     );
     // With the daemon away nothing is spooled for it (a spooled notice is captured later).
@@ -4665,9 +4736,20 @@ fn hook_of_a_labelled_session_declares_it_and_its_briefing_is_bounded() {
         [r#"pane-7 ["alula:bot:coder","alula:pane:7"] project+global private deny"#]
     );
     // The briefing: a session bounded to its project gets none of the general memory.
-    e.ok(&["remember", "--importance", "5", "The bilby deploy of work runs on Mondays"]);
     e.ok(&[
-        "remember", "--project", "global", "--kind", "preference", "--importance", "5",
+        "remember",
+        "--importance",
+        "5",
+        "The bilby deploy of work runs on Mondays",
+    ]);
+    e.ok(&[
+        "remember",
+        "--project",
+        "global",
+        "--kind",
+        "preference",
+        "--importance",
+        "5",
         "Bilby replies are always written in British English",
     ]);
     let start = hook_input(
@@ -4678,7 +4760,12 @@ fn hook_of_a_labelled_session_declares_it_and_its_briefing_is_bounded() {
         serde_json::json!({ "source": "startup" }),
     );
     let briefing = |vars: &[(&str, &str)]| -> String {
-        let o = hook(&e, &["session-start", "--agent", "claude-code"], &start, vars);
+        let o = hook(
+            &e,
+            &["session-start", "--agent", "claude-code"],
+            &start,
+            vars,
+        );
         assert!(o.status.success(), "{}", stderr(&o));
         let v: serde_json::Value = serde_json::from_slice(&o.stdout)
             .unwrap_or_else(|err| panic!("not JSON ({err}); hook.log: {:?}", hook_log(&e)));
@@ -4688,12 +4775,24 @@ fn hook_of_a_labelled_session_declares_it_and_its_briefing_is_bounded() {
             .to_string()
     };
     let whole = briefing(&[]);
-    assert!(whole.contains("runs on Mondays") && whole.contains("British English"), "{whole}");
+    assert!(
+        whole.contains("runs on Mondays") && whole.contains("British English"),
+        "{whole}"
+    );
     let bounded = briefing(&[("ALICE_READ_SCOPE", "project")]);
-    assert!(bounded.contains("runs on Mondays") && !bounded.contains("British English"), "{bounded}");
+    assert!(
+        bounded.contains("runs on Mondays") && !bounded.contains("British English"),
+        "{bounded}"
+    );
     // A session that writes nothing still gets its briefing: it is a read.
-    let off = briefing(&[("ALICE_WRITE", "none"), ("ALICE_READ_SCOPE", "project+global")]);
-    assert!(off.contains("runs on Mondays") && off.contains("British English"), "{off}");
+    let off = briefing(&[
+        ("ALICE_WRITE", "none"),
+        ("ALICE_READ_SCOPE", "project+global"),
+    ]);
+    assert!(
+        off.contains("runs on Mondays") && off.contains("British English"),
+        "{off}"
+    );
 }
 
 /// With the daemon down and ALICE_NO_AUTOSTART set, the hook spools one `capture_notify` entry,

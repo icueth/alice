@@ -164,10 +164,7 @@ impl Service {
     /// Whether the memory `id` is one a session with `reach` may touch. An id no memory has
     /// passes (the write itself then says what it says for any unknown id).
     async fn within(&self, reach: &Reach, id: &str) -> Result<bool> {
-        Ok(self
-            .locate(id)
-            .await?
-            .is_none_or(|m| reach.allows(&m.slug)))
+        Ok(self.locate(id).await?.is_none_or(|m| reach.allows(&m.slug)))
     }
 
     /// `remember` for `aud`: the session's labels are put on the memory, and its bounds apply

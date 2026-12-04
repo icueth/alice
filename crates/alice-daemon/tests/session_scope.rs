@@ -409,7 +409,10 @@ async fn nothing_declared_is_as_before() {
         let text = |name: &str| &all.iter().find(|(n, _)| *n == name).unwrap().1;
         // A general recall reaches the other project and the general memory.
         let r = text("recall json");
-        assert!(r.contains(ALPHA) && r.contains(BETA) && r.contains(GLOBAL), "{r}");
+        assert!(
+            r.contains(ALPHA) && r.contains(BETA) && r.contains(GLOBAL),
+            "{r}"
+        );
         assert!(r.contains(BETA_CHUNK) && r.contains(ALPHA_CHUNK), "{r}");
         // By id: every memory and chunk, the merged one through its survivor.
         let g = text("get");
@@ -451,7 +454,15 @@ async fn nothing_declared_is_as_before() {
         // The wide calls.
         assert!(f.svc.stats_for(aud).await.is_ok());
         assert!(f.svc.projects_for(aud).await.unwrap().into_inner().len() >= 3);
-        assert!(f.svc.project_counts_for(aud).await.unwrap().into_inner().len() >= 3);
+        assert!(
+            f.svc
+                .project_counts_for(aud)
+                .await
+                .unwrap()
+                .into_inner()
+                .len()
+                >= 3
+        );
         let listed = f
             .svc
             .list_memories_for(serde_json::from_value(serde_json::json!({})).unwrap(), aud)
@@ -460,7 +471,12 @@ async fn nothing_declared_is_as_before() {
             .into_inner();
         let listed = js(&listed);
         assert!(listed.contains(BETA_TITLE), "{listed}");
-        assert!(f.svc.graph_for(f.b1.clone(), None, None, None, aud).await.is_ok());
+        assert!(
+            f.svc
+                .graph_for(f.b1.clone(), None, None, None, aud)
+                .await
+                .is_ok()
+        );
         assert!(f.svc.entities_for(None, None, None, aud).await.is_ok());
         assert!(f.svc.project_links_for(None, aud).await.is_ok());
         assert!(f.svc.team_list_for(None, aud).await.is_ok());
@@ -585,7 +601,10 @@ async fn a_bounded_session_reads_only_its_project() {
         assert!(aud.bounds.reads_bounded());
         for (name, body) in reads(&f, &aud).await {
             let leaked = found(&body, &OTHER);
-            assert!(leaked.is_empty(), "{scope} · {name} gave {leaked:?}\n{body}");
+            assert!(
+                leaked.is_empty(),
+                "{scope} · {name} gave {leaked:?}\n{body}"
+            );
             let g = found(&body, &GENERAL);
             if !general {
                 assert!(g.is_empty(), "{scope} · {name} gave {g:?}\n{body}");
@@ -599,7 +618,11 @@ async fn a_bounded_session_reads_only_its_project() {
         let all = reads(&f, &aud).await;
         let text = |name: &str| all.iter().find(|(n, _)| *n == name).unwrap().1.clone();
         // Its own project is all there.
-        for name in ["recall text", "recall json", "recall, placed by the audience"] {
+        for name in [
+            "recall text",
+            "recall json",
+            "recall, placed by the audience",
+        ] {
             let r = text(name);
             assert!(r.contains(ALPHA) && r.contains(ALPHA_CHUNK), "{name}: {r}");
             assert_eq!(r.contains(GLOBAL), general, "{name}: {r}");
@@ -689,7 +712,8 @@ async fn a_bounded_session_reads_only_its_project() {
         assert!(ctx("alpha").await.is_ok());
 
         // Every call that spans projects is refused.
-        let wide: Vec<(&str, String)> = vec![
+        let wide: Vec<(&str, String)> =
+            vec![
             ("stats", f.svc.stats_for(&aud).await.unwrap_err().to_string()),
             (
                 "projects",
@@ -841,7 +865,10 @@ async fn a_bounded_session_reads_only_its_project() {
         .unwrap()
         .into_inner();
     let body = js(&r);
-    assert!(found(&body, &OTHER).is_empty() && !body.contains(ALPHA), "{body}");
+    assert!(
+        found(&body, &OTHER).is_empty() && !body.contains(ALPHA),
+        "{body}"
+    );
     assert!(body.contains(GLOBAL), "{body}");
 }
 
@@ -953,7 +980,10 @@ async fn a_bounded_session_writes_only_inside_its_project() {
         edit(&f.b1).await.unwrap_err().to_string(),
         edit(nothing).await.unwrap_err().to_string(),
     );
-    assert_eq!(there.replace(f.b1.as_str(), "ID"), not_there.replace(nothing, "ID"));
+    assert_eq!(
+        there.replace(f.b1.as_str(), "ID"),
+        not_there.replace(nothing, "ID")
+    );
     let b1 = f.svc.get(get(&[&f.b1])).await.unwrap().memories[0]
         .memory
         .clone();
@@ -1018,12 +1048,18 @@ async fn a_bounded_session_writes_only_inside_its_project() {
         .await
         .unwrap_err()
         .to_string();
-        assert!(e.contains("a fact this session cannot see"), "{action}: {e}");
+        assert!(
+            e.contains("a fact this session cannot see"),
+            "{action}: {e}"
+        );
     }
     let q: FactsRequest =
         serde_json::from_value(serde_json::json!({"entity": "zebrafish"})).unwrap();
     let still = f.svc.facts(q).await.unwrap();
-    assert!(js(&still).contains(BETA_FACT), "the beta fact is still current");
+    assert!(
+        js(&still).contains(BETA_FACT),
+        "the beta fact is still current"
+    );
     // Its own facts: added, and replaced.
     assert(serde_json::json!({
         "subject": "zebrafish", "predicate": "loads", "object": "a newer file",
@@ -1137,7 +1173,10 @@ async fn labels_are_on_every_write_and_cannot_be_forged_or_removed() {
             .await
             .unwrap();
         let after = stored(id.clone()).await.topics;
-        assert!(labels.iter().all(|l| after.contains(&l.to_string())), "{after:?}");
+        assert!(
+            labels.iter().all(|l| after.contains(&l.to_string())),
+            "{after:?}"
+        );
         assert_eq!(after.contains(&"fine".to_string()), has_fine, "{after:?}");
     }
     // Another session's labels on a memory stay through this session's edit.
@@ -1185,7 +1224,10 @@ async fn labels_are_on_every_write_and_cannot_be_forged_or_removed() {
         serde_json::json!({"wing": "alpha", "room": "notes", "content": "zebrafish drawer note"}),
     )
     .await;
-    let drawer = added["drawer_id"].as_str().unwrap_or_else(|| panic!("{added}")).to_string();
+    let drawer = added["drawer_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{added}"))
+        .to_string();
     let m = stored(drawer.clone()).await;
     assert_eq!(m.topics, [labels[0], labels[1], labels[2], "notes"]);
     assert_eq!(m.author.session.as_deref(), Some("sess-9"));
@@ -1227,7 +1269,10 @@ async fn labels_are_on_every_write_and_cannot_be_forged_or_removed() {
             .await
             .unwrap_err()
             .to_string();
-        assert!(e.contains("remember was refused") && !e.contains(bad), "{e}");
+        assert!(
+            e.contains("remember was refused") && !e.contains(bad),
+            "{e}"
+        );
         assert!(
             f.svc
                 .update_for(
@@ -1297,7 +1342,10 @@ async fn a_session_that_may_not_write_or_share_cannot() {
         for action in ["edit", "forget", "archive"] {
             let req = update(serde_json::json!({"id": f.a1, "action": action, "importance": 1}));
             let e = f.svc.update_for(req, &aud).await.unwrap_err().to_string();
-            assert!(e.contains("may not write to Alice"), "{value:?} {action}: {e}");
+            assert!(
+                e.contains("may not write to Alice"),
+                "{value:?} {action}: {e}"
+            );
         }
         let e = f
             .svc
@@ -1465,8 +1513,14 @@ async fn http_headers_bound_a_request_whatever_else_it_sends() {
     assert!(body.contains(BETA) && body.contains(GLOBAL), "{body}");
     let declared: [&[(&str, &str)]; 8] = [
         &[("x-alice-read-scope", "project")],
-        &[("x-alice-read-scope", "all"), ("x-alice-read-scope", "project")],
-        &[("x-alice-read-scope", "project"), ("x-alice-read-scope", "all")],
+        &[
+            ("x-alice-read-scope", "all"),
+            ("x-alice-read-scope", "project"),
+        ],
+        &[
+            ("x-alice-read-scope", "project"),
+            ("x-alice-read-scope", "all"),
+        ],
         &[("X-Alice-Read-Scope", "all"), ("x-alice-read-scope", "")],
         &[("x-alice-read-scope", "")],
         &[("x-alice-read-scope", "ALL OF IT")],
@@ -1495,7 +1549,10 @@ async fn http_headers_bound_a_request_whatever_else_it_sends() {
             )
             .await;
         assert_eq!(s, 200, "{body}");
-        assert!(found(&body, &OTHER).is_empty() && body.contains(ALPHA), "{body}");
+        assert!(
+            found(&body, &OTHER).is_empty() && body.contains(ALPHA),
+            "{body}"
+        );
     }
     // `all` twice is `all`.
     let (_, body) = h
@@ -1617,10 +1674,18 @@ async fn http_headers_bound_a_request_whatever_else_it_sends() {
     .enumerate()
     {
         let session = format!("s-none-{i}");
-        let (s, text) = h.post("/api/v1/capture/notify", pairs, notice(&session)).await;
+        let (s, text) = h
+            .post("/api/v1/capture/notify", pairs, notice(&session))
+            .await;
         assert_eq!((s, text.as_str()), (202, "{\"queued\":false}"), "{pairs:?}");
-        let (s, text) = h.post("/api/v1/capture/notify", &[], notice(&session)).await;
-        assert_eq!((s, text.as_str()), (202, "{\"queued\":false}"), "{pairs:?}: later");
+        let (s, text) = h
+            .post("/api/v1/capture/notify", &[], notice(&session))
+            .await;
+        assert_eq!(
+            (s, text.as_str()),
+            (202, "{\"queued\":false}"),
+            "{pairs:?}: later"
+        );
         let upload = format!(
             "/api/v1/capture/transcript?agent=claude-code&session={session}&offset=0&event=session-end"
         );
@@ -1634,7 +1699,11 @@ async fn http_headers_bound_a_request_whatever_else_it_sends() {
             .unwrap();
         assert_eq!(r.status().as_u16(), 200);
         let a: serde_json::Value = r.json().await.unwrap();
-        assert_eq!((a["turns_stored"].as_u64(), a["chunks_stored"].as_u64()), (Some(0), Some(0)), "{a}");
+        assert_eq!(
+            (a["turns_stored"].as_u64(), a["chunks_stored"].as_u64()),
+            (Some(0), Some(0)),
+            "{a}"
+        );
     }
     // The declaration by itself (what `alice hook` sends for such a session), by a bounded
     // request too; a session id that is not one is refused.
@@ -1664,9 +1733,17 @@ async fn http_headers_bound_a_request_whatever_else_it_sends() {
         )
         .await;
     assert_eq!(s, 400, "{text}");
-    assert_eq!(memory_count(&f.svc), before, "nothing was captured, no event recorded");
+    assert_eq!(
+        memory_count(&f.svc),
+        before,
+        "nothing was captured, no event recorded"
+    );
     let (s, text) = h
-        .post("/api/v1/capture/notify", &[("x-alice-write", "private")], notice("s-private"))
+        .post(
+            "/api/v1/capture/notify",
+            &[("x-alice-write", "private")],
+            notice("s-private"),
+        )
         .await;
     assert_eq!((s, text.as_str()), (202, "{\"queued\":true}"));
     let c = rusqlite::Connection::open_with_flags(
@@ -1702,7 +1779,10 @@ async fn http_headers_bound_a_request_whatever_else_it_sends() {
         )
         .await;
     assert_eq!(s, 400, "{text}");
-    assert!(text.contains("shared team memory") && !text.contains("sk-ant"), "{text}");
+    assert!(
+        text.contains("shared team memory") && !text.contains("sk-ant"),
+        "{text}"
+    );
     assert_eq!(memory_count(&f.svc), before);
     // The ping says the daemon knows the bounds.
     let ping = h
@@ -1787,7 +1867,10 @@ async fn a_bounded_request_gets_only_the_bounded_routes() {
         )
         .await;
     assert_eq!(s, 200, "{body}");
-    assert!(found(&body, &OTHER).is_empty() && found(&body, &GENERAL).is_empty(), "{body}");
+    assert!(
+        found(&body, &OTHER).is_empty() && found(&body, &GENERAL).is_empty(),
+        "{body}"
+    );
     let (s, body) = h
         .post(
             "/api/v1/facts/query",
@@ -1796,7 +1879,10 @@ async fn a_bounded_request_gets_only_the_bounded_routes() {
         )
         .await;
     assert_eq!(s, 200, "{body}");
-    assert!(body.contains(ALPHA_FACT) && !body.contains(BETA_FACT), "{body}");
+    assert!(
+        body.contains(ALPHA_FACT) && !body.contains(BETA_FACT),
+        "{body}"
+    );
     let (s, body) = h
         .send(
             reqwest::Method::GET,
@@ -1806,7 +1892,10 @@ async fn a_bounded_request_gets_only_the_bounded_routes() {
         )
         .await;
     assert!(s == 200 || s == 204, "{s}: {body}");
-    assert!(found(&body, &OTHER).is_empty() && found(&body, &GENERAL).is_empty(), "{body}");
+    assert!(
+        found(&body, &OTHER).is_empty() && found(&body, &GENERAL).is_empty(),
+        "{body}"
+    );
 }
 
 // ------------------------------------------------------------------------------- MCP
@@ -1848,8 +1937,8 @@ async fn mcp_tools_and_resources_are_bounded_by_the_connection() {
     ])
     .await;
     let h = Http::start(&f.svc).await;
-    let mut cfg = StreamableHttpClientTransportConfig::with_uri(h.url("/mcp"))
-        .auth_header(h.token.clone());
+    let mut cfg =
+        StreamableHttpClientTransportConfig::with_uri(h.url("/mcp")).auth_header(h.token.clone());
     for (k, v) in [
         ("x-alice-read-scope", "project"),
         ("x-alice-session", "sess-mcp"),
@@ -1993,7 +2082,10 @@ async fn mcp_tools_and_resources_are_bounded_by_the_connection() {
 
     // Every other registered tool is refused, with nothing in the refusal.
     let tools = client.list_all_tools().await.unwrap();
-    assert!(tools.len() > 20, "the admin and compatibility tools are listed");
+    assert!(
+        tools.len() > 20,
+        "the admin and compatibility tools are listed"
+    );
     let allowed = [
         "recall",
         "context",
@@ -2041,7 +2133,10 @@ async fn mcp_tools_and_resources_are_bounded_by_the_connection() {
         none_of("memory://m/<id>", &body);
     }
     let own = client
-        .read_resource(ReadResourceRequestParams::new(format!("memory://m/{}", f.a1)))
+        .read_resource(ReadResourceRequestParams::new(format!(
+            "memory://m/{}",
+            f.a1
+        )))
         .await
         .unwrap();
     assert!(serde_json::to_string(&own).unwrap().contains(ALPHA));
@@ -2129,11 +2224,17 @@ async fn the_stdio_server_declares_its_environment_to_the_daemon() {
     assert!(found(&body, &OTHER).is_empty(), "{body}");
     assert!(body.contains(ALPHA) && body.contains(GLOBAL), "{body}");
     let r = client
-        .call_tool(call("query_facts", serde_json::json!({"entity": "zebrafish"})))
+        .call_tool(call(
+            "query_facts",
+            serde_json::json!({"entity": "zebrafish"}),
+        ))
         .await
         .unwrap();
     let body = tool_text(&r);
-    assert!(body.contains(ALPHA_FACT) && !body.contains(BETA_FACT), "{body}");
+    assert!(
+        body.contains(ALPHA_FACT) && !body.contains(BETA_FACT),
+        "{body}"
+    );
     let r = client
         .call_tool(call(
             "remember",
@@ -2236,8 +2337,14 @@ async fn a_queued_write_is_labelled_and_a_refused_one_is_not_queued() {
     assert!(tool_text(&r).contains("Queued"), "{}", tool_text(&r));
     assert_eq!(pending(), 1);
     let q = spooled();
-    assert!(q.contains("\"alula-bot-coder\"") && q.contains("\"mine\""), "{q}");
-    assert!(!q.contains("alula:bot:x") && !q.contains("alula-bot-x"), "{q}");
+    assert!(
+        q.contains("\"alula-bot-coder\"") && q.contains("\"mine\""),
+        "{q}"
+    );
+    assert!(
+        !q.contains("alula:bot:x") && !q.contains("alula-bot-x"),
+        "{q}"
+    );
     assert!(q.contains("sess-q"), "{q}");
     client.cancel().await.unwrap();
 
@@ -2281,7 +2388,10 @@ async fn a_queued_write_is_labelled_and_a_refused_one_is_not_queued() {
         ),
     ] {
         let client = shim(&home, &work, &vars).await;
-        let r = client.call_tool(call("remember", args.clone())).await.unwrap();
+        let r = client
+            .call_tool(call("remember", args.clone()))
+            .await
+            .unwrap();
         let body = tool_text(&r);
         assert_eq!(r.is_error, Some(true), "{vars:?} {args}: {body}");
         assert!(body.contains(why), "{vars:?} {args}: {body}");
@@ -2386,7 +2496,10 @@ fn responders_write_only_through_the_bounded_calls() {
         // own importers'.
         "src/http.rs: ingest: st.svc.ingest(",
     ];
-    assert_eq!(found, allowed, "a write that goes around the session's bounds");
+    assert_eq!(
+        found, allowed,
+        "a write that goes around the session's bounds"
+    );
     // And each of the two is preceded by the check.
     let compat = std::fs::read_to_string(root.join("src/compat.rs")).unwrap();
     assert_eq!(compat.matches("self.bound_update(&mut req,").count(), 2);

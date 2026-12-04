@@ -131,9 +131,7 @@ fn hook(home: &AliceHome, args: &HookArgs, log: &Log, started: Instant) {
         .enable_all()
         .build()
     {
-        Ok(rt) => {
-            taken_unless_it_panics(|| rt.block_on(deliver(home, &n, started, log, captured)))
-        }
+        Ok(rt) => taken_unless_it_panics(|| rt.block_on(deliver(home, &n, started, log, captured))),
         Err(e) => {
             log.line(&format!(
                 "cannot start the hook's runtime, so the notice is spooled: {e}"

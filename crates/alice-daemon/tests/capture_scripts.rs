@@ -4092,8 +4092,16 @@ async fn the_tenant_script_declares_a_sessions_bounds_and_a_write_off_session_is
     let s = Server::start(&["ann"]).await;
     let t = s.tenant("ann");
     for (project, kind, text) in [
-        (Some("Repo One"), Kind::Decision, "Repo One deploys with blue green switching"),
-        (None, Kind::Preference, "Replies are always written in British English"),
+        (
+            Some("Repo One"),
+            Kind::Decision,
+            "Repo One deploys with blue green switching",
+        ),
+        (
+            None,
+            Kind::Preference,
+            "Replies are always written in British English",
+        ),
     ] {
         t.svc
             .remember(RememberRequest {
@@ -4121,7 +4129,10 @@ async fn the_tenant_script_declares_a_sessions_bounds_and_a_write_off_session_is
     env.wait_idle();
     s.pause(false);
     assert_eq!(env.offset(&plain.key()), Some(0), "{}", env.log());
-    assert!(declared_rows(&t.home).is_empty(), "nothing declared: no row");
+    assert!(
+        declared_rows(&t.home).is_empty(),
+        "nothing declared: no row"
+    );
 
     // A labelled, bounded session: declared, then captured.
     for (k, v) in [
@@ -4138,7 +4149,10 @@ async fn the_tenant_script_declares_a_sessions_bounds_and_a_write_off_session_is
     // Its briefing is its project's alone: nothing of the general memory.
     let r = env.hook(&lab.input("SessionStart"));
     assert!(r.stdout.contains("blue green"), "{r}");
-    assert!(!r.stdout.contains("British English"), "bounded to its project: {r}");
+    assert!(
+        !r.stdout.contains("British English"),
+        "bounded to its project: {r}"
+    );
     env.hook(&lab.input("Stop"));
     env.wait_idle();
     assert_eq!(turns_of(&t.home, &uri("lab")), 1, "{}", env.log());
@@ -4164,10 +4178,17 @@ async fn the_tenant_script_declares_a_sessions_bounds_and_a_write_off_session_is
         env.hook(&off.input("SessionStart"));
         env.hook(&off.input("Stop"));
         env.wait_idle();
-        assert!(uploads(&s, &off.id).is_empty(), "{value:?}: nothing is sent");
-        assert!(env.offset(&off.key()).is_none(), "{value:?}: no state, so no sweep finds it");
         assert!(
-            env.log().contains(&format!("session {}: not captured", off.id)),
+            uploads(&s, &off.id).is_empty(),
+            "{value:?}: nothing is sent"
+        );
+        assert!(
+            env.offset(&off.key()).is_none(),
+            "{value:?}: no state, so no sweep finds it"
+        );
+        assert!(
+            env.log()
+                .contains(&format!("session {}: not captured", off.id)),
             "{}",
             env.log()
         );
@@ -4180,7 +4201,13 @@ async fn the_tenant_script_declares_a_sessions_bounds_and_a_write_off_session_is
     );
     // Later, outside its launcher (nothing declared): the script sends it, the server takes
     // nothing of it.
-    for k in ["ALICE_SESSION", "ALICE_TOPICS", "ALICE_READ_SCOPE", "ALICE_WRITE", "ALICE_SHARE"] {
+    for k in [
+        "ALICE_SESSION",
+        "ALICE_TOPICS",
+        "ALICE_READ_SCOPE",
+        "ALICE_WRITE",
+        "ALICE_SHARE",
+    ] {
         env.set_var(k, None);
     }
     let mut off = Session::new(&env, "off0", &repo);
@@ -4192,7 +4219,10 @@ async fn the_tenant_script_declares_a_sessions_bounds_and_a_write_off_session_is
     assert_eq!(chunks_holding(&t.home, "offquokka"), 0);
     // And a session that declares nothing gets the whole briefing, as before.
     let r = env.hook(&Session::new(&env, "whole", &repo).input("SessionStart"));
-    assert!(r.stdout.contains("blue green") && r.stdout.contains("British English"), "{r}");
+    assert!(
+        r.stdout.contains("blue green") && r.stdout.contains("British English"),
+        "{r}"
+    );
     env.wait_idle();
 }
 

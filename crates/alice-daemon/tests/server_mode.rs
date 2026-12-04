@@ -1646,7 +1646,9 @@ async fn a_bounded_session_gets_only_its_projects_team_memories() {
         .unwrap()
         .into_inner();
     assert!(
-        serde_json::to_string(&all).unwrap().contains("CANARYPAYROLL"),
+        serde_json::to_string(&all)
+            .unwrap()
+            .contains("CANARYPAYROLL"),
         "{all:?}"
     );
     for scope in ["project", "project+global"] {
@@ -1704,7 +1706,10 @@ async fn a_bounded_session_gets_only_its_projects_team_memories() {
         .await
         .unwrap_err()
         .to_string();
-    assert!(e.contains("check the id") && !e.contains("CANARYPAYROLL"), "{e}");
+    assert!(
+        e.contains("check the id") && !e.contains("CANARYPAYROLL"),
+        "{e}"
+    );
     let mut req = shared("A newer quokka note for the wiki", Some("cursor"));
     req.project_hint = Some("wiki".into());
     req.supersedes = vec![other.clone(), other.trim_start_matches("team:").to_string()];
@@ -1722,7 +1727,11 @@ async fn a_bounded_session_gets_only_its_projects_team_memories() {
         alice_core::model::Status::Active,
         "the other project's team memory is not superseded"
     );
-    assert!(ann.update_for(edit(&mine, "the wiki, page 2", "cursor"), &aud).await.is_ok());
+    assert!(
+        ann.update_for(edit(&mine, "the wiki, page 2", "cursor"), &aud)
+            .await
+            .is_ok()
+    );
 }
 
 /// `X-Alice-Share: deny` or `X-Alice-Write: private`: nothing of the session reaches the team
@@ -1731,7 +1740,14 @@ async fn a_bounded_session_gets_only_its_projects_team_memories() {
 async fn a_session_that_may_not_share_writes_nothing_to_the_team_store() {
     let s = Server::start_with_team(&["ann", "bob"]).await;
     let ann = &s.tenant("ann").svc;
-    let mine = share(&s, "ann", "wiki", "Quokka note", "The quokka note of the wiki").await;
+    let mine = share(
+        &s,
+        "ann",
+        "wiki",
+        "Quokka note",
+        "The quokka note of the wiki",
+    )
+    .await;
     let team_home = &s.team.as_ref().unwrap().home;
     let before = stored(team_home);
     let secret = concat!(
@@ -1767,7 +1783,11 @@ async fn a_session_that_may_not_share_writes_nothing_to_the_team_store() {
             let e = ann.update_for(req, &aud).await.unwrap_err().to_string();
             assert!(e.contains("shared team memory"), "{pairs:?}: {e}");
         }
-        assert_eq!(stored(team_home), before, "{pairs:?}: the team store is as it was");
+        assert_eq!(
+            stored(team_home),
+            before,
+            "{pairs:?}: the team store is as it was"
+        );
     }
     let team_db = rusqlite::Connection::open_with_flags(
         team_home.db(),
