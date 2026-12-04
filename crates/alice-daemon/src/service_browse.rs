@@ -157,6 +157,7 @@ impl Service {
         q: ListQuery,
         aud: &Audience,
     ) -> Result<Released<ListResponse>> {
+        Self::wide(aud, "the memory list")?;
         let _busy = self.activity.enter();
         let guard = self.guard_for(aud, None).await?;
         let limit = browse::page_limit(q.limit)?;
@@ -244,6 +245,23 @@ impl Service {
     /// `failed`; the others change. Team memories are not changed here (each goes through
     /// `/api/v1/update`, which checks its author), and the team store takes no bulk.
     pub async fn bulk_update(&self, req: BulkRequest, aud: &Audience) -> Result<BulkResponse> {
+        Self::wide(aud, "a bulk change")?;
+        // A session with labels and no bound (AL-2): its labels are its launcher's, so a retag
+        // by it neither adds nor removes a topic in a declared namespace, and it changes
+        // nothing while its labels cannot be applied.
+        if aud.bounds.labelled() {
+            aud.bounds.check_write("a bulk change")?;
+            if req
+                .add_topics
+                .iter()
+                .chain(&req.remove_topics)
+                .any(|t| aud.bounds.reserves(t))
+            {
+                return Err(AliceError::invalid(
+                    "a topic in the namespace of this session's labels (X-Alice-Topics / ALICE_TOPICS) is its launcher's: a bulk change by the session neither adds nor removes one, and nothing was changed",
+                ));
+            }
+        }
         let _busy = self.activity.enter();
         refuse_off(aud)?;
         if self.is_team_store() {
@@ -422,6 +440,7 @@ impl Service {
         q: ExportQuery,
         aud: &Audience,
     ) -> Result<Released<ExportResponse>> {
+        Self::wide(aud, "an export")?;
         let _busy = self.activity.enter();
         let guard = self.guard_for(aud, None).await?;
         let side = self.is_team_store();

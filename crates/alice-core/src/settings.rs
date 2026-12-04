@@ -63,6 +63,12 @@ pub const NON_SETTING_ENV: &[&str] = &[
     "ALICE_AUDIENCE_PROVIDER",
     "ALICE_AUDIENCE_SESSION",
     "ALICE_AUDIENCE_PANE",
+    // A session's labels and bounds, declared the same way (`alice_daemon::gate::Bounds`).
+    "ALICE_SESSION",
+    "ALICE_TOPICS",
+    "ALICE_READ_SCOPE",
+    "ALICE_WRITE",
+    "ALICE_SHARE",
 ];
 
 /// The model the `local` embedding provider runs (`alice_embed::MODEL_ID`; `alice-core` does

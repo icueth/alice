@@ -4397,6 +4397,404 @@ fn hook_session_start_prints_the_briefing_json() {
     assert!(hook_log(&e).is_empty(), "{:?}", hook_log(&e));
 }
 
+// ------------------------------------------------- AL-2: a session's labels and bounds
+
+/// `alice <args>` with `vars` set, as a program started inside a launched session runs it.
+fn run_in(e: &Env, args: &[&str], vars: &[(&str, &str)]) -> Output {
+    e.cmd(args).envs(vars.iter().copied()).output().unwrap()
+}
+
+/// The JSON `alice --json <args>` prints with `vars` set.
+fn json_in(e: &Env, args: &[&str], vars: &[(&str, &str)]) -> serde_json::Value {
+    let mut all = vec!["--json"];
+    all.extend_from_slice(args);
+    let o = run_in(e, &all, vars);
+    assert!(
+        o.status.success(),
+        "alice {args:?} {vars:?}: {}",
+        stderr(&o)
+    );
+    serde_json::from_slice(&o.stdout).unwrap()
+}
+
+/// The rows of `sql` (one text column) in `e`'s database, read-only.
+fn db_rows(e: &Env, sql: &str) -> Vec<String> {
+    let db = rusqlite::Connection::open_with_flags(
+        e.home.join("alice.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let mut st = db.prepare(sql).unwrap();
+    st.query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// The `alice` CLI run in a bounded session's shell is bounded as the session is: the daemon
+/// gets what the environment declares with every call. Reads stay in the session's project,
+/// the wide commands are refused, a session that writes nothing saves nothing (and queues
+/// nothing while the daemon is away), and the labels are put on what it saves.
+#[test]
+fn the_cli_in_a_bounded_session_is_bounded_as_the_session_is() {
+    let e = Env::new();
+    let mine = e.json(&[
+        "remember",
+        "The numbat ledger of work is kept in ledger.toml",
+    ])["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Another project: a folder of its own.
+    let other_dir = e.work.parent().unwrap().join("other");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let o = e
+        .cmd(&[
+            "--json",
+            "remember",
+            "The numbat vault of the other project opens with a brass key",
+        ])
+        .current_dir(&other_dir)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    let other = serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let general = e.json(&[
+        "remember",
+        "--project",
+        "global",
+        "--kind",
+        "preference",
+        "Numbat notes are always written in British English",
+    ])["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let projects = |v: &serde_json::Value| -> Vec<String> {
+        let mut p: Vec<String> = v["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|h| h["project"].as_str().unwrap_or_default().to_string())
+            .collect();
+        p.sort();
+        p.dedup();
+        p
+    };
+    let recall = ["recall", "numbat", "--limit", "20"];
+    assert_eq!(
+        projects(&e.json(&recall)),
+        ["global", "other", "work"],
+        "nothing declared"
+    );
+    let project = [("ALICE_READ_SCOPE", "project")];
+    assert_eq!(projects(&json_in(&e, &recall, &project)), ["work"]);
+    assert_eq!(
+        projects(&json_in(
+            &e,
+            &recall,
+            &[("ALICE_READ_SCOPE", "project+global")]
+        )),
+        ["global", "work"]
+    );
+    // An empty or unknown value is the strictest, not the loosest.
+    for v in ["", "everything"] {
+        assert_eq!(
+            projects(&json_in(&e, &recall, &[("ALICE_READ_SCOPE", v)])),
+            ["work"],
+            "{v:?}"
+        );
+    }
+    // Another project cannot be named, the same way whether it exists or not.
+    for name in ["other", "no-such-project"] {
+        let o = run_in(&e, &["recall", "numbat", "--project", name], &project);
+        assert!(!o.status.success(), "{name}");
+        let err = stderr(&o);
+        assert!(
+            err.contains("names a project outside") && !err.contains("brass key"),
+            "{err}"
+        );
+    }
+    // An id out of reach is an id nothing has.
+    let got = json_in(&e, &["get", &mine, &other, &general], &project);
+    let ids: Vec<&str> = got["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["memory"]["id"].as_str().or(m["id"].as_str()).unwrap())
+        .collect();
+    assert_eq!(ids, [mine.as_str()], "{got}");
+    assert!(!got.to_string().contains("brass key"), "{got}");
+    // The commands that span every project are refused.
+    for args in [
+        &["stats"][..],
+        &["projects", "list"],
+        &["history"],
+        &["review", "list"],
+    ] {
+        let o = run_in(&e, args, &project);
+        let err = stderr(&o);
+        assert!(
+            !o.status.success() && err.contains("is not available to this session"),
+            "{args:?}: {err}"
+        );
+        assert!(!err.contains("other"), "{args:?}: {err}");
+    }
+    // A session that writes nothing: refused with the daemon up, and not queued with it away.
+    let count = || db_rows(&e, "SELECT id FROM memories").len();
+    let before = count();
+    for v in ["none", "", "anything"] {
+        let o = run_in(
+            &e,
+            &["remember", "numbat not to be saved"],
+            &[("ALICE_WRITE", v)],
+        );
+        assert!(
+            !o.status.success() && stderr(&o).contains("may not write to Alice"),
+            "{v:?}: {}",
+            stderr(&o)
+        );
+    }
+    assert_eq!(count(), before);
+    // The labels: the session and its topics are on the memory; a topic the agent sends in the
+    // labels' namespace is dropped.
+    let labelled = [
+        ("ALICE_SESSION", "pane-7"),
+        ("ALICE_TOPICS", "alula:bot:coder,alula:pane:7"),
+        ("ALICE_WRITE", "private"),
+        ("ALICE_SHARE", "deny"),
+    ];
+    let id = json_in(
+        &e,
+        &[
+            "remember",
+            "--topic",
+            "alula:bot:reviewer",
+            "--topic",
+            "ledger",
+            "The numbat ledger is balanced on Fridays",
+        ],
+        &labelled,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let got = e.json(&["get", &id]);
+    let m = &got["memories"][0];
+    let m = if m["memory"].is_object() {
+        &m["memory"]
+    } else {
+        m
+    };
+    assert_eq!(
+        m["topics"],
+        serde_json::json!(["alula-bot-coder", "alula-pane-7", "ledger"]),
+        "{m}"
+    );
+    assert_eq!(m["author"]["session"], "pane-7", "{m}");
+    e.ok(&["daemon", "stop"]);
+    let away = [("ALICE_WRITE", "none"), ("ALICE_NO_AUTOSTART", "1")];
+    let o = run_in(&e, &["remember", "numbat not to be queued"], &away);
+    assert!(
+        !o.status.success() && stderr(&o).contains("may not write to Alice"),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(spooled(&e), 0);
+    // A labelled write that is queued carries its labels into the queue.
+    let mut queued = labelled.to_vec();
+    queued.push(("ALICE_NO_AUTOSTART", "1"));
+    let o = run_in(
+        &e,
+        &[
+            "remember",
+            "The numbat ledger is queued while the daemon is away",
+        ],
+        &queued,
+    );
+    assert!(o.status.success(), "{}", stderr(&o));
+    let entry = the_spooled_entry(&e);
+    assert_eq!(
+        entry["topics"],
+        serde_json::json!(["alula-bot-coder", "alula-pane-7"]),
+        "{entry}"
+    );
+    assert_eq!(entry["author"]["session"], "pane-7", "{entry}");
+}
+
+/// `alice hook` in a session whose launcher declared that it writes nothing: no notice is
+/// sent or spooled, the daemon keeps the declaration, and a later hook of the same session
+/// that declares nothing (the session resumed outside its launcher) is not captured either.
+/// A session that declared nothing is captured as before.
+#[test]
+fn hook_of_a_session_that_writes_nothing_captures_nothing() {
+    let e = Env::new();
+    e.ok(&["daemon", "start"]);
+    let dir = transcripts_dir(&e, &e.work);
+    let stop = |session: &str, marker: &str, vars: &[(&str, &str)]| {
+        let path = write_transcript(&dir, session, marker);
+        let input = hook_input("Stop", session, &path, &e.work, serde_json::json!({}));
+        let o = hook(&e, &["stop", "--agent", "claude-code"], &input, vars);
+        assert_quiet(&e, &o, session);
+    };
+    stop("s-off-1", "numbatlantern", &[("ALICE_WRITE", "none")]);
+    stop("s-off-2", "numbatlantern", &[("ALICE_WRITE", "")]);
+    stop(
+        "s-off-3",
+        "numbatlantern",
+        &[("ALICE_WRITE", "private"), ("ALICE_TOPICS", "not a name")],
+    );
+    assert_eq!(spooled(&e), 0, "hook.log: {:?}", hook_log(&e));
+    assert_eq!(
+        db_rows(
+            &e,
+            "SELECT session_id FROM session_bounds WHERE write_scope = 'none' ORDER BY 1"
+        ),
+        ["s-off-1", "s-off-2", "s-off-3"],
+        "the daemon keeps what was declared; hook.log: {:?}",
+        hook_log(&e)
+    );
+    // Later, with nothing declared.
+    stop("s-off-1", "numbatlantern", &[]);
+    // A session that declared nothing, after them: once it is captured, theirs would be too.
+    stop("s-on-1", "wombatlantern", &[]);
+    eventually(
+        || !raw_hits(&e, "wombatlantern").is_empty(),
+        "the undeclared session in the raw tier",
+    );
+    assert!(
+        raw_hits(&e, "numbatlantern").is_empty(),
+        "{:?}",
+        raw_hits(&e, "numbatlantern")
+    );
+    assert_eq!(
+        db_rows(
+            &e,
+            "SELECT uri FROM sources WHERE uri LIKE 'claude-code:session:s-o%'"
+        ),
+        ["claude-code:session:s-on-1"]
+    );
+    // With the daemon away nothing is spooled for it (a spooled notice is captured later).
+    e.ok(&["daemon", "stop"]);
+    let path = write_transcript(&dir, "s-off-4", "numbatlantern");
+    let input = hook_input("Stop", "s-off-4", &path, &e.work, serde_json::json!({}));
+    let away = [("ALICE_WRITE", "none"), ("ALICE_NO_AUTOSTART", "1")];
+    let o = hook(&e, &["stop", "--agent", "claude-code"], &input, &away);
+    assert_quiet(&e, &o, "s-off-4");
+    assert_eq!(spooled(&e), 0);
+    assert!(
+        hook_log(&e).iter().all(|l| l.contains("not captured")),
+        "{:?}",
+        hook_log(&e)
+    );
+}
+
+/// `alice hook` in a labelled session: the notice carries what the launcher declared, in the
+/// spool too, and the daemon keeps it for the session. Its briefing is bounded as the session's
+/// reads are.
+#[test]
+fn hook_of_a_labelled_session_declares_it_and_its_briefing_is_bounded() {
+    let e = Env::new();
+    let dir = transcripts_dir(&e, &e.work);
+    let path = write_transcript(&dir, "s-lab-1", "bilbylantern");
+    let input = hook_input("Stop", "s-lab-1", &path, &e.work, serde_json::json!({}));
+    let labelled = [
+        ("ALICE_SESSION", "pane-7"),
+        ("ALICE_TOPICS", "alula:bot:coder,alula:pane:7"),
+        ("ALICE_READ_SCOPE", "project+global"),
+        ("ALICE_WRITE", "private"),
+        ("ALICE_SHARE", "deny"),
+        ("ALICE_NO_AUTOSTART", "1"),
+    ];
+    let o = hook(&e, &["stop", "--agent", "claude-code"], &input, &labelled);
+    assert_quiet(&e, &o, "stop");
+    let entry = the_spooled_entry(&e);
+    assert_eq!(
+        entry["declared"],
+        serde_json::json!({
+            "session": "pane-7", "topics": "alula:bot:coder,alula:pane:7",
+            "read_scope": "project+global", "write": "private", "share": "deny",
+        }),
+        "{entry}"
+    );
+    e.ok(&["daemon", "start"]);
+    eventually(|| spooled(&e) == 0, "the spool drained");
+    eventually(
+        || !raw_hits(&e, "bilbylantern").is_empty(),
+        "the labelled session is captured",
+    );
+    assert_eq!(
+        db_rows(
+            &e,
+            "SELECT label || ' ' || topics || ' ' || read_scope || ' ' || write_scope || ' ' || share
+             FROM session_bounds WHERE agent = 'claude-code' AND session_id = 's-lab-1'"
+        ),
+        [r#"pane-7 ["alula:bot:coder","alula:pane:7"] project+global private deny"#]
+    );
+    // The briefing: a session bounded to its project gets none of the general memory.
+    e.ok(&[
+        "remember",
+        "--importance",
+        "5",
+        "The bilby deploy of work runs on Mondays",
+    ]);
+    e.ok(&[
+        "remember",
+        "--project",
+        "global",
+        "--kind",
+        "preference",
+        "--importance",
+        "5",
+        "Bilby replies are always written in British English",
+    ]);
+    let start = hook_input(
+        "SessionStart",
+        "s-lab-2",
+        &dir.join("s-lab-2.jsonl"),
+        &e.work,
+        serde_json::json!({ "source": "startup" }),
+    );
+    let briefing = |vars: &[(&str, &str)]| -> String {
+        let o = hook(
+            &e,
+            &["session-start", "--agent", "claude-code"],
+            &start,
+            vars,
+        );
+        assert!(o.status.success(), "{}", stderr(&o));
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout)
+            .unwrap_or_else(|err| panic!("not JSON ({err}); hook.log: {:?}", hook_log(&e)));
+        v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let whole = briefing(&[]);
+    assert!(
+        whole.contains("runs on Mondays") && whole.contains("British English"),
+        "{whole}"
+    );
+    let bounded = briefing(&[("ALICE_READ_SCOPE", "project")]);
+    assert!(
+        bounded.contains("runs on Mondays") && !bounded.contains("British English"),
+        "{bounded}"
+    );
+    // A session that writes nothing still gets its briefing: it is a read.
+    let off = briefing(&[
+        ("ALICE_WRITE", "none"),
+        ("ALICE_READ_SCOPE", "project+global"),
+    ]);
+    assert!(
+        off.contains("runs on Mondays") && off.contains("British English"),
+        "{off}"
+    );
+}
+
 /// With the daemon down and ALICE_NO_AUTOSTART set, the hook spools one `capture_notify` entry,
 /// starts nothing, prints nothing and exits 0; a later `alice daemon start` drains the entry
 /// and the turn is captured.

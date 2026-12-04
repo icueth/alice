@@ -18,6 +18,7 @@ pub mod migrations;
 pub mod project_merge;
 pub mod projects;
 pub mod reviews;
+pub mod session_bounds;
 pub mod sources;
 
 use crate::error::Result;

@@ -290,13 +290,91 @@ audience_headers() {
   printf 'header = "X-Alice-Channel: hook"\n'
   printf 'header = "X-Alice-Client: hook.sh"\n'
   for a_pair in "Cli:${ALICE_AUDIENCE_CLI:-}" "Provider:${ALICE_AUDIENCE_PROVIDER:-}" \
-    "Session:${ALICE_AUDIENCE_SESSION:-}" "Pane:${ALICE_AUDIENCE_PANE:-}"; do
+    "Session:${ALICE_SESSION:-${ALICE_AUDIENCE_SESSION:-}}" "Pane:${ALICE_AUDIENCE_PANE:-}"; do
     a_name=${a_pair%%:*}
     a_val=${a_pair#*:}
     case $a_val in '' | *[!A-Za-z0-9._:#%+-]*) continue ;; esac
     [ "${#a_val}" -le 64 ] || continue
     printf 'header = "X-Alice-%s: %s"\n' "$a_name" "$a_val"
   done
+  # The briefing is read within the session's bounds.
+  bounds_headers
+}
+
+# A bound's value ($1) as a header value: itself when it is made of what the known values are
+# made of, else `unknown`. The server reads a value it does not know as the strictest one, so an
+# odd or empty value is never left out (leaving it out would loosen the bound).
+bound_value() {
+  case $1 in
+    '' | *[!A-Za-z0-9+-]*) printf 'unknown' ;;
+    *) if [ "${#1}" -le 32 ]; then printf '%s' "$1"; else printf 'unknown'; fi ;;
+  esac
+}
+
+# True when the launch declares a label or a bound for its session: ALICE_SESSION, ALICE_TOPICS,
+# ALICE_READ_SCOPE, ALICE_WRITE or ALICE_SHARE is set (an empty value is set).
+declares() {
+  [ -n "${ALICE_SESSION+x}${ALICE_TOPICS+x}${ALICE_READ_SCOPE+x}${ALICE_WRITE+x}${ALICE_SHARE+x}" ]
+}
+
+# True when the launch declared that Alice writes nothing for its session: ALICE_WRITE is set
+# to anything but `private` (`none`, an empty value, a value this script does not know).
+writes_off() {
+  [ -n "${ALICE_WRITE+x}" ] || return 1
+  case $(printf '%s' "$ALICE_WRITE" | tr 'A-Z' 'a-z') in private) return 1 ;; esac
+  return 0
+}
+
+# The session's bounds and topics as the launch declares them, as curl config lines
+# (X-Alice-Read-Scope, X-Alice-Write, X-Alice-Share, X-Alice-Topics). Topics that hold anything
+# but names and commas are sent as `!`, which the server takes for topics it cannot apply (it
+# then writes nothing for the session). Only ever sent for the hook's own session: the briefing
+# and declare_session, never an upload (a worker also sends other sessions' transcripts).
+bounds_headers() {
+  if [ -n "${ALICE_READ_SCOPE+x}" ]; then
+    printf 'header = "X-Alice-Read-Scope: %s"\n' "$(bound_value "$ALICE_READ_SCOPE")"
+  fi
+  if [ -n "${ALICE_WRITE+x}" ]; then
+    printf 'header = "X-Alice-Write: %s"\n' "$(bound_value "$ALICE_WRITE")"
+  fi
+  if [ -n "${ALICE_SHARE+x}" ]; then
+    printf 'header = "X-Alice-Share: %s"\n' "$(bound_value "$ALICE_SHARE")"
+  fi
+  case ${ALICE_TOPICS:-} in
+    '') ;;
+    *[!A-Za-z0-9._:#%+,\ -]*) printf 'header = "X-Alice-Topics: !"\n' ;;
+    *)
+      if [ "${#ALICE_TOPICS}" -le 600 ]; then
+        printf 'header = "X-Alice-Topics: %s"\n' "$ALICE_TOPICS"
+      else
+        printf 'header = "X-Alice-Topics: !"\n'
+      fi
+      ;;
+  esac
+}
+
+# Tells the server what the launch declared for session $2 of agent $1 (POST
+# /api/v1/capture/declare): the server keeps it for the session, so what it distils from the
+# session carries the session's topics, and a session that writes nothing is not captured by
+# any later upload. 0 when the server kept it; 2 when the server does not know the route (an
+# older server keeps no declaration); 1 otherwise.
+declare_session() {
+  ds_label=${ALICE_SESSION:-}
+  case $ds_label in *[!A-Za-z0-9._:#%+-]*) ds_label= ;; esac
+  [ "${#ds_label}" -le 64 ] || ds_label=
+  ds_code=$({
+    send_headers
+    bounds_headers
+    if [ -n "$ds_label" ]; then printf 'header = "X-Alice-Session: %s"\n' "$ds_label"; fi
+    printf 'header = "Content-Type: application/json"\n'
+  } | curl -q -K - -sS --connect-timeout 5 --max-time 20 -o /dev/null -w '%{http_code}' \
+    --data-binary "{\"agent\":\"$1\",\"session_id\":\"$2\"}" \
+    "$url/api/v1/capture/declare" 2>/dev/null) || ds_code=000
+  case $ds_code in
+    200) return 0 ;;
+    404) return 2 ;;
+  esac
+  return 1
 }
 
 # ---- The hook's input ----
@@ -1002,6 +1080,22 @@ run_main() {
   mkdir -p "$STATE" 2>/dev/null || return 0
   # Before the capture work, so a release whose capture path fails can still fetch its fix.
   self_update
+  # What the launch declared for this session (the worker has the hook's environment) is sent
+  # before anything of the session is. A session that writes nothing is then not captured, here
+  # or by a later sweep; one whose declaration the server did not take is left to the next event,
+  # since its transcript must not arrive without it.
+  if declares; then
+    ds_rc=0
+    declare_session "$r_agent" "$r_session" || ds_rc=$?
+    if writes_off; then
+      log "session $r_session: not captured: its launch declared that Alice writes nothing for it (ALICE_WRITE)"
+      return 0
+    fi
+    if [ "$ds_rc" -eq 1 ]; then
+      log "session $r_session: the server did not take what the launch declared for it (ALICE_TOPICS, ALICE_READ_SCOPE, ALICE_WRITE, ALICE_SHARE); the next event sends it again"
+      return 0
+    fi
+  fi
   # The transcript may lag the event that names it.
   if [ "$r_event" != session-start ]; then sleep 2; fi
   # A Codex sub-agent's rollout must hold its own id (the one its name gives) on its first line.

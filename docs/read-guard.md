@@ -144,6 +144,10 @@ URLs, API keys or personal data in these fields. A caller cannot declare the `in
 (the briefing's inner context, the team link, tests) are the only reads that go unlogged. The `ALICE_AUDIENCE_*`
 variables are not settings: `alice config` and `alice doctor` ignore them.
 
+A launcher can also label one session's writes and bound what it reads and writes (`ALICE_SESSION`, `ALICE_TOPICS`,
+`ALICE_READ_SCOPE`, `ALICE_WRITE`, `ALICE_SHARE` and their `X-Alice-*` headers). Unlike the audience, those are
+enforced: see [session-bounds.md](session-bounds.md).
+
 ## Upgrading and going back
 
 The table is added without a schema version (`store/sql/additive_gate_log.sql`, `ADDITIVE` in `migrations.rs`). It is

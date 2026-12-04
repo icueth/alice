@@ -669,6 +669,14 @@ pub fn move_to_project(
     Ok(MoveOutcome::Moved)
 }
 
+/// The answer for a `superseded_by` id no memory has (and, for a session with bounded reads,
+/// one outside its reach: the same answer).
+pub fn superseded_by_not_found(by: &str) -> AliceError {
+    AliceError::NotFound(format!(
+        "memory {by} (superseded_by); pass the id of the newer memory"
+    ))
+}
+
 /// Apply an edit or status change and return the updated memory.
 /// Everything is validated before the first write.
 pub fn apply_update(conn: &Connection, id: &str, u: &MemoryUpdate, hlc: String) -> Result<Memory> {
@@ -748,11 +756,7 @@ pub fn apply_update(conn: &Connection, id: &str, u: &MemoryUpdate, hlc: String) 
                     "supersede needs superseded_by: the id of the memory that replaces this one",
                 )
             })?;
-            let by_seq = seq_of(conn, by)?.ok_or_else(|| {
-                AliceError::NotFound(format!(
-                    "memory {by} (superseded_by); pass the id of the newer memory"
-                ))
-            })?;
+            let by_seq = seq_of(conn, by)?.ok_or_else(|| superseded_by_not_found(by))?;
             if by_seq == seq {
                 return Err(AliceError::invalid(
                     "a memory cannot supersede itself; pass the id of the newer memory in superseded_by",

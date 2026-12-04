@@ -2214,6 +2214,17 @@ async fn every_path_holds_the_canaries() {
             Some(serde_json::json!({})),
             vec![],
         ),
+        // What a session's launcher declared for it (AL-2): kept, with no memory in the answer.
+        (
+            "/api/v1/capture/declare",
+            post.clone(),
+            "/api/v1/capture/declare".into(),
+            Some(serde_json::json!({
+                "agent": "claude-code", "session_id": "rgate-declared",
+                "declared": {"topics": "alula:bot:coder", "read_scope": "project"},
+            })),
+            vec![],
+        ),
         (
             "/api/v1/capture/distill",
             post.clone(),

@@ -112,15 +112,26 @@ pub fn run(args: HookArgs) -> ExitCode {
 }
 
 fn hook(home: &AliceHome, args: &HookArgs, log: &Log, started: Instant) {
-    let n = match read_input(started + HOOK_DEADLINE).and_then(|input| notice(&input, args)) {
+    let mut n = match read_input(started + HOOK_DEADLINE).and_then(|input| notice(&input, args)) {
         Ok(n) => n,
         Err(why) => return log.line(&why),
     };
+    // What the session's launcher declared for it (AL-2) goes with the notice, in the spool
+    // too: the daemon keeps it for the session, so what it distils from the session later
+    // carries the session's labels and stays within its bounds.
+    n.declared = alice_daemon::gate::Bounds::declared_vars(alice_daemon::gate::env_text);
+    // A session whose launcher turned its writes off (`ALICE_WRITE=none`, or labels that
+    // cannot be applied) is not captured: a captured session becomes memories. The daemon is
+    // told so, and nothing is spooled. Its briefing is a read, and is still given.
+    let captured = captured(n.declared.as_ref());
+    if !captured {
+        log.line("not captured: this session's launcher declared that Alice writes nothing for it (ALICE_WRITE, ALICE_TOPICS)");
+    }
     let taken = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
-        Ok(rt) => taken_unless_it_panics(|| rt.block_on(deliver(home, &n, started, log))),
+        Ok(rt) => taken_unless_it_panics(|| rt.block_on(deliver(home, &n, started, log, captured))),
         Err(e) => {
             log.line(&format!(
                 "cannot start the hook's runtime, so the notice is spooled: {e}"
@@ -128,9 +139,19 @@ fn hook(home: &AliceHome, args: &HookArgs, log: &Log, started: Instant) {
             false
         }
     };
-    if !taken {
+    if !taken && captured {
         spool_and_start(home, n, log);
     }
+}
+
+/// Whether a session with this declaration is captured: not one that writes nothing, and not
+/// one whose labels cannot be applied.
+fn captured(declared: Option<&alice_core::api::SessionDeclared>) -> bool {
+    declared.is_none_or(|d| {
+        alice_daemon::gate::Bounds::from_declared(d)
+            .check_write("capture")
+            .is_ok()
+    })
 }
 
 /// `deliver`'s answer, or `false` when it panics (a bug here or in a library; the panic hook has
@@ -233,6 +254,7 @@ fn notice(input: &[u8], args: &HookArgs) -> Result<CaptureNotify, String> {
         agent_transcript_path: text("agent_transcript_path"),
         source: text("source"),
         reason: text("reason"),
+        declared: None,
     })
 }
 
@@ -251,7 +273,13 @@ fn wants_briefing(n: &CaptureNotify) -> bool {
 /// Hands the notice to the daemon and, at a new session's start, prints the briefing. `false`
 /// when the daemon did not take it (none answers, or not in time): the caller spools it. A
 /// refused notice counts as taken: the drain would only be refused again.
-async fn deliver(home: &AliceHome, n: &CaptureNotify, started: Instant, log: &Log) -> bool {
+async fn deliver(
+    home: &AliceHome,
+    n: &CaptureNotify,
+    started: Instant,
+    log: &Log,
+    captured: bool,
+) -> bool {
     let Some(daemon) = DaemonClient::for_hook(home, HOOK_PING).await else {
         return false;
     };
@@ -262,17 +290,33 @@ async fn deliver(home: &AliceHome, n: &CaptureNotify, started: Instant, log: &Lo
         &alice_daemon::gate::Audience::from_env(alice_daemon::gate::Channel::Hook, "alice-hook")
             .or_session(&n.session_id),
     );
-    match daemon.capture_notify(n, HOOK_REQUEST).await {
-        Ok(()) => {}
-        Err(AliceError::Invalid(why)) => {
-            log.line(&format!("the daemon refused the notice: {why}"));
-            return true;
-        }
-        Err(e) => {
+    if !captured {
+        // No notice carries the declaration, so it is sent by itself: a later capture of this
+        // session, by any way, finds it. A daemon that does not know the route captures nothing
+        // either, since no notice is sent.
+        let declare = alice_core::api::CaptureDeclare {
+            agent: n.agent.clone(),
+            session_id: n.session_id.clone(),
+            declared: n.declared.clone().unwrap_or_default(),
+        };
+        if let Err(e) = daemon.capture_declare(&declare, HOOK_REQUEST).await {
             log.line(&format!(
-                "the daemon did not take the notice, so it is spooled: {e}"
+                "the daemon did not record that this session writes nothing (the next event says it again): {e}"
             ));
-            return false;
+        }
+    } else {
+        match daemon.capture_notify(n, HOOK_REQUEST).await {
+            Ok(()) => {}
+            Err(AliceError::Invalid(why)) => {
+                log.line(&format!("the daemon refused the notice: {why}"));
+                return true;
+            }
+            Err(e) => {
+                log.line(&format!(
+                    "the daemon did not take the notice, so it is spooled: {e}"
+                ));
+                return false;
+            }
         }
     }
     if wants_briefing(n) {
@@ -488,6 +532,7 @@ mod tests {
                 agent_transcript_path: Some("/t/a7.jsonl".into()),
                 source: Some("startup".into()),
                 reason: Some("exit".into()),
+                declared: None,
             }
         );
         let n = notice(

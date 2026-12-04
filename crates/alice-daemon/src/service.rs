@@ -1849,7 +1849,7 @@ impl Service {
     /// Project for a request (precedence: spec §4.1, then §2.8's project hint on a tenant). A `client_project` is mirrored first
     /// (on the blocking pool), whatever wins; a working directory not seen in the last minute is
     /// resolved with git on the blocking pool, and never on a server tenant.
-    async fn choose(&self, scope: Scope<'_>) -> Result<ProjectChoice> {
+    pub(crate) async fn choose(&self, scope: Scope<'_>) -> Result<ProjectChoice> {
         let mirrored = match scope.client_project {
             Some(cp) => {
                 let (home, cp) = (self.home.clone(), cp.clone());
@@ -2196,7 +2196,7 @@ impl Service {
         team.call(method, path, body, SHARED_TIMEOUT).await
     }
 
-    async fn team_get(&self, req: GetRequest) -> Result<GetResponse> {
+    pub(crate) async fn team_get(&self, req: GetRequest) -> Result<GetResponse> {
         self.team_json(reqwest::Method::POST, "/api/v1/get", Some(&req))
             .await
     }
@@ -2260,6 +2260,7 @@ impl Service {
         limit: Option<usize>,
         aud: &Audience,
     ) -> Result<Released<TeamList>> {
+        Self::wide(aud, "the team's list")?;
         let guard = self.guard_for(aud, None).await?;
         let _busy = self.activity.enter();
         let mut out = TeamList::default();
@@ -2314,6 +2315,14 @@ impl Service {
     /// original to the trash (a person can restore it). Refused, and nothing is sent, when the
     /// memory's title, text or topics look like a credential (the detectors of the always-on
     /// redactor); the answer names the detector, never the text. Needs a team.
+    pub async fn share_memory_for(&self, id: String, aud: &Audience) -> Result<ShareResponse> {
+        // A bounded session shares, when it may, by `remember` with `shared` (AL-2): this copies
+        // any memory of the person's by its id.
+        Self::wide(aud, "share with the team")?;
+        self.share_memory(id).await
+    }
+
+    /// [`share_memory_for`](Self::share_memory_for) without a caller: the person's own act.
     pub async fn share_memory(&self, id: String) -> Result<ShareResponse> {
         if id.starts_with(TEAM_PREFIX) {
             return Err(AliceError::invalid(
@@ -2322,10 +2331,13 @@ impl Service {
         }
         let _busy = self.activity.enter();
         let got = self
-            .get_personal(GetRequest {
-                ids: vec![id.clone()],
-                include_provenance: false,
-            })
+            .get_personal(
+                GetRequest {
+                    ids: vec![id.clone()],
+                    include_provenance: false,
+                },
+                None,
+            )
             .await?;
         let m = got
             .memories
@@ -2654,6 +2666,9 @@ impl Service {
         // Resolved before a reader connection is taken: it may run git. (And before the query is
         // embedded: a remote embedder gets the query only if the project may use it.)
         let explicit = explicit_slug(req.project.as_deref()).is_some();
+        // A session with bounded reads (AL-2): the projects it may see, and none other named.
+        let reach = self.reach_for(aud, Some(req.scope())).await?;
+        Self::check_named(reach.as_ref(), req.project.as_deref(), "recall")?;
         let choice = self.choose(req.scope()).await?;
         // A call that names a project is still read from the chat's own project (§2.9).
         let own_chat = if explicit && matches!(&marks, Ok(m) if !m.projects.is_empty()) {
@@ -2742,13 +2757,22 @@ impl Service {
         };
         let logging = cfg.gate.log && aud.logged();
         let related_mode = cfg.gate.related;
+        let bound = reach.clone();
         let (out, slug, fence) = self
             .read(move |c| {
                 let scope = ProjectResolver::read_scope(c, choice, explicit)?;
+                // A name that resolves to a project out of reach (an older name of one).
+                if let Some(r) = &bound
+                    && explicit
+                    && !r.allows(&scope.project.slug)
+                {
+                    return Err(r.refusal("recall"));
+                }
                 let fence = recall_fence(related_mode, &scope);
                 let params = SearchParams {
                     query: req.query,
                     project_filter_id: scope.filter_id.clone(),
+                    project_scope_ids: bound.as_ref().map(crate::gate::Reach::ids),
                     current_project_id: scope.current_id(),
                     topics: req
                         .topics
@@ -2798,6 +2822,10 @@ impl Service {
         if let Some(task) = team_task {
             match task.await {
                 Ok(Ok(mut hits)) => {
+                    // The team's memory is seen within the same reach.
+                    if let Some(r) = &reach {
+                        hits.retain(|h| r.allows(&h.project));
+                    }
                     if precise {
                         withhold_from_judge(&self.settings, &mut hits);
                     }
@@ -2873,6 +2901,11 @@ impl Service {
             for h in &mut out.hits {
                 h.cloud_ok = Some(allowed.contains(&h.project));
             }
+        }
+        // What is out of a bounded session's reach is not in the answer at all, as a label
+        // either (the related memories of a link, and anything the filters above let by).
+        if let Some(r) = &reach {
+            crate::bounds::bound_search(&mut out, r);
         }
         // Read guard A2: after the ranking and the judge, before the pack (§2.1).
         let chat = if explicit {
@@ -3367,13 +3400,26 @@ impl Service {
         let marks = self.marks_for(aud).await;
         let max_tokens = req.max_tokens.unwrap_or(limits::DEFAULT_CONTEXT_TOKENS);
         let explicit = explicit_slug(req.project.as_deref()).is_some();
+        // A session with bounded reads (AL-2): only its reach, and no part from outside it.
+        let reach = self.reach_for(aud, Some(req.scope())).await?;
+        Self::check_named(reach.as_ref(), req.project.as_deref(), "context")?;
+        let parts = alice_core::context::Parts {
+            preferences: reach.as_ref().is_none_or(|r| r.global),
+            reviews: reach.is_none(),
+        };
         let choice = self.choose(req.scope()).await?;
         let own_chat = if explicit && matches!(&marks, Ok(m) if !m.projects.is_empty()) {
             self.chat_of(req.scope()).await
         } else {
             None
         };
-        let team_task = self.start_team_context(&req, &choice, max_tokens);
+        // The team's briefing of a project has the team's general preferences in it: only a
+        // session that may read the general memory gets it.
+        let team_task = if parts.preferences {
+            self.start_team_context(&req, &choice, max_tokens)
+        } else {
+            None
+        };
         let (mode, fault, who) = (
             self.settings().gate.mode,
             self.opts.gate_fault.clone(),
@@ -3382,6 +3428,11 @@ impl Service {
         let (guard, mut out, shown, verdicts) = self
             .read(move |c| {
                 let scope = ProjectResolver::read_scope(c, choice, explicit)?;
+                if let Some(r) = &reach
+                    && !r.allows(&scope.project.slug)
+                {
+                    return Err(r.refusal("context"));
+                }
                 let chat = if explicit {
                     own_chat
                 } else {
@@ -3398,12 +3449,13 @@ impl Service {
                     v.held()
                 };
                 // A placeholder project (never written to) gets the hint and the global preferences.
-                let (text, shown) = alice_core::context::build_gated(
+                let (text, shown) = alice_core::context::build_bounded(
                     c,
                     &scope.project,
                     max_tokens,
                     chrono::Utc::now(),
                     &hold,
+                    parts,
                 )?;
                 let verdicts = verdicts.into_inner();
                 Ok((
@@ -4002,7 +4054,10 @@ impl Service {
     /// item the gate fails on comes without its content.
     pub async fn get_for(&self, req: GetRequest, aud: &Audience) -> Result<Released<GetResponse>> {
         let guard = self.guard_for(&aud.clone().at(None), None).await?;
-        let mut out = self.get(req).await?;
+        // A session with bounded reads (AL-2): an id out of its reach is one nothing has.
+        let reach = self.reach_for(aud, None).await?;
+        let mut out = self.get_within(req, reach).await?;
+        // (The links left in a bounded answer name only memories within its reach.)
         if guard.passes_all() && aud.channel == Channel::Http {
             self.fill_link_projects(&mut out).await;
         }
@@ -4040,9 +4095,16 @@ impl Service {
         aud: &Audience,
     ) -> Result<Released<FactsResponse>> {
         let guard = self.guard_for(aud, None).await?;
+        let reach = self.reach_for(aud, None).await?;
         let mut out = self.facts(req).await?;
+        let mut bounded = false;
+        if let Some(r) = &reach {
+            let before = out.facts.len();
+            self.bound_facts(r, &mut out.facts).await;
+            bounded = out.facts.len() != before;
+        }
         let verdicts = self.gate_facts(&guard, &mut out.facts, &out.entity).await;
-        if verdicts.values().any(|v| v.0 == Outcome::Held) {
+        if bounded || verdicts.values().any(|v| v.0 == Outcome::Held) {
             out.text = facts_text(&out.entity, &out.facts);
         }
         self.record_json_with(aud, None, GatePath::P7, &out, verdicts);
@@ -4102,11 +4164,26 @@ impl Service {
     /// (P8, §2.7: a write is not a request to read).
     pub async fn update_for(
         &self,
-        req: UpdateRequest,
+        mut req: UpdateRequest,
         aud: &Audience,
     ) -> Result<Released<MemoryFull>> {
         let guard = self.guard_for(aud, None).await?;
+        self.bound_update(&mut req, aud).await?;
         let mut out = self.update(req).await?;
+        if let Some(r) = self.reach_for(aud, None).await? {
+            // As `get`: the links of a memory the session sees name only memories it may see.
+            let others: Vec<String> = out.links.iter().map(|l| l.id.clone()).collect();
+            let ok: std::collections::HashSet<String> = self
+                .read(move |c| {
+                    Ok(memories::get_many(c, &others)?
+                        .into_iter()
+                        .filter(|m| r.allows(&m.project))
+                        .map(|m| m.id)
+                        .collect())
+                })
+                .await?;
+            out.links.retain(|l| ok.contains(&l.id));
+        }
         let mut verdicts = Verdicts::new();
         if !guard.passes_all() {
             let m = &out.memory;
@@ -4126,6 +4203,7 @@ impl Service {
         req: MergeRequest,
         aud: &Audience,
     ) -> Result<Released<MergeResponse>> {
+        Self::wide(aud, "merge_memories")?;
         let guard = self.guard_for(aud, None).await?;
         Ok(guard.release(self.merge(req).await?))
     }
@@ -4137,6 +4215,7 @@ impl Service {
         req: EventsRequest,
         aud: &Audience,
     ) -> Result<Released<Vec<EventRow>>> {
+        Self::wide(aud, "the change history")?;
         let guard = self.guard_for(aud, None).await?;
         let mut out = self.events(req).await?;
         let verdicts = self.gate_events(&guard, &mut out).await;
@@ -4146,6 +4225,7 @@ impl Service {
 
     /// [`events_for`](Self::events_for) for the events of the history stream, one at a time.
     pub async fn event_for(&self, event: EventRow, aud: &Audience) -> Result<Released<EventRow>> {
+        Self::wide(aud, "the change history")?;
         let guard = self.guard_for(aud, None).await?;
         let mut out = vec![event];
         let verdicts = self.gate_events(&guard, &mut out).await;
@@ -4231,6 +4311,7 @@ impl Service {
         q: ReviewQuery,
         aud: &Audience,
     ) -> Result<Released<Vec<ReviewItem>>> {
+        Self::wide(aud, "review_list")?;
         let guard = self.guard_for(aud, None).await?;
         let mut out = self.reviews(q).await?;
         let verdicts = self.gate_reviews(&guard, &mut out).await;
@@ -4240,6 +4321,7 @@ impl Service {
 
     /// [`review`](Self::review) for `aud`, through the gate and recorded in the read log (P9).
     pub async fn review_for(&self, id: String, aud: &Audience) -> Result<Released<ReviewItem>> {
+        Self::wide(aud, "a review item")?;
         let guard = self.guard_for(aud, None).await?;
         let mut out = vec![self.review(id).await?];
         let verdicts = self.gate_reviews(&guard, &mut out).await;
@@ -4257,6 +4339,7 @@ impl Service {
         req: ResolveRequest,
         aud: &Audience,
     ) -> Result<Released<ResolveResponse>> {
+        Self::wide(aud, "review_resolve")?;
         let guard = self.guard_for(aud, None).await?;
         let ResolveResponse { review, message } = self.resolve_review(req).await?;
         let mut one = vec![review];
@@ -4321,6 +4404,7 @@ impl Service {
 
     /// [`stats`](Self::stats) for `aud`, recorded in the read log (P9: project names).
     pub async fn stats_for(&self, aud: &Audience) -> Result<Released<Stats>> {
+        Self::wide(aud, "stats")?;
         let guard = self.guard_for(aud, None).await?;
         let out = self.stats().await?;
         // Counts and project names, no item: one row with the answer's size.
@@ -4331,6 +4415,7 @@ impl Service {
 
     /// [`projects`](Self::projects) for `aud`, recorded in the read log (P9: project names).
     pub async fn projects_for(&self, aud: &Audience) -> Result<Released<Vec<ResolvedProject>>> {
+        Self::wide(aud, "the project list")?;
         let guard = self.guard_for(aud, None).await?;
         let out = self.projects().await?;
         // A project is not an item: one row with the answer's size.
@@ -4345,6 +4430,7 @@ impl Service {
         &self,
         aud: &Audience,
     ) -> Result<Released<Vec<alice_core::store::graph::ProjectCount>>> {
+        Self::wide(aud, "the project list")?;
         let guard = self.guard_for(aud, None).await?;
         let _busy = self.activity.enter();
         let out = self.read(alice_core::store::graph::project_counts).await?;
@@ -4359,6 +4445,7 @@ impl Service {
         project: Option<String>,
         aud: &Audience,
     ) -> Result<Released<Vec<alice_core::store::graph::ProjectLink>>> {
+        Self::wide(aud, "the lines between projects")?;
         let guard = self.guard_for(aud, None).await?;
         let _busy = self.activity.enter();
         let out = self
@@ -4379,6 +4466,7 @@ impl Service {
         limit: Option<usize>,
         aud: &Audience,
     ) -> Result<Released<Vec<alice_core::store::graph::EntityRow>>> {
+        Self::wide(aud, "the entity list")?;
         let guard = self.guard_for(aud, None).await?;
         let _busy = self.activity.enter();
         // A reader that does not see everything gets the entities after the gate: the search
@@ -4439,6 +4527,7 @@ impl Service {
         offset: Option<usize>,
         aud: &Audience,
     ) -> Result<Released<alice_core::store::graph::Graph>> {
+        Self::wide(aud, "the graph")?;
         let guard = self.guard_for(aud, None).await?;
         let _busy = self.activity.enter();
         let mut out = self
@@ -4539,14 +4628,24 @@ impl Service {
 
     /// Memories by id. A duplicate that was merged into another memory is answered with the
     /// survivor, and `redirects` says so (spec §5.2).
-    pub async fn get(&self, mut req: GetRequest) -> Result<GetResponse> {
+    pub async fn get(&self, req: GetRequest) -> Result<GetResponse> {
+        self.get_within(req, None).await
+    }
+
+    /// [`get`](Self::get), with only the memories and chunks within `reach` when there is one:
+    /// an id that leads to anything else is answered as missing.
+    pub(crate) async fn get_within(
+        &self,
+        mut req: GetRequest,
+        reach: Option<crate::gate::Reach>,
+    ) -> Result<GetResponse> {
         let _busy = self.activity.enter();
         let (team_ids, own): (Vec<String>, Vec<String>) = std::mem::take(&mut req.ids)
             .into_iter()
             .partition(|id| id.starts_with(TEAM_PREFIX));
         if team_ids.is_empty() {
             req.ids = own;
-            return self.get_personal(req).await;
+            return self.get_personal(req, reach).await;
         }
         let team_req = GetRequest {
             ids: team_ids
@@ -4559,9 +4658,13 @@ impl Service {
             GetResponse::default()
         } else {
             req.ids = own;
-            self.get_personal(req).await?
+            self.get_personal(req, reach.clone()).await?
         };
-        let shared = self.team_get(team_req).await?;
+        let asked = team_req.ids.clone();
+        let mut shared = self.team_get(team_req).await?;
+        if let Some(r) = &reach {
+            Self::bound_team_get(r, &asked, &mut shared);
+        }
         out.memories
             .extend(shared.memories.into_iter().map(into_team_view));
         out.missing
@@ -4575,9 +4678,16 @@ impl Service {
         Ok(out)
     }
 
-    async fn get_personal(&self, req: GetRequest) -> Result<GetResponse> {
+    async fn get_personal(
+        &self,
+        req: GetRequest,
+        reach: Option<crate::gate::Reach>,
+    ) -> Result<GetResponse> {
         self.read(move |c| {
-            let found = memories::get_many(c, &req.ids)?;
+            let within = |slug: &str| reach.as_ref().is_none_or(|r| r.allows(slug));
+            let mut found = memories::get_many(c, &req.ids)?;
+            // Out of a bounded session's reach: as if no memory had the id.
+            found.retain(|m| within(&m.project));
             let mut out = GetResponse::default();
             for id in &req.ids {
                 if !found
@@ -4603,7 +4713,21 @@ impl Service {
                     }
                     continue;
                 };
-                for (i, hop) in followed.hops.into_iter().enumerate() {
+                // Merged into a memory out of reach: the id leads nowhere the session may see.
+                if !within(&followed.last.project) {
+                    out.missing.push(asked);
+                    continue;
+                }
+                // A bounded session is told where the id leads, not through what: a memory on
+                // the way may be out of its reach.
+                let hops = match &reach {
+                    Some(_) => vec![Redirect {
+                        from: asked.clone(),
+                        to: followed.last.id.clone(),
+                    }],
+                    None => followed.hops,
+                };
+                for (i, hop) in hops.into_iter().enumerate() {
                     let hop = if i == 0 {
                         Redirect { from: asked.clone(), to: hop.to }
                     } else {
@@ -4648,12 +4772,25 @@ impl Service {
                         })
                         .optional()?;
                     match found {
+                        Some(ch) if !within(&ch.project) => still.push(id),
                         Some(ch) if !out.chunks.iter().any(|x| x.id == ch.id) => out.chunks.push(ch),
                         Some(_) => {}
                         None => still.push(id),
                     }
                 }
                 out.missing = still;
+            }
+            // The links of a memory the session sees name only memories it may see.
+            if let Some(r) = &reach {
+                for f in &mut out.memories {
+                    let others: Vec<String> = f.links.iter().map(|l| l.id.clone()).collect();
+                    let ok: std::collections::HashSet<String> = memories::get_many(c, &others)?
+                        .into_iter()
+                        .filter(|m| r.allows(&m.project))
+                        .map(|m| m.id)
+                        .collect();
+                    f.links.retain(|l| ok.contains(&l.id));
+                }
             }
             Ok(out)
         })
@@ -4794,8 +4931,25 @@ impl Service {
         .await
     }
 
-    pub async fn assert_fact(&self, mut req: AssertFactRequest) -> Result<FactOutcome> {
+    pub async fn assert_fact(&self, req: AssertFactRequest) -> Result<FactOutcome> {
+        self.assert_fact_within(req, None).await
+    }
+
+    /// [`assert_fact`](Self::assert_fact) for a session whose reads are bounded to `reach`
+    /// (`None`: not bounded): it works among the facts in reach only
+    /// ([`kg::assert_fact_within`]). The writer checks the reach in the write itself; the
+    /// source is checked here too, first, so a fact that is refused asks no judge and reads no
+    /// other project's rules.
+    pub(crate) async fn assert_fact_within(
+        &self,
+        mut req: AssertFactRequest,
+        reach: Option<kg::FactReach>,
+    ) -> Result<FactOutcome> {
         let _busy = self.activity.enter();
+        if let Some(r) = reach.clone() {
+            let fact = req.clone();
+            self.read(move |c| r.check_source(c, &fact)).await?;
+        }
         let actor = Actor::from_author(&req.author);
         // Facts belong to no project; the one a fact cites as its source (if any) sets the rules.
         let r = match req.source_memory_id.clone() {
@@ -4813,6 +4967,7 @@ impl Service {
                 actor,
                 alias: verdict.alias,
                 review: verdict.review,
+                reach,
             })
             .await?
         {
@@ -6259,6 +6414,38 @@ impl Service {
         .await
     }
 
+    /// [`health`](Self::health) for `aud`. A bounded session gets which daemon this is and
+    /// whether it serves, and nothing that is counted or reported over the whole store: the
+    /// counts, the backlogs and the capture, backup and settings state follow what happens in
+    /// projects out of its reach.
+    pub async fn health_for(&self, aud: &Audience) -> Result<Health> {
+        let h = self.health().await?;
+        if !aud.bounds.bounded() {
+            return Ok(h);
+        }
+        Ok(Health {
+            memories: 0,
+            chunks: 0,
+            projects: 0,
+            embed_backlog: 0,
+            judge_backlog: 0,
+            judge_warning: None,
+            reembed: None,
+            embedding_error: None,
+            embed_skipped_cloud: 0,
+            maintenance_warning: None,
+            reviews_open: 0,
+            spool_pending: 0,
+            last_backup: None,
+            memory_bytes: None,
+            settings_warnings: Vec::new(),
+            settings_errors: Vec::new(),
+            team_warning: None,
+            capture: None,
+            ..h
+        })
+    }
+
     pub async fn health(&self) -> Result<Health> {
         #[cfg(test)]
         self.health_reads
@@ -6364,7 +6551,20 @@ impl Service {
         q: TranscriptQuery,
         body: axum::body::Bytes,
     ) -> Result<std::result::Result<TranscriptAnswer, u64>> {
-        let report = self.capture_upload(q, body).await?;
+        self.capture_transcript_for(q, body, &Audience::internal())
+            .await
+    }
+
+    /// [`capture_transcript`](Self::capture_transcript) for `aud`: what the upload's headers
+    /// declare for its session (AL-2) is kept with the session, and a session that writes
+    /// nothing is not captured (see [`capture_upload_for`](Self::capture_upload_for)).
+    pub async fn capture_transcript_for(
+        &self,
+        q: TranscriptQuery,
+        body: axum::body::Bytes,
+        aud: &Audience,
+    ) -> Result<std::result::Result<TranscriptAnswer, u64>> {
+        let report = self.capture_upload_for(q, body, aud).await?;
         Ok(match report.behind {
             Some(cursor) => Err(cursor),
             None => Ok(report.answer()),
@@ -6389,6 +6589,20 @@ impl Service {
         q: TranscriptQuery,
         body: axum::body::Bytes,
     ) -> Result<PassReport> {
+        self.capture_upload_for(q, body, &Audience::internal())
+            .await
+    }
+
+    /// [`capture_upload`](Self::capture_upload) for `aud` (AL-2): the labels and bounds the
+    /// upload declares are kept for its session before anything is read. The pass itself asks
+    /// what is kept: a session declared to write nothing, now or by an earlier upload, is not
+    /// captured (`dropped`), and the client moves past the body.
+    pub async fn capture_upload_for(
+        &self,
+        q: TranscriptQuery,
+        body: axum::body::Bytes,
+        aud: &Audience,
+    ) -> Result<PassReport> {
         let _busy = self.activity.enter();
         let agent = alice_core::capture::AgentKind::parse(&q.agent).ok_or_else(|| {
             AliceError::invalid(format!(
@@ -6399,6 +6613,8 @@ impl Service {
         crate::capture::check_ids(&q.session, q.subagent.as_deref())?;
         crate::capture::check_event(&q.event)?;
         crate::capture::check_offset(q.offset)?;
+        self.declare_session(agent.as_str(), &q.session, aud.session.clone(), &aud.bounds)
+            .await?;
         if q.no_capture.is_some_and(|v| v != 0) {
             let uri = agent.source_uri(&q.session, q.subagent.as_deref());
             return PassReport::not_captured(uri, q.offset, &body);
@@ -6504,6 +6720,17 @@ impl Service {
                 ..ContextRequest::default()
             }
         };
+        // On a tenant the request names the project the hook's chat is in: that is the
+        // session's own place (a bounded session reads from there).
+        let placed;
+        let aud = if self.opts.tenant && aud.bounds.reads_bounded() {
+            placed = aud
+                .clone()
+                .at(crate::gate::ChatPlace::new(None, req.project.clone()));
+            &placed
+        } else {
+            aud
+        };
         let (out, items, grown) = self.context_items(req, GatePath::P2, aud).await?;
         let project = out.get().project.clone();
         // A held line is no longer than the entry it replaced, but for a bare label over a
@@ -6579,23 +6806,148 @@ impl Service {
     /// Refused (`Invalid`) for a bad notification, and on a server tenant, which cannot read the
     /// client's files.
     pub async fn capture_notify(&self, n: CaptureNotify) -> Result<()> {
+        self.capture_notify_for(n, &Audience::internal())
+            .await
+            .map(|_| ())
+    }
+
+    /// [`capture_notify`](Self::capture_notify) for `aud` (AL-2). What the session's launcher
+    /// declared, in the notice (`declared`) and in the request's headers together, is kept
+    /// for the session before its pass is queued: what is distilled from it later carries its
+    /// labels and stays within its bounds. `false`: the session writes nothing, so no pass was
+    /// queued (the declaration is kept all the same, and holds for every later notice).
+    pub async fn capture_notify_for(&self, n: CaptureNotify, aud: &Audience) -> Result<bool> {
         let _busy = self.activity.enter();
-        self.capture_notify_spooled(n)
+        self.capture_notify_declared(n, aud).await
     }
 
     /// [`capture_notify`](Self::capture_notify) for the spool drain, which is not activity.
-    pub(crate) fn capture_notify_spooled(&self, n: CaptureNotify) -> Result<()> {
+    pub(crate) async fn capture_notify_spooled(&self, n: CaptureNotify) -> Result<()> {
+        self.capture_notify_declared(n, &Audience::internal())
+            .await
+            .map(|_| ())
+    }
+
+    async fn capture_notify_declared(&self, mut n: CaptureNotify, aud: &Audience) -> Result<bool> {
         if self.opts.tenant {
             return Err(AliceError::Invalid(
                 crate::capture::TENANT_NOTIFY_REFUSAL.into(),
             ));
         }
-        match &self.capture_worker {
-            Some(w) => w.queue(n),
-            None => Err(AliceError::Other(
+        let Some(w) = &self.capture_worker else {
+            return Err(AliceError::Other(
                 "the capture worker is not running; restart the daemon".into(),
-            )),
+            ));
+        };
+        let declared = n.declared.take();
+        let job = w.job(n)?;
+        let said = declared
+            .as_ref()
+            .map(crate::gate::Bounds::from_declared)
+            .unwrap_or_default()
+            .tightened(&aud.bounds);
+        let label = declared
+            .and_then(|d| d.session)
+            .as_deref()
+            .and_then(crate::gate::declared)
+            .or_else(|| aud.session.clone());
+        self.declare_session(job.agent.as_str(), &job.session, label, &said)
+            .await?;
+        // What is kept for the session, by this notice or an earlier one (the pass asks again).
+        if self
+            .session_declared(job.agent.as_str(), &job.session)
+            .await?
+            .check_write("capture")
+            .is_err()
+        {
+            return Ok(false);
         }
+        w.notify(job);
+        Ok(true)
+    }
+
+    /// Keeps what the launcher of the session `session` of `agent` declared for it (AL-2):
+    /// `bounds`, and `label`, the session it named when that is not the agent's own id. Added
+    /// to what is kept already ([`crate::gate::Bounds::tightened`]). Nothing declared: nothing
+    /// is written. A failure fails the caller: a session is not captured while what was
+    /// declared for it cannot be kept.
+    pub(crate) async fn declare_session(
+        &self,
+        agent: &str,
+        session: &str,
+        label: Option<String>,
+        bounds: &crate::gate::Bounds,
+    ) -> Result<()> {
+        if !bounds.declared() {
+            return Ok(());
+        }
+        let label = label.filter(|l| l != session);
+        let (a, s) = (agent.to_string(), session.to_string());
+        let had = self
+            .read(move |c| alice_core::store::session_bounds::get(c, &a, &s))
+            .await?;
+        let row = crate::gate::Bounds::from_stored(had.as_ref())
+            .tightened(bounds)
+            .to_stored(
+                had.as_ref()
+                    .and_then(|h| h.label.clone())
+                    .or_else(|| label.clone()),
+            );
+        // Every hook event of a session declares the same again.
+        if had.as_ref() == Some(&row) {
+            return Ok(());
+        }
+        self.writer
+            .submit(WriteOp::DeclareSession {
+                agent: agent.to_string(),
+                session: session.to_string(),
+                label,
+                bounds: Box::new(bounds.clone()),
+            })
+            .await
+            .map(|_| ())
+    }
+
+    /// `POST /api/v1/capture/declare` (AL-2): keeps what `r` and the request's headers
+    /// declare for a session, captures nothing, and answers what is kept for it now.
+    pub async fn capture_declare(
+        &self,
+        r: CaptureDeclare,
+        aud: &Audience,
+    ) -> Result<crate::gate::Bounds> {
+        let agent = alice_core::capture::AgentKind::parse(&r.agent).ok_or_else(|| {
+            AliceError::invalid(format!(
+                "unknown agent \"{}\"; use claude-code or codex",
+                r.agent
+            ))
+        })?;
+        crate::capture::check_ids(&r.session_id, None)?;
+        let said = crate::gate::Bounds::from_declared(&r.declared).tightened(&aud.bounds);
+        let label = r
+            .declared
+            .session
+            .as_deref()
+            .and_then(crate::gate::declared)
+            .or_else(|| aud.session.clone());
+        self.declare_session(agent.as_str(), &r.session_id, label, &said)
+            .await?;
+        self.session_declared(agent.as_str(), &r.session_id).await
+    }
+
+    /// What is kept as declared for the session `session` of `agent`; nothing kept is
+    /// [`crate::gate::Bounds::default`].
+    pub async fn session_declared(
+        &self,
+        agent: &str,
+        session: &str,
+    ) -> Result<crate::gate::Bounds> {
+        let (a, s) = (agent.to_string(), session.to_string());
+        self.read(move |c| {
+            Ok(crate::gate::Bounds::from_stored(
+                alice_core::store::session_bounds::get(c, &a, &s)?.as_ref(),
+            ))
+        })
+        .await
     }
 
     /// What the local capture worker counted since the daemon started (zeros on a tenant).
@@ -6859,7 +7211,7 @@ fn screen_resolution(
 }
 
 /// The prefix of an id that lives in the team store.
-const TEAM_PREFIX: &str = "team:";
+pub(crate) const TEAM_PREFIX: &str = "team:";
 
 /// What a person is told when a shared write fails. The team store's own answer (its redaction
 /// rules' refusal, an invalid request, a missing memory) is passed on as it is; no answer, or a

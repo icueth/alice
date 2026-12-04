@@ -308,6 +308,37 @@ pub fn build_gated(
     now: DateTime<Utc>,
     hold: Hold<'_>,
 ) -> Result<(String, Vec<ContextItem>)> {
+    build_bounded(conn, project, max_tokens, now, hold, Parts::default())
+}
+
+/// The parts of a briefing that come from outside its project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Parts {
+    /// "Your preferences": the preferences of the general memory (project `global`).
+    pub preferences: bool,
+    /// "Review": how many review items wait, over every project.
+    pub reviews: bool,
+}
+
+impl Default for Parts {
+    fn default() -> Self {
+        Self {
+            preferences: true,
+            reviews: true,
+        }
+    }
+}
+
+/// [`build_gated`] with only the `parts` from outside the project that the reader may see (a
+/// session whose reads are bounded to its project).
+pub fn build_bounded(
+    conn: &Connection,
+    project: &ResolvedProject,
+    max_tokens: usize,
+    now: DateTime<Utc>,
+    hold: Hold<'_>,
+    parts: Parts,
+) -> Result<(String, Vec<ContextItem>)> {
     let pid = project.id.as_str();
     let is_global = pid == GLOBAL_ID;
     let mut out = format!("# Context · {}\n", project.slug);
@@ -355,11 +386,15 @@ pub fn build_gated(
         5,
         line,
     )?;
-    if !is_global {
+    if !is_global && parts.preferences {
         b.section("Your preferences", PREFERENCES, &[&GLOBAL_ID], 8, line)?;
     }
     b.section("Recent diary", RECENT_DIARY, &[&pid], 5, line)?;
-    let open = crate::store::reviews::count_open(conn)?;
+    let open = if parts.reviews {
+        crate::store::reviews::count_open(conn)?
+    } else {
+        0
+    };
     if open > REVIEW_ASK_MAX {
         b.text_section(
             "Review",
@@ -446,6 +481,57 @@ mod tests {
         assert!(!text.contains("trivial note"));
         let small = build(&c, &app, 60, chrono::Utc::now()).unwrap();
         assert!(estimate_tokens(&small) <= 75, "{small}");
+    }
+
+    /// A reader bounded to its project gets no part from outside it: no preferences of the
+    /// general memory, no count of the review items of every project.
+    #[test]
+    fn a_bounded_briefing_leaves_out_the_parts_from_outside_the_project() {
+        let d = tempfile::tempdir().unwrap();
+        let c = open_writer(&d.path().join("a.db")).unwrap();
+        let global = projects::upsert_project(&c, &ProjectRef::global()).unwrap();
+        let app = projects::upsert_project(
+            &c,
+            &ProjectRef {
+                key: "k".into(),
+                slug: "app".into(),
+                name: "app".into(),
+                root: None,
+                remote: None,
+            },
+        )
+        .unwrap();
+        add(&c, &app, Kind::Decision, 5, "Rust single binary");
+        add(&c, &global, Kind::Preference, 4, "Reply in Thai");
+        review_items(&c, "r", 2);
+        let now = chrono::Utc::now();
+        let whole = build_gated(&c, &app, 1_200, now, &hold_none).unwrap().0;
+        assert!(
+            whole.contains("Reply in Thai") && whole.contains("## Review"),
+            "{whole}"
+        );
+        let (same, _) = build_bounded(&c, &app, 1_200, now, &hold_none, Parts::default()).unwrap();
+        assert_eq!(same, whole, "the default parts are the briefing of before");
+        let none = Parts {
+            preferences: false,
+            reviews: false,
+        };
+        let (text, items) = build_bounded(&c, &app, 1_200, now, &hold_none, none).unwrap();
+        assert!(text.contains("Rust single binary"), "{text}");
+        assert!(
+            !text.contains("Reply in Thai") && !text.contains("Review"),
+            "{text}"
+        );
+        assert!(items.iter().all(|i| i.project == "app"), "{items:?}");
+        let prefs = Parts {
+            preferences: true,
+            reviews: false,
+        };
+        let (text, _) = build_bounded(&c, &app, 1_200, now, &hold_none, prefs).unwrap();
+        assert!(
+            text.contains("Reply in Thai") && !text.contains("## Review"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -4315,3 +4315,451 @@ async fn asking_for_a_backfilled_session_revives_its_subagents_too() {
     assert_eq!(kinds, ["decision", "fact"]);
     d.shutdown();
 }
+
+// ---------------------------------------------------------------------------------------
+// Session labels and bounds (Alula design `alice-core`, AL-2): what a session's launcher
+// declared is kept for the session, so what is distilled from it later, with no request of the
+// session's at hand, carries its labels and stays within its bounds.
+// ---------------------------------------------------------------------------------------
+
+fn declared(pairs: &[(&str, &str)]) -> SessionDeclared {
+    let get = |k: &str| {
+        pairs
+            .iter()
+            .find(|(name, _)| *name == k)
+            .map(|(_, v)| v.to_string())
+    };
+    SessionDeclared {
+        session: get("session"),
+        topics: get("topics"),
+        read_scope: get("read_scope"),
+        write: get("write"),
+        share: get("share"),
+    }
+}
+
+fn headers_audience(pairs: &[(&str, &str)]) -> alice_daemon::gate::Audience {
+    let mut h = axum::http::HeaderMap::new();
+    for (k, v) in pairs {
+        h.append(
+            axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+            axum::http::HeaderValue::from_str(v).unwrap(),
+        );
+    }
+    alice_daemon::gate::Audience::from_headers(&h)
+}
+
+impl Daemon {
+    /// What `alice hook <event>` sends for a session whose launcher declared `said`.
+    /// `true`: a pass was queued.
+    async fn notify_declared(
+        &self,
+        slug: &str,
+        session: &str,
+        path: &Path,
+        event: &str,
+        said: Option<SessionDeclared>,
+    ) -> bool {
+        self.svc
+            .capture_notify_for(
+                CaptureNotify {
+                    agent: "claude-code".into(),
+                    event: event.into(),
+                    session_id: session.into(),
+                    transcript_path: path.to_string_lossy().into_owned(),
+                    cwd: Some(self.repo(slug).to_string_lossy().into_owned()),
+                    declared: said,
+                    ..Default::default()
+                },
+                &alice_daemon::gate::Audience::internal(),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// The topics of the memory `id`, in name order.
+    fn topics(&self, id: &str) -> Vec<String> {
+        let c = self.db();
+        let mut st = c
+            .prepare("SELECT topic FROM memory_topics WHERE memory_id = ?1 ORDER BY topic")
+            .unwrap();
+        st.query_map([id], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn chunk_count(&self) -> i64 {
+        self.db()
+            .query_row("SELECT count(*) FROM chunks", [], |r| r.get(0))
+            .unwrap()
+    }
+}
+
+/// The memories distilled from a labelled session carry the session's topics, whichever way
+/// the declaration came (the hook's notice, an upload's headers); those of a session that
+/// declared nothing are as before. The author stays the agent and its own session id, which
+/// the session's best set is read by.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_labelled_sessions_distilled_memories_carry_its_topics() {
+    let d = Daemon::start(Opts::jev(), DistillScript::new(ANSWERS));
+    // The hook's notice: the declaration is in its body (it survives the spool there).
+    let t = decision_and_bugfix("lb1");
+    let path = d.write_transcript("lb1", &t);
+    let said = declared(&[
+        ("session", "pane-7"),
+        ("topics", "alula:bot:coder, alula:pane:7"),
+        ("read_scope", "project+global"),
+        ("write", "private"),
+        ("share", "deny"),
+    ]);
+    assert!(
+        d.notify_declared("shop", "lb1", &path, "session-end", Some(said))
+            .await
+    );
+    // An upload: the declaration is in its headers.
+    // (Each session holds passages of its own: the same passage is stored once.)
+    let mut t2 = Transcript::default();
+    t2.prompt("lb2-p1", "Is there anything to watch out for when the schema changes?")
+        .reply(
+            "lb2-a1",
+            "Never run the schema migration while the nightly export is writing, because the export holds a lock on the orders table and the migration then times out half way.",
+        );
+    let aud = headers_audience(&[
+        ("x-alice-session", "pane-8"),
+        ("x-alice-topics", "alula:bot:reviewer"),
+    ]);
+    d.svc
+        .capture_transcript_for(
+            TranscriptQuery {
+                agent: "claude-code".into(),
+                session: "lb2".into(),
+                offset: 0,
+                event: "session-end".into(),
+                cwd: Some(d.repo("shop").to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            Bytes::copy_from_slice(&t2.bytes),
+            &aud,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    // Nothing declared.
+    let mut t3 = Transcript::default();
+    t3.prompt("lb3-p1", "Where does the cache service run, and how do I reach it?")
+        .reply(
+            "lb3-a1",
+            "The cache service listens on port 6380 on the build host, behind the internal proxy, and it is reached through the tunnel the deploy script opens.",
+        );
+    d.send("shop", "lb3", &t3, 0, "session-end").await;
+    for s in ["lb1", "lb2", "lb3"] {
+        // The notified session's source is registered by the worker's pass, a moment later.
+        until("the session is distilled", || {
+            d.has_state(&uri(s)) && d.state(&uri(s)).state == "done"
+        })
+        .await;
+    }
+    let mems = d.distilled();
+    let of = |s: &str| -> Vec<&Distilled> {
+        mems.iter()
+            .filter(|m| m.session.as_deref() == Some(s))
+            .collect()
+    };
+    assert_eq!(of("lb1").len(), 2, "{mems:?}");
+    for m in of("lb1") {
+        assert_eq!(
+            d.topics(&m.id),
+            ["alula-bot-coder", "alula-pane-7"],
+            "{m:?}"
+        );
+        assert_eq!(m.agent.as_deref(), Some("claude-code"));
+        assert_eq!(m.project, "shop");
+    }
+    assert_eq!(of("lb2").len(), 1, "{mems:?}");
+    assert_eq!(d.topics(&of("lb2")[0].id), ["alula-bot-reviewer"]);
+    assert_eq!(of("lb3").len(), 1, "{mems:?}");
+    assert!(
+        d.topics(&of("lb3")[0].id).is_empty(),
+        "nothing declared: as before"
+    );
+    // What is kept, and the session the launcher named.
+    let kept = d.svc.session_declared("claude-code", "lb1").await.unwrap();
+    assert_eq!(kept.topics, ["alula:bot:coder", "alula:pane:7"]);
+    assert_eq!(
+        (kept.read, kept.write, kept.share),
+        (
+            alice_daemon::gate::ReadScope::ProjectGlobal,
+            alice_daemon::gate::WriteScope::Private,
+            alice_daemon::gate::Share::Deny
+        )
+    );
+    let label: Option<String> = d
+        .db()
+        .query_row(
+            "SELECT label FROM session_bounds WHERE agent = 'claude-code' AND session_id = 'lb1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(label.as_deref(), Some("pane-7"));
+    let rows: i64 = d
+        .db()
+        .query_row("SELECT count(*) FROM session_bounds", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 2, "a session that declared nothing has no row");
+    d.shutdown();
+}
+
+/// One id on both kinds of memory (docs/session-bounds.md, "One session id"): the launcher
+/// declares the agent's own session id as the session, as Alula does (it starts the agent with
+/// the id it declares). A memory the session saves by a tool call and the memories distilled
+/// from its transcript then have the same author session and the same topics.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_declared_by_the_agents_own_id_is_one_author_on_saved_and_distilled_memories() {
+    const SID: &str = "8f14e45f-ceea-467a-9575-6b6f2b8e3c21";
+    const TOPICS: &str = "alula:bot:coder, alula:pane:7";
+    let d = Daemon::start(Opts::jev(), DistillScript::new(ANSWERS));
+    // Saved by a tool call: the session and its topics come from the request's headers.
+    let aud = headers_audience(&[
+        ("x-alice-session", SID),
+        ("x-alice-topics", TOPICS),
+        ("x-alice-read-scope", "project+global"),
+        ("x-alice-write", "private"),
+        ("x-alice-share", "deny"),
+    ]);
+    let saved = d
+        .svc
+        .remember_for(
+            RememberRequest {
+                content:
+                    "The staging database is restored from the weekly dump every Monday at six."
+                        .into(),
+                title: Some("Staging database: restored every Monday".into()),
+                kind: Some(alice_core::model::Kind::Fact),
+                cwd: Some(d.repo("shop").to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            &aud,
+        )
+        .await
+        .unwrap()
+        .id
+        .expect("a new memory");
+    // Distilled: the transcript is the agent's, under the same id.
+    let t = decision_and_bugfix("own");
+    let path = d.write_transcript(SID, &t);
+    let said = declared(&[
+        ("session", SID),
+        ("topics", TOPICS),
+        ("read_scope", "project+global"),
+        ("write", "private"),
+        ("share", "deny"),
+    ]);
+    assert!(
+        d.notify_declared("shop", SID, &path, "session-end", Some(said))
+            .await
+    );
+    until("the session is distilled", || {
+        d.has_state(&uri(SID)) && d.state(&uri(SID)).state == "done"
+    })
+    .await;
+    let mut by_session: Vec<(String, String, Option<String>)> = {
+        let c = d.db();
+        let mut st = c
+            .prepare(
+                "SELECT id, origin, author_agent FROM memories
+                 WHERE author_session = ?1 AND status != 'trashed' ORDER BY seq",
+            )
+            .unwrap();
+        st.query_map([SID], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        by_session.len(),
+        3,
+        "one saved, two distilled: {by_session:?}"
+    );
+    for (id, _, _) in &by_session {
+        assert_eq!(d.topics(id), ["alula-bot-coder", "alula-pane-7"], "{id}");
+    }
+    by_session.retain(|(_, origin, _)| origin == "distill");
+    assert_eq!(by_session.len(), 2, "{by_session:?}");
+    assert!(
+        by_session
+            .iter()
+            .all(|(id, _, agent)| *id != saved && agent.as_deref() == Some("claude-code"))
+    );
+    let distilled = d.distilled();
+    assert_eq!(distilled.len(), 2);
+    assert!(
+        distilled.iter().all(|m| m.session.as_deref() == Some(SID)),
+        "{distilled:?}"
+    );
+    // The kept declaration is under the same id, so no other name is kept beside it.
+    let (rows, label): (i64, Option<String>) = d
+        .db()
+        .query_row(
+            "SELECT count(*), max(label) FROM session_bounds WHERE agent = 'claude-code' AND session_id = ?1",
+            [SID],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((rows, label), (1, None));
+    d.shutdown();
+}
+
+/// A session whose launcher declared that it writes nothing is not captured and not distilled,
+/// by whatever way its transcript comes, then and later: the hook's notice, a notice that
+/// declares nothing (the session resumed outside its launcher), an upload, a backfill. An
+/// empty or unknown value, and labels that cannot be applied, are the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_writes_nothing_is_not_captured_or_distilled() {
+    let d = Daemon::start(Opts::jev(), DistillScript::new(ANSWERS));
+    for (i, said) in [
+        declared(&[("write", "none")]),
+        declared(&[("write", "")]),
+        declared(&[("write", "everything")]),
+        declared(&[("topics", "not a name")]),
+        declared(&[("write", "private"), ("topics", "https://x.example/a")]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let s = format!("wn{i}");
+        let t = decision_and_bugfix(&s);
+        let path = d.write_transcript(&s, &t);
+        assert!(
+            !d.notify_declared("shop", &s, &path, "session-end", Some(said.clone()))
+                .await,
+            "{said:?}: no pass is queued"
+        );
+        // Later, with nothing declared: what was declared still holds.
+        for event in ["stop", "session-end", "backfill"] {
+            assert!(
+                !d.notify_declared("shop", &s, &path, event, None).await,
+                "{said:?} {event}"
+            );
+        }
+        // An upload of the same session: nothing is read, and the client moves past the body.
+        let a = d.send("shop", &s, &t, 0, "session-end").await;
+        assert_eq!(
+            (a.turns_stored, a.chunks_stored, a.next_offset),
+            (0, 0, t.len()),
+            "{said:?}"
+        );
+        assert!(!d.has_state(&uri(&s)), "{said:?}: no source is registered");
+    }
+    settle().await;
+    assert_eq!(d.chunk_count(), 0, "nothing was captured");
+    assert_eq!(
+        d.script.distill_calls(),
+        0,
+        "nothing was sent to be distilled"
+    );
+    assert!(d.distilled().is_empty());
+    d.shutdown();
+}
+
+/// A session captured before its launcher's declaration arrived (its chunks are stored) is not
+/// distilled once it is declared to write nothing, and no later pass adds to it; its end still
+/// lands, so the sweep stops passing it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_captured_session_declared_to_write_nothing_is_not_distilled() {
+    let d = Daemon::start(Opts::jev(), DistillScript::new(ANSWERS));
+    let mut t = one_decision("wl1");
+    let first = t.len();
+    d.send("shop", "wl1", &t, 0, "stop").await;
+    let stored = d.chunk_count();
+    assert!(stored > 0);
+    let kept = d
+        .svc
+        .capture_declare(
+            CaptureDeclare {
+                agent: "claude-code".into(),
+                session_id: "wl1".into(),
+                declared: declared(&[("write", "none")]),
+            },
+            &alice_daemon::gate::Audience::internal(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kept.write, alice_daemon::gate::WriteScope::Nothing);
+    // A declaration only tightens: a later one that allows writes changes nothing.
+    let kept = d
+        .svc
+        .capture_declare(
+            CaptureDeclare {
+                agent: "claude-code".into(),
+                session_id: "wl1".into(),
+                declared: declared(&[("write", "private"), ("topics", "alula:bot:coder")]),
+            },
+            &alice_daemon::gate::Audience::internal(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kept.write, alice_daemon::gate::WriteScope::Nothing);
+    t.prompt("wl1-p2", BUGFIX_PROMPT).reply("wl1-a2", BUGFIX);
+    let a = d.send("shop", "wl1", &t, first, "session-end").await;
+    assert_eq!((a.turns_stored, a.chunks_stored), (0, 0));
+    assert_eq!(d.chunk_count(), stored, "nothing more is captured");
+    assert!(d.state(&uri("wl1")).ended, "the end landed");
+    // Asked for by hand, too: the run finds the session excluded.
+    d.svc.capture_distill_now("wl1").await.unwrap();
+    until("the session is skipped", || {
+        d.state(&uri("wl1")).state == "skipped_excluded"
+    })
+    .await;
+    settle().await;
+    assert_eq!(d.script.distill_calls(), 0);
+    assert!(d.distilled().is_empty());
+    // Another agent's session with the same id is another session.
+    assert_eq!(
+        d.svc.session_declared("codex", "wl1").await.unwrap(),
+        alice_daemon::gate::Bounds::default()
+    );
+    d.shutdown();
+}
+
+/// A session bounded to its project writes nothing outside it: a preference of the user's,
+/// which goes to `global` otherwise, stays in the session's project. One that may read the
+/// general memory has it there, as a session that declared nothing does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_bound_to_its_project_distills_nothing_into_global() {
+    let d = Daemon::start(Opts::jev(), DistillScript::new(ANSWERS));
+    for (s, scope) in [("pg1", "project"), ("pg2", "project+global"), ("pg3", "")] {
+        let mut t = Transcript::default();
+        t.prompt(&format!("{s}-p1"), "Please keep the wording consistent everywhere you write.")
+            .reply(
+                &format!("{s}-a1"),
+                &format!("Understood ({s}): from now on I will always answer in British English in every project, including code comments and commit messages."),
+            );
+        let path = d.write_transcript(s, &t);
+        let said = declared(&[("read_scope", scope), ("topics", "alula:bot:coder")]);
+        assert!(
+            d.notify_declared("shop", s, &path, "session-end", Some(said))
+                .await
+        );
+        until("the session is distilled", || {
+            d.has_state(&uri(s)) && d.state(&uri(s)).state == "done"
+        })
+        .await;
+    }
+    let mems = d.distilled();
+    let project = |s: &str| {
+        mems.iter()
+            .find(|m| m.session.as_deref() == Some(s))
+            .unwrap_or_else(|| panic!("{s}: {mems:?}"))
+            .project
+            .clone()
+    };
+    assert_eq!(project("pg1"), "shop", "bounded to its project");
+    assert_eq!(project("pg2"), "global");
+    assert_eq!(project("pg3"), "shop", "an empty scope is the strictest");
+    for m in &mems {
+        assert_eq!(d.topics(&m.id), ["alula-bot-coder"], "{m:?}");
+    }
+    d.shutdown();
+}

@@ -268,6 +268,10 @@ pub enum WriteOp {
         /// Created with the fact: the judge saw a similar predicate but was not sure enough to
         /// map it.
         review: Option<NewReview>,
+        /// The facts the writing session may touch, when its reads are bounded (AL-2): checked
+        /// here, in the write, against the predicate the vocabulary resolves to and the facts
+        /// as they are now.
+        reach: Option<kg::FactReach>,
     },
     /// Reverse an event (and its group); a changed target yields a review item instead.
     Undo {
@@ -451,6 +455,16 @@ pub enum WriteOp {
     CaptureStateUpdate {
         source_id: String,
         change: CaptureChange,
+    },
+    /// What the launcher of the session `session` of `agent` declared for it (AL-2,
+    /// [`crate::gate::Bounds`]), kept with what was declared before: a declaration only ever
+    /// tightens. `label` is the session the launcher named, kept when none was. Answers
+    /// `Count`: 1 when the kept row changed.
+    DeclareSession {
+        agent: String,
+        session: String,
+        label: Option<String>,
+        bounds: Box<crate::gate::Bounds>,
     },
     Shutdown,
 }
@@ -1259,6 +1273,7 @@ fn assert_fact(
     actor: &Actor,
     alias: Option<(String, String)>,
     review: Option<NewReview>,
+    reach: Option<&kg::FactReach>,
     st: &mut State,
 ) -> Result<WriteOutcome> {
     st.matcher = None; // the entity list may change
@@ -1299,7 +1314,7 @@ fn assert_fact(
     for id in &open {
         befores.push((id.as_str(), snap_relation(conn, id)?));
     }
-    let out = kg::assert_fact(conn, fact, st.hlc.tick())?;
+    let out = kg::assert_fact_within(conn, fact, st.hlc.tick(), reach)?;
     for (id, before) in befores {
         let after = snap_relation(conn, id)?;
         if after != before {
@@ -2197,6 +2212,27 @@ fn capture_slice(conn: &Connection, slice: Box<CaptureSlice>, st: &mut State) ->
     }))
 }
 
+/// `WriteOp::DeclareSession`: the session's kept declaration with `bounds` added to it
+/// ([`crate::gate::Bounds::tightened`]); 1 when the row changed.
+fn declare_session(
+    conn: &Connection,
+    agent: &str,
+    session: &str,
+    label: Option<String>,
+    bounds: &crate::gate::Bounds,
+) -> Result<usize> {
+    use alice_core::store::session_bounds;
+    let had = session_bounds::get(conn, agent, session)?;
+    let row = crate::gate::Bounds::from_stored(had.as_ref())
+        .tightened(bounds)
+        .to_stored(had.as_ref().and_then(|h| h.label.clone()).or(label));
+    if had.as_ref() == Some(&row) {
+        return Ok(0);
+    }
+    session_bounds::put(conn, agent, session, &row)?;
+    Ok(1)
+}
+
 /// `WriteOp::CaptureStateUpdate`: the rows changed (0: no such capture source).
 fn capture_state_update(
     conn: &Connection,
@@ -2263,7 +2299,8 @@ fn apply(
             actor,
             alias,
             review,
-        } => assert_fact(conn, &fact, &actor, alias, review, st)?,
+            reach,
+        } => assert_fact(conn, &fact, &actor, alias, review, reach.as_ref(), st)?,
         WriteOp::Undo { event_id, actor } => undo(conn, &event_id, &actor, st)?,
         WriteOp::ResolveReview {
             id,
@@ -2542,6 +2579,12 @@ fn apply(
         WriteOp::CaptureStateUpdate { source_id, change } => {
             WriteOutcome::Count(capture_state_update(conn, &source_id, &change)?)
         }
+        WriteOp::DeclareSession {
+            agent,
+            session,
+            label,
+            bounds,
+        } => WriteOutcome::Count(declare_session(conn, &agent, &session, label, &bounds)?),
         WriteOp::Shutdown => WriteOutcome::Done,
     };
     Ok(Applied::Done(outcome))
@@ -4191,6 +4234,7 @@ mod tests {
             actor: Actor::User,
             alias: None,
             review: None,
+            reach: None,
         })
         .unwrap();
         let seq = store("Hostlink reconnects after sleep");
@@ -4461,6 +4505,7 @@ mod tests {
                 actor: Actor::User,
                 alias: None,
                 review: None,
+                reach: None,
             })
             .unwrap();
         }
@@ -4481,6 +4526,7 @@ mod tests {
             actor: Actor::Agent("codex".into()),
             alias: None,
             review: None,
+            reach: None,
         })
         .unwrap();
         let n: i64 = f.read("SELECT count(*) FROM events", []);
@@ -4496,6 +4542,7 @@ mod tests {
             actor: Actor::Agent("codex".into()),
             alias: None,
             review: None,
+            reach: None,
         });
         assert!(
             matches!(ended, Ok(WriteOutcome::Fact(ref o)) if o.ended == 1),
@@ -5136,6 +5183,7 @@ mod tests {
                 actor: Actor::User,
                 alias: None,
                 review: None,
+                reach: None,
             })
             .unwrap();
         }
@@ -5621,6 +5669,7 @@ mod tests {
                 actor: Actor::User,
                 alias: None,
                 review: None,
+                reach: None,
             })
             .unwrap();
         }

@@ -1596,6 +1596,226 @@ async fn a_query_whose_own_project_the_person_denies_sends_nothing_to_the_grader
 }
 
 // ---------------------------------------------------------------------------------------
+// Session bounds and the team store (Alula design `alice-core`, task AL-2).
+// ---------------------------------------------------------------------------------------
+
+/// The audience of a session on a tenant that declares `pairs`, in the chat of `project`.
+fn bounded(pairs: &[(&str, &str)], project: &str) -> alice_daemon::gate::Audience {
+    let mut h = axum::http::HeaderMap::new();
+    for (k, v) in pairs {
+        h.append(
+            axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+            axum::http::HeaderValue::from_str(v).unwrap(),
+        );
+    }
+    alice_daemon::gate::Audience::from_headers(&h).at(alice_daemon::gate::ChatPlace::new(
+        None,
+        Some(project.to_string()),
+    ))
+}
+
+/// A session bounded to its project gets the team's memories of that project only: not another
+/// project's through recall, context, an id or an edit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bounded_session_gets_only_its_projects_team_memories() {
+    let s = Server::start_with_team(&["ann", "bob"]).await;
+    let mine = share(
+        &s,
+        "ann",
+        "wiki",
+        "Quokka rollout checklist",
+        "The quokka rollout checklist lives in the wiki",
+    )
+    .await;
+    let other = share(
+        &s,
+        "ann",
+        "payroll",
+        "Quokka payroll CANARYPAYROLL",
+        "The quokka payroll run CANARYPAYROLL is on the 25th",
+    )
+    .await;
+    let bob = &s.tenant("bob").svc;
+    // Nothing declared: both, as before.
+    let all = bob
+        .recall_for(
+            recall_in("quokka", None, Some("wiki")),
+            &bounded(&[], "wiki"),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        serde_json::to_string(&all)
+            .unwrap()
+            .contains("CANARYPAYROLL"),
+        "{all:?}"
+    );
+    for scope in ["project", "project+global"] {
+        let aud = bounded(&[("x-alice-read-scope", scope)], "wiki");
+        let r = bob
+            .recall_for(recall_in("quokka", None, Some("wiki")), &aud)
+            .await
+            .unwrap()
+            .into_inner();
+        let body = serde_json::to_string(&r).unwrap();
+        assert!(!body.contains("CANARYPAYROLL"), "{scope}: {body}");
+        assert!(body.contains("Quokka rollout checklist"), "{scope}: {body}");
+        // The team's project by name.
+        let e = bob
+            .recall_for(recall_in("quokka", Some("payroll"), Some("wiki")), &aud)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("names a project outside"), "{e}");
+        // The context of its project: no other project's team memory.
+        let ctx = bob
+            .context_for(
+                ContextRequest {
+                    project_hint: Some("wiki".into()),
+                    ..Default::default()
+                },
+                &aud,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!ctx.text.contains("CANARYPAYROLL"), "{scope}: {}", ctx.text);
+        // By id: the other project's team memory is an id nothing has.
+        let got = bob
+            .get_for(
+                GetRequest {
+                    ids: vec![other.clone(), mine.clone()],
+                    include_provenance: false,
+                },
+                &aud,
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        let body = serde_json::to_string(&got).unwrap();
+        assert!(!body.contains("CANARYPAYROLL"), "{scope}: {body}");
+        assert_eq!(got.memories.len(), 1, "{body}");
+        assert_eq!(got.missing, vec![other.clone()], "{body}");
+    }
+    // Its author, bounded to another project, cannot edit or supersede it.
+    let ann = &s.tenant("ann").svc;
+    let aud = bounded(&[("x-alice-read-scope", "project")], "wiki");
+    let e = ann
+        .update_for(edit(&other, "overwritten", "cursor"), &aud)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("check the id") && !e.contains("CANARYPAYROLL"),
+        "{e}"
+    );
+    let mut req = shared("A newer quokka note for the wiki", Some("cursor"));
+    req.project_hint = Some("wiki".into());
+    req.supersedes = vec![other.clone(), other.trim_start_matches("team:").to_string()];
+    let r = ann.remember_for(req, &aud).await.unwrap();
+    assert!(r.shared);
+    let after = ann
+        .get(GetRequest {
+            ids: vec![other.clone()],
+            include_provenance: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        after.memories[0].memory.status,
+        alice_core::model::Status::Active,
+        "the other project's team memory is not superseded"
+    );
+    assert!(
+        ann.update_for(edit(&mine, "the wiki, page 2", "cursor"), &aud)
+            .await
+            .is_ok()
+    );
+}
+
+/// `X-Alice-Share: deny` or `X-Alice-Write: private`: nothing of the session reaches the team
+/// store, a credential included; its own store still takes it (redacted as always).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_may_not_share_writes_nothing_to_the_team_store() {
+    let s = Server::start_with_team(&["ann", "bob"]).await;
+    let ann = &s.tenant("ann").svc;
+    let mine = share(
+        &s,
+        "ann",
+        "wiki",
+        "Quokka note",
+        "The quokka note of the wiki",
+    )
+    .await;
+    let team_home = &s.team.as_ref().unwrap().home;
+    let before = stored(team_home);
+    let secret = concat!(
+        "the deploy token is sk-ant-api03-",
+        "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWxYz"
+    );
+    for pairs in [
+        vec![("x-alice-share", "deny")],
+        vec![("x-alice-share", "")],
+        vec![("x-alice-share", "allow"), ("x-alice-share", "deny")],
+        vec![("x-alice-write", "private")],
+    ] {
+        let aud = bounded(&pairs, "wiki");
+        let mut req = shared(secret, Some("cursor"));
+        req.project_hint = Some("wiki".into());
+        let e = ann.remember_for(req, &aud).await.unwrap_err().to_string();
+        assert!(
+            e.contains("may not write to the shared team memory") && !e.contains("sk-ant"),
+            "{pairs:?}: {e}"
+        );
+        // A shared memory cannot be changed either, even by its author's session.
+        for req in [
+            edit(&mine, secret, "cursor"),
+            UpdateRequest {
+                id: mine.clone(),
+                update: MemoryUpdate {
+                    action: UpdateAction::Forget,
+                    ..Default::default()
+                },
+                author: Author::default(),
+            },
+        ] {
+            let e = ann.update_for(req, &aud).await.unwrap_err().to_string();
+            assert!(e.contains("shared team memory"), "{pairs:?}: {e}");
+        }
+        assert_eq!(
+            stored(team_home),
+            before,
+            "{pairs:?}: the team store is as it was"
+        );
+    }
+    let team_db = rusqlite::Connection::open_with_flags(
+        team_home.db(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let with_secret: i64 = team_db
+        .query_row(
+            "SELECT (SELECT count(*) FROM memories WHERE body LIKE '%deploy token%')
+                  + (SELECT count(*) FROM events
+                     WHERE coalesce(before_json, '') || coalesce(after_json, '')
+                           LIKE '%deploy token%')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(with_secret, 0);
+    // With sharing allowed it goes through, as before.
+    let mut req = shared("A shared quokka note", Some("cursor"));
+    req.project_hint = Some("wiki".into());
+    let r = ann
+        .remember_for(req, &bounded(&[("x-alice-share", "allow")], "wiki"))
+        .await
+        .unwrap();
+    assert!(r.shared);
+}
+
+// ---------------------------------------------------------------------------------------
 // AL-5: the team list and "share with the team" through a person's own daemon.
 // ---------------------------------------------------------------------------------------
 

@@ -929,6 +929,40 @@ pub struct CaptureNotify {
     /// SessionEnd's `reason`.
     #[serde(default)]
     pub reason: Option<String>,
+    /// What the session's launcher declared for it (AL-2), as the hook found it in its
+    /// environment. A notice waits in the spool without its request's headers, so the hook
+    /// says it here too. Absent: nothing declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared: Option<SessionDeclared>,
+}
+
+/// `POST /api/v1/capture/declare` (AL-2): what the launcher of one agent session declared for
+/// it, for the daemon to keep. Nothing is captured.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CaptureDeclare {
+    /// `claude-code` or `codex`.
+    pub agent: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub declared: SessionDeclared,
+}
+
+/// A session's labels and bounds as its launcher declared them (`ALICE_SESSION`,
+/// `ALICE_TOPICS`, `ALICE_READ_SCOPE`, `ALICE_WRITE`, `ALICE_SHARE`), each as it was set: the
+/// daemon reads them as it reads the `X-Alice-*` headers (`alice_daemon::gate::Bounds`), so a
+/// value it does not know is the strictest one. A field left out was not declared.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionDeclared {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topics: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<String>,
 }
 
 fn null_as_empty<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {

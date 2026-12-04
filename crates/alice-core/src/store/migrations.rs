@@ -28,6 +28,7 @@ pub const CURRENT_VERSION: i64 = 8;
 const ADDITIVE: &[&str] = &[
     include_str!("sql/additive_gate_log.sql"),
     include_str!("sql/additive_gate_labels.sql"),
+    include_str!("sql/additive_session_bounds.sql"),
 ];
 
 // CURRENT_VERSION must name the newest migration.

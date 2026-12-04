@@ -383,6 +383,7 @@ fn notice(agent: BackfillAgent, f: &Found) -> CaptureNotify {
         agent_transcript_path: subagent.then(|| f.path.to_string_lossy().into_owned()),
         source: None,
         reason: None,
+        declared: None,
     }
 }
 

@@ -284,6 +284,11 @@ fn spawn_detached_with_env(
         .open(log)?;
     let err = out.try_clone()?;
     let mut cmd = Command::new(exe);
+    // The daemon is the person's, whoever's session happened to start it: one session's labels
+    // and bounds (AL-2) are not the daemon's own.
+    for k in crate::gate::BOUNDS_ENV {
+        cmd.env_remove(k);
+    }
     cmd.args(args)
         .envs(env.iter().copied())
         .stdin(Stdio::null())
@@ -415,7 +420,7 @@ impl DaemonClient {
                 token,
                 recall_wait,
                 instance: info.instance,
-                audience: Vec::new(),
+                audience: env_bounds().headers(),
             })
     }
 
@@ -431,7 +436,7 @@ impl DaemonClient {
                 token,
                 recall_wait: crate::config::recall_wait_for(home),
                 instance: info.instance,
-                audience: Vec::new(),
+                audience: env_bounds().headers(),
             })
     }
 
@@ -946,6 +951,12 @@ impl DaemonClient {
         let _queued: serde_json::Value = self.call("/api/v1/capture/notify", n, timeout).await?;
         Ok(())
     }
+    /// `POST /api/v1/capture/declare` (`alice hook`, AL-2): the daemon keeps what the
+    /// session's launcher declared for it, and captures nothing.
+    pub async fn capture_declare(&self, r: &CaptureDeclare, timeout: Duration) -> Result<()> {
+        let _kept: serde_json::Value = self.call("/api/v1/capture/declare", r, timeout).await?;
+        Ok(())
+    }
     /// `GET /api/v1/capture/briefing`: the SessionStart briefing, or `None` when there is none to
     /// give (`204`: `capture.briefing` is off, or the session is resumed or forked).
     pub async fn capture_briefing(
@@ -1128,13 +1139,36 @@ fn spool_cause(e: &AliceError) -> Option<(String, String)> {
     }
 }
 
+/// The bounds this process's environment declares (AL-2). Every [`DaemonClient`] sends them
+/// with each call, whatever else it declares: a program started inside a bounded session (the
+/// `alice` CLI in the agent's shell, a hook) is bounded as the session is.
+pub(crate) fn env_bounds() -> crate::gate::Bounds {
+    crate::gate::Bounds::from_vars(crate::gate::env_text)
+}
+
 /// `remember` through `client` (or the reason there is none), spooled when the daemon is
 /// unavailable; a spooled reply says why.
+///
+/// `aud` is the session the write is for (AL-2). A daemon applies its labels and bounds from
+/// the headers `client` declares; a queued write is applied later by the daemon itself, for no
+/// session, so what can be decided here is decided before it is queued: writes that are off or
+/// shared are refused, the labels are put on, and a write that names a project or supersedes a
+/// memory for a session with bounded reads is refused rather than queued unchecked.
 pub(crate) async fn remember_via(
     home: &AliceHome,
     client: std::result::Result<DaemonClient, Unavailable>,
-    req: RememberRequest,
+    mut req: RememberRequest,
+    aud: &crate::gate::Audience,
 ) -> Result<RememberResponse> {
+    let bounds = &aud.bounds;
+    bounds.check_write("remember")?;
+    if req.shared {
+        bounds.check_shared("remember")?;
+    }
+    if let Some(s) = &aud.session {
+        req.author.session = Some(s.clone());
+    }
+    req.topics = bounds.stamp_topics(&req.topics);
     // A shared write goes to the team store through the daemon; it is never queued here.
     if req.shared {
         return match client {
@@ -1154,6 +1188,14 @@ pub(crate) async fn remember_via(
         },
         Err(u) => (u.to_string(), u.queued_note()),
     };
+    if bounds.reads_bounded()
+        && (req.project.as_deref().is_some_and(|p| !p.trim().is_empty())
+            || !req.supersedes.is_empty())
+    {
+        return Err(AliceError::Other(format!(
+            "{cause}; nothing was saved: this session is bounded to its project, and a memory that names a project or supersedes another cannot be checked while the memory service is away. Retry, or save it without `project` and `supersedes`"
+        )));
+    }
     // Redacted first: the daemon checks the length of the redacted text, and so does this.
     let req = redacted_for_spool(home, req).await?;
     check_remember(&req)?;
@@ -1173,8 +1215,10 @@ pub async fn remember_or_spool(
     launcher: &Launcher,
     req: RememberRequest,
 ) -> Result<RememberResponse> {
+    // The session this process was launched for (AL-2): its labels and bounds.
+    let aud = crate::gate::Audience::from_env(crate::gate::Channel::Cli, "");
     let client = DaemonClient::try_connect(home, launcher, WRITE_WAIT).await;
-    remember_via(home, client, req).await
+    remember_via(home, client, req, &aud).await
 }
 
 /// Like `remember_or_spool`; a spooled ingest reports `inserted: 0`.
@@ -1184,6 +1228,8 @@ pub async fn ingest_or_spool(
     req: IngestRequest,
 ) -> Result<IngestOutcome> {
     alice_core::store::sources::validate_chunks(&req.chunks)?;
+    // A queued ingest is applied later for no session: a bounded one is refused here.
+    crate::gate::refuse_bounded(&env_bounds(), "ingest")?;
     let cause = match DaemonClient::try_connect(home, launcher, WRITE_WAIT).await {
         Ok(c) => match c.ingest(&req).await {
             Err(e) => match spool_cause(&e) {

@@ -625,6 +625,7 @@ except the two public scripts.
 |---|---|
 | `POST /api/v1/capture/notify` | A local hook's notice (`202`). Refused on a server tenant (`400`) |
 | `POST /api/v1/capture/transcript` | A tenant upload of transcript bytes (below); its own 8 MiB body limit |
+| `POST /api/v1/capture/declare` | `{"agent": …, "session_id": …, "declared": {…}}`: keeps what a session's launcher declared for it ([session-bounds.md](session-bounds.md)) and captures nothing (`200`) |
 | `GET /api/v1/capture/status` | The capture switch, distillation, and the 50 newest sessions; `tenant: true` on a server |
 | `POST /api/v1/capture/distill` | `{"session_id": …}` or `{"source_id": …}`: distil it now (`200 {"due": [uri…]}`, `404` when nothing is captured under it) |
 | `GET /api/v1/capture/briefing?source=…&project=…` | The SessionStart briefing as `text/plain` (at most 10,000 characters); `204` when `capture.briefing` is off or `source` is `resume` or `fork` |
