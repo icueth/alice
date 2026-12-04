@@ -1888,6 +1888,13 @@ mod tests {
             left,
             "beta's and the general fact are still current"
         );
+        // A retried `supersede` of the value that is current keeps it, as for any writer.
+        let again = bounded(&with("host-a", FactAction::Supersede, Some(&a1)), &reach).unwrap();
+        assert_eq!(
+            (again.relation_id.as_deref(), again.ended),
+            (Some(newer.as_str()), 0)
+        );
+        assert_eq!(open(), left);
 
         // `end` of a fact out of reach ends nothing; of its own, its own.
         for o in ["host-b", "host-g"] {
