@@ -412,10 +412,10 @@ fn builtin_detectors() -> Vec<Detector> {
             secret_value,
         ),
         // A password said in Thai: "รหัสผ่านเครื่อง staging คือ <value>" / "พาสเวิร์ด: <value>". The
-        // keyword, up to 40 characters of the same line, then คือ, เป็น, `:` or `=`.
+        // keyword, up to 40 characters of the same line (never across a quote or bracket, so prose in one JSON string cannot run into the next field), then คือ, เป็น, `:` or `=`.
         d(
             "password_assignment",
-            r#"(?:รหัสผ่าน|รหัส|พาสเวิร์ด|พาสเวิด|พาส|ยูสเซอร์|ยูเซอร์)[^\n]{0,40}?(?:คือ|เป็น|[:=])\s*["']?([^\s"',;]{6,})"#,
+            r#"(?:รหัสผ่าน|รหัส|พาสเวิร์ด|พาสเวิด|พาส|ยูสเซอร์|ยูเซอร์)[^\n"{}\[\]]{0,40}?(?:คือ|เป็น|[:=])\s*["']?([^\s"',;]{6,})"#,
             1,
             thai_secret_value,
         ),
@@ -1416,6 +1416,8 @@ mod tests {
             "ตั้งรหัสผ่านให้ยาวและเดาไม่ได้ เป็นวิธีที่ดี",
             "รหัสไปรษณีย์ของบ้านคือ 10110 ครับ",
             "ยูสเซอร์ใหม่เป็นพนักงานฝ่ายขาย",
+            // prose in one JSON string must not run into the next field (s25.jsonl)
+            r#"{"text":"รหัสไปรษณีย์เป็น key ครับ"}],"stop_reason":"tool_use"}"#,
         ] {
             let out = r.apply(prose);
             assert!(out.found.is_empty(), "{prose}: {out:?}");
