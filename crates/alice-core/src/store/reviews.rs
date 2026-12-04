@@ -334,6 +334,23 @@ fn subject_ids(t: ReviewType, p: &serde_json::Value) -> Vec<String> {
     ids
 }
 
+/// The memory ids each open review item is about (for counting what waits per project).
+pub fn open_subjects(conn: &Connection) -> Result<Vec<Vec<String>>> {
+    let mut stmt =
+        conn.prepare("SELECT type, payload_json FROM review_items WHERE status = 'open'")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (t, payload) = row?;
+        let Some(t) = ReviewType::parse(&t) else {
+            continue;
+        };
+        let p: serde_json::Value = serde_json::from_str(&payload).unwrap_or_default();
+        out.push(subject_ids(t, &p));
+    }
+    Ok(out)
+}
+
 const COLS: &str =
     "id, type, payload_json, confidence, status, created_at, resolved_at, resolved_by, resolution";
 

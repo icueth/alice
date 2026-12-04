@@ -7,6 +7,7 @@ pub mod embeddings;
 pub mod events;
 pub mod fts;
 pub mod gate_labels;
+pub mod graph;
 pub mod history;
 pub mod import;
 pub mod judge;
