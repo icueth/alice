@@ -400,7 +400,6 @@ async fn a_credential_is_never_shared() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// T-509 security review of T-494 (AL-4). A test marked `#[ignore = "T-509 F…"]` fails on
 // 0c81f4b and proves that finding; the others pass and prove what holds.
 
 /// Marks memory `id` sensitive (held from every general read), as `alice label <id> sensitive`.
@@ -433,7 +432,6 @@ fn add_fact(c: &rusqlite::Connection, subject: &str, predicate: &str, object: &s
 /// F1: a fact whose source memory is held keeps its predicate on the graph's fact edge, while
 /// `/facts/query` holds the same fact (its predicate becomes `held`).
 #[tokio::test]
-#[ignore = "T-509 F1: fails on 0c81f4b (the graph shows a held fact's predicate)"]
 async fn review_a_fact_from_a_held_memory_shows_no_predicate_in_the_graph() {
     let s = Srv::start().await;
     let open = s
@@ -473,7 +471,6 @@ async fn review_a_fact_from_a_held_memory_shows_no_predicate_in_the_graph() {
 /// use answers a row (blank name) to a substring that is in it and none to one that is not,
 /// so it can be read back one character at a time.
 #[tokio::test]
-#[ignore = "T-509 F2: fails on 0c81f4b (entities?q= is an oracle for held names)"]
 async fn review_entity_search_is_no_oracle_for_a_held_name() {
     let s = Srv::start().await;
     let held = s.remember("beta", "Held", "held body").await;

@@ -2353,9 +2353,13 @@ impl Service {
             .chain(std::iter::once(&m.body))
             .chain(m.topics.iter())
         {
-            for d in r.apply(text).found {
-                if !found.contains(&d) {
-                    found.push(d);
+            // Also the text with invisible characters and grouping removed: a credential
+            // written to get past the detectors is still one to the team.
+            for variant in alice_core::redact::screen_variants(text) {
+                for d in r.apply(&variant).found {
+                    if !found.contains(&d) {
+                        found.push(d);
+                    }
                 }
             }
         }
@@ -4370,36 +4374,48 @@ impl Service {
     ) -> Result<Released<Vec<alice_core::store::graph::EntityRow>>> {
         let guard = self.guard_for(aud, None).await?;
         let _busy = self.activity.enter();
+        // A reader that does not see everything gets the entities after the gate: the search
+        // runs over a wider page, and a row whose every mention is held is not returned at all
+        // (not even nameless), so a name cannot be guessed from what comes back.
+        let want = limit
+            .unwrap_or(50)
+            .clamp(1, alice_core::store::graph::MAX_LIMIT);
+        let fetch = if guard.passes_all() {
+            want
+        } else {
+            alice_core::store::graph::MAX_LIMIT
+        };
         let mut out = self
             .read(move |c| {
-                alice_core::store::graph::entities(c, q.as_deref(), project.as_deref(), limit)
+                alice_core::store::graph::entities(c, q.as_deref(), project.as_deref(), Some(fetch))
             })
             .await?;
         if !guard.passes_all() {
-            let names: Vec<(String, Vec<String>)> = {
-                let ids: Vec<String> = out.iter().map(|e| e.id.clone()).collect();
-                self.read(move |c| entity_memories(c, &ids))
-                    .await
-                    .unwrap_or_default()
-            };
-            let mem: Vec<String> = names.iter().flat_map(|(_, m)| m.clone()).collect();
-            let subjects = self
-                .side_read("entities", move |c| subjects_of(c, &mem))
+            let ids: Vec<String> = out.iter().map(|e| e.id.clone()).collect();
+            let side = self
+                .side_read("entities", move |c| {
+                    let em = entity_memories(c, &ids)?;
+                    let all: Vec<String> = em.iter().flat_map(|(_, m)| m.clone()).collect();
+                    Ok((subjects_of(c, &all)?, em))
+                })
                 .await;
-            for e in &mut out {
-                let seen = match (&subjects, names.iter().find(|(i, _)| *i == e.id)) {
-                    (Ok(subj), Some((_, ms))) => ms.iter().any(|m| {
-                        subj.get(m)
-                            .is_some_and(|i| guard.decide(&i.subject(m)).held().is_none())
-                    }),
-                    _ => false,
-                };
-                if !seen {
-                    e.name = String::new();
-                    e.aliases.clear();
-                    e.projects.clear();
-                }
-            }
+            out = match side {
+                // What the rows are about is unknown: none is returned (fail closed).
+                Err(()) => Vec::new(),
+                Ok((subjects, em)) => out
+                    .into_iter()
+                    .filter(|e| {
+                        em.iter().find(|(i, _)| *i == e.id).is_some_and(|(_, ms)| {
+                            ms.iter().any(|m| {
+                                subjects
+                                    .get(m)
+                                    .is_some_and(|i| guard.decide(&i.subject(m)).held().is_none())
+                            })
+                        })
+                    })
+                    .take(want)
+                    .collect(),
+            };
         }
         let bytes = serde_json::to_string(&out).map_or(0, |s| s.len());
         self.record(aud, None, Vec::new(), bytes, GatePath::P9);
@@ -4435,6 +4451,11 @@ impl Service {
                 .filter(|n| n.kind == "entity")
                 .map(|n| n.id.clone())
                 .collect();
+            let sources: Vec<String> = out
+                .edges
+                .iter()
+                .filter_map(|e| e.source_memory.clone())
+                .collect();
             let side = self
                 .side_read("graph", move |c| {
                     let em = entity_memories(c, &ents)?;
@@ -4442,6 +4463,7 @@ impl Service {
                         .iter()
                         .cloned()
                         .chain(em.iter().flat_map(|(_, m)| m.clone()))
+                        .chain(sources)
                         .collect();
                     Ok((subjects_of(c, &all)?, em))
                 })
@@ -4454,8 +4476,21 @@ impl Service {
                             n.label = String::new();
                         }
                     }
+                    // A fact whose source cannot be judged is not shown (as `/facts` holds it).
+                    out.edges.retain(|e| e.source_memory.is_none());
+                    prune_orphans(&mut out);
                 }
                 Ok((subjects, em)) => {
+                    // A fact from a held memory shows no predicate and no line: the same
+                    // verdict `/facts` gives it (P7), on the memory it was taken from.
+                    out.edges.retain(|e| match &e.source_memory {
+                        None => true,
+                        Some(src) => {
+                            let info = subjects.get(src).cloned().unwrap_or_default();
+                            guard.decide(&info.subject(src)).held().is_none()
+                        }
+                    });
+                    prune_orphans(&mut out);
                     for n in &mut out.nodes {
                         match n.kind.as_str() {
                             "memory" => {
@@ -7120,6 +7155,18 @@ impl SubjectInfo {
 }
 
 /// [`SubjectInfo`] of memories (a legacy id finds its memory), by the id asked.
+/// Takes out the nodes (other than the centre) that no edge reaches any more.
+fn prune_orphans(g: &mut alice_core::store::graph::Graph) {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for e in &g.edges {
+        seen.insert(e.from.as_str());
+        seen.insert(e.to.as_str());
+    }
+    let keep: std::collections::HashSet<String> = seen.into_iter().map(str::to_string).collect();
+    let center = g.center.clone();
+    g.nodes.retain(|n| n.id == center || keep.contains(&n.id));
+}
+
 /// The memories (not trashed, at most 20 of the latest) that mention each entity.
 fn entity_memories(c: &rusqlite::Connection, ids: &[String]) -> Result<Vec<(String, Vec<String>)>> {
     let mut stmt = c.prepare_cached(

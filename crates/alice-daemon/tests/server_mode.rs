@@ -1688,7 +1688,6 @@ async fn the_team_list_never_errors_a_team_that_cannot_list_gives_an_empty_one_w
 }
 
 // ---------------------------------------------------------------------------------------------
-// T-509 security review of T-494 (AL-5): share. A test marked `#[ignore = "T-509 F…"]` fails on
 // 0c81f4b and proves that finding; the others pass and prove what holds.
 
 /// A personal memory of ann's whose body is `body` as stored (written past the redactor, as an
@@ -1737,7 +1736,6 @@ fn team_bodies(s: &Server) -> Vec<String> {
 /// as written. Each case is a credential a person would not want the team to read; the test
 /// names every one that went through.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "T-509 F3: fails on 0c81f4b (credential shapes the detectors miss are shared)"]
 async fn review_share_refuses_credentials_the_detectors_may_miss() {
     let s = Server::start_with_team(&["ann"]).await;
     let ann = s.tenant("ann");

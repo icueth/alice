@@ -1,6 +1,6 @@
 //! How memories, entities and projects relate, for a page that shows them (AL-4): counts per
 //! project, the entities and the projects that use them, and a graph that grows one layer at a
-//! time. Reads only. Everything here is capped: a layer has at most [`MAX_LIMIT`] nodes.
+//! time. Reads only. Everything here is capped: a layer has at most [`MAX_LIMIT`] neighbours (and the node they are around).
 
 use crate::error::{AliceError, Result};
 use crate::store::{projects, reviews};
@@ -281,6 +281,11 @@ pub struct GraphEdge {
     pub count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// For a `fact` edge: the memory the fact was taken from, so the read gate can judge the
+    /// edge as it judges the fact. Never sent.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub source_memory: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -419,6 +424,7 @@ fn edge(from: &str, to: &str, t: &str, cross: bool, label: Option<String>) -> Gr
         cross_project: cross,
         count: 1,
         label,
+        source_memory: None,
     }
 }
 
@@ -484,7 +490,7 @@ fn entity_neighbours(conn: &Connection, id: &str) -> Result<Vec<Cand>> {
         });
     }
     let mut stmt = conn.prepare(
-        "SELECT subject_id, object_entity_id, predicate FROM relations
+        "SELECT subject_id, object_entity_id, predicate, source_memory_id FROM relations
          WHERE valid_to IS NULL AND object_entity_id IS NOT NULL
            AND (subject_id = ?1 OR object_entity_id = ?1)
          ORDER BY valid_from DESC, id",
@@ -494,13 +500,16 @@ fn entity_neighbours(conn: &Connection, id: &str) -> Result<Vec<Cand>> {
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
         ))
     })?;
     for r in rows {
-        let (s, o, predicate) = r?;
+        let (s, o, predicate, source) = r?;
         let other = if s == id { o.clone() } else { s.clone() };
+        let mut e = edge(&s, &o, "fact", false, Some(predicate));
+        e.source_memory = source;
         out.push(Cand {
-            edge: edge(&s, &o, "fact", false, Some(predicate)),
+            edge: e,
             id: other,
             kind: "entity",
         });
@@ -535,6 +544,7 @@ fn project_neighbours(conn: &Connection, id: &str) -> Result<(Vec<Cand>, HashMap
             cross_project: true,
             count: n,
             label: None,
+            source_memory: None,
         });
     }
     let mut order: Vec<(String, u64)> = weight.into_iter().collect();
