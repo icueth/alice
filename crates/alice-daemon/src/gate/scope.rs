@@ -203,10 +203,7 @@ pub struct Bounds {
 fn strictest<T: Ord>(
     values: impl Iterator<Item = Option<String>>,
     parse: fn(&str) -> T,
-) -> Option<T>
-where
-    T: Copy,
-{
+) -> Option<T> {
     values
         // A value that cannot be read as text is unknown: the strictest (parse of "" is).
         .map(|v| parse(v.as_deref().unwrap_or("")))
