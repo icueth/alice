@@ -1973,6 +1973,28 @@ async fn every_path_holds_the_canaries() {
     let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
     // (route, method, path to call, body, canaries it may show).
     let routes: Vec<Route> = vec![
+        // The management page's list and export (AL-1, AL-6): every status, from no chat.
+        (
+            "/api/v1/memories",
+            get.clone(),
+            "/api/v1/memories?status=all&limit=200".into(),
+            None,
+            vec![],
+        ),
+        (
+            "/api/v1/memories/export",
+            get.clone(),
+            "/api/v1/memories/export?status=all".into(),
+            None,
+            vec![],
+        ),
+        (
+            "/api/v1/memories/bulk",
+            post.clone(),
+            "/api/v1/memories/bulk".into(),
+            Some(serde_json::json!({"action": "archive", "ids": ["NOPE"]})),
+            vec![],
+        ),
         (
             "/api/v1/recall",
             post.clone(),
@@ -2666,4 +2688,234 @@ fn responders_call_only_gated_reads() {
         stale.is_empty(),
         "listed but no longer called (remove them): {stale:?}"
     );
+}
+
+// ---- Review T-508 of T-492 (AL-1, AL-6): the list and export behind the read guard.
+
+fn list_q(filter: serde_json::Value) -> alice_core::store::browse::ListQuery {
+    serde_json::from_value(filter).unwrap()
+}
+
+/// The list's counts must not tell a reader the topics of a project whose labels hide them
+/// (`outside --hide-titles`, `always`): a `topic=` filter of such a topic counts the same as a
+/// topic nobody has (finding F1). On 2689dab `total` (and the items, as labels) answer "yes".
+#[tokio::test(flavor = "multi_thread")]
+async fn review_a_topic_filter_does_not_reveal_hidden_topics() {
+    let f = fx(&[], |_| {}).await;
+    let aud = mcp_aud();
+    let total = |topic: &'static str| {
+        let svc = f.svc.clone();
+        let aud = aud.clone();
+        async move {
+            svc.list_memories_for(
+                list_q(serde_json::json!({"topic": topic, "status": "all"})),
+                &aud,
+            )
+            .await
+            .unwrap()
+            .into_inner()
+            .total
+        }
+    };
+    let nobody = total("nobody-has-this-topic").await;
+    let hidden = total(HIDE_TOPIC).await;
+    let vault = total(VAULT_TOPIC).await;
+    eprintln!("REVIEW topic oracle: nobody={nobody} hide-titles={hidden} always={vault}");
+    assert_eq!((hidden, vault), (nobody, nobody));
+}
+
+/// The same question asked of `recall`'s `topics` filter: a held item whose label hides its
+/// topics is not in the answer under a topic filter, so a guessed hidden topic answers as a
+/// topic nobody has. From the hidden project's own chat its memories are found as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_recall_topic_filter_does_not_reveal_hidden_topics() {
+    let f = fx(&[], |_| {}).await;
+    let ask = |topic: &'static str, cwd: String| {
+        let svc = f.svc.clone();
+        async move {
+            let mut req = recall("zebrafish", &cwd, OutputFormat::Json);
+            req.topics = vec![topic.into()];
+            svc.recall_for(req, &mcp_aud())
+                .await
+                .unwrap()
+                .into_inner()
+                .results
+        }
+    };
+    for topic in [HIDE_TOPIC, VAULT_TOPIC, "nobody-has-this-topic"] {
+        let r = ask(topic, f.alpha.clone()).await;
+        assert!(
+            r.is_empty(),
+            "topics=[{topic}] answered {} results",
+            r.len()
+        );
+    }
+    // Text format too.
+    let mut req = recall("zebrafish", &f.alpha, OutputFormat::Text);
+    req.topics = vec![HIDE_TOPIC.into()];
+    let text = f
+        .svc
+        .recall_for(req, &mcp_aud())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!text.text.unwrap_or_default().contains(&f.kbiz));
+    // kbiz's own chat sees its own topics: its memories are found whole.
+    let own = ask(HIDE_TOPIC, f.kbiz_dir.clone()).await;
+    assert!(own.iter().any(|h| h.id == f.kbiz), "{}", own.len());
+    // A topic of a normal project is still found from anywhere.
+}
+
+/// The list's held items and its counts, from another project's chat and from none: no canary in
+/// the answer (titles, topics, bodies, snippets), every status; the export leaves the held ones
+/// out and names them.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_list_and_export_hold_every_marked_item() {
+    let f = fx(&[], |_| {}).await;
+    let aud = mcp_aud();
+    let mut page = f
+        .svc
+        .list_memories_for(
+            list_q(serde_json::json!({"status": "all", "limit": 200})),
+            &aud,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let body = serde_json::to_string(&page).unwrap();
+    assert!(leaks(&body).is_empty(), "{:?}", leaks(&body));
+    // Each held kind is there, as a label.
+    for id in [&f.person, &f.bank, &f.vault, &f.kbiz] {
+        let it = page.items.iter().find(|i| &i.id == id).unwrap();
+        assert!(it.held.is_some() && it.snippet.is_empty(), "{id}");
+    }
+    let kbiz = page.items.iter().find(|i| i.id == f.kbiz).unwrap();
+    assert!(kbiz.topics.is_empty() && kbiz.title.is_empty(), "{kbiz:?}");
+    // Each topic filter value of the counts, every page shape (limit 1 pages).
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut q = serde_json::json!({"status": "all", "limit": 1, "facets": true});
+        if let Some(c) = &cursor {
+            q["cursor"] = c.clone().into();
+        }
+        let p = f
+            .svc
+            .list_memories_for(list_q(q), &aud)
+            .await
+            .unwrap()
+            .into_inner();
+        let b = serde_json::to_string(&p).unwrap();
+        assert!(leaks(&b).is_empty(), "{:?}", leaks(&b));
+        match p.next_cursor {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    page.items.clear();
+    let e = f
+        .svc
+        .export_for(
+            serde_json::from_value(serde_json::json!({"status": "all"})).unwrap(),
+            &aud,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let b = serde_json::to_string(&e).unwrap();
+    assert!(leaks(&b).is_empty(), "{:?}", leaks(&b));
+    for id in [&f.person, &f.bank, &f.vault, &f.kbiz] {
+        assert!(e.held.contains(id), "{id} not named held");
+        assert!(!e.memories.iter().any(|m| &m.id == id));
+    }
+    assert!(e.memories.iter().any(|m| m.id == f.normal));
+    // A `titles` reader: every list item is a label without a snippet, the export holds nothing.
+    let titles = Audience {
+        level: Level::Titles,
+        ..mcp_aud()
+    };
+    let p = f
+        .svc
+        .list_memories_for(
+            list_q(serde_json::json!({"status": "all", "limit": 200})),
+            &titles,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        p.items
+            .iter()
+            .all(|i| i.held.is_some() && i.snippet.is_empty())
+    );
+    let e = f
+        .svc
+        .export_for(
+            serde_json::from_value(serde_json::json!({})).unwrap(),
+            &titles,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(e.memories.is_empty(), "{}", e.memories.len());
+    // `off` reads nothing, bulk included.
+    let off = Audience {
+        level: Level::Off,
+        ..mcp_aud()
+    };
+    assert!(
+        f.svc
+            .list_memories_for(list_q(serde_json::json!({})), &off)
+            .await
+            .is_err()
+    );
+    assert!(f.svc.export_for(Default::default(), &off).await.is_err());
+    let req = serde_json::from_value(serde_json::json!({"action": "archive", "ids": [f.normal]}))
+        .unwrap();
+    assert!(f.svc.bulk_update(req, &off).await.is_err());
+    // A team id in a bulk is refused for that item, the rest goes on.
+    let req = serde_json::from_value(
+        serde_json::json!({"action": "archive", "ids": ["team:01XYZ", f.spare[0]]}),
+    )
+    .unwrap();
+    let r = f.svc.bulk_update(req, &aud).await.unwrap();
+    assert_eq!(r.changed, vec![f.spare[0].clone()]);
+    assert_eq!(r.failed[0].id, "team:01XYZ");
+}
+
+/// An item the gate fails on (a fault injected on the normal memory's title, which here carries
+/// a topic): its topic is not in the list's counts (the answer has no topic counts at all), and a
+/// topic filter does not list it.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_a_gate_error_keeps_its_topic_out_of_the_list() {
+    let f = fx(&[], |o| o.gate_fault = Some("zebrafish loader".into())).await;
+    f.svc
+        .update(
+            serde_json::from_value(
+                serde_json::json!({"id": f.normal, "action": "edit", "topics": ["loadertopic"]}),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let aud = mcp_aud();
+    let p = f
+        .svc
+        .list_memories_for(list_q(serde_json::json!({"limit": 200})), &aud)
+        .await
+        .unwrap()
+        .into_inner();
+    let it = p.items.iter().find(|i| i.id == f.normal).unwrap();
+    assert!(it.held.as_ref().is_some_and(|h| h.is_error()), "{it:?}");
+    assert!(it.topics.is_empty());
+    assert!(p.facets.unwrap().topic.is_empty());
+    let p = f
+        .svc
+        .list_memories_for(
+            list_q(serde_json::json!({"topic": "loadertopic", "limit": 200})),
+            &aud,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!p.items.iter().any(|i| i.id == f.normal), "{:?}", p.items);
 }

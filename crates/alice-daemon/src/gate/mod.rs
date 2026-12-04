@@ -246,6 +246,9 @@ pub const HTTP_ROUTES: &[(&str, Option<Path>)] = &[
     ("/api/v1/context", Some(Path::P1)),
     ("/api/v1/capture/briefing", Some(Path::P2)),
     ("/api/v1/get", Some(Path::P6)),
+    // The management page's list and export (AL-1, AL-6): general reads of whole memories.
+    ("/api/v1/memories", Some(Path::P6)),
+    ("/api/v1/memories/export", Some(Path::P6)),
     ("/api/v1/facts/query", Some(Path::P7)),
     ("/api/v1/update", Some(Path::P8)),
     ("/api/v1/reviews", Some(Path::P9)),
@@ -264,6 +267,8 @@ pub const HTTP_ROUTES: &[(&str, Option<Path>)] = &[
     ("/api/v1/undo", None),
     ("/api/v1/reviews/dismiss", None),
     ("/api/v1/memories/merge", None),
+    // AL-3: the answer is ids and an event group.
+    ("/api/v1/memories/bulk", None),
     ("/api/v1/projects/merge", None),
     ("/api/v1/capture/notify", None),
     ("/api/v1/capture/transcript", None),

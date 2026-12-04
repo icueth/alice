@@ -251,6 +251,13 @@ pub enum WriteOp {
         update: MemoryUpdate,
         actor: Actor,
     },
+    /// Several updates of one action (AL-3), each in a savepoint of its own: one that fails
+    /// changes nothing and the others go on. Every event the changes record shares one group,
+    /// so one `undo` of any of them reverses them all.
+    Bulk {
+        items: Vec<BulkItem>,
+        actor: Actor,
+    },
     AssertFact {
         fact: AssertFact,
         actor: Actor,
@@ -484,7 +491,33 @@ pub enum WriteOutcome {
         before: Option<String>,
         downgrade: bool,
     },
+    /// What a `Bulk` did to each memory.
+    Bulk(BulkDone),
     Done,
+}
+
+/// One memory of a `WriteOp::Bulk`.
+#[derive(Debug, Clone)]
+pub struct BulkItem {
+    pub id: String,
+    pub update: MemoryUpdate,
+    /// A retag: `(add, remove)` topics, applied to the topics the memory has when it is written
+    /// (the update is an `edit` of its topics only; its own `topics` is not used).
+    pub retag: Option<(Vec<String>, Vec<String>)>,
+}
+
+/// The answer of a `WriteOp::Bulk`. Ids are as asked.
+#[derive(Debug, Clone, Default)]
+pub struct BulkDone {
+    /// The group of every event recorded; `None` when nothing changed.
+    pub group: Option<String>,
+    /// The events recorded, in order.
+    pub events: Vec<String>,
+    pub changed: Vec<String>,
+    /// Already as asked (the status, the project or the topics): nothing recorded.
+    pub unchanged: Vec<String>,
+    /// `(id, why)` of each memory that was left as it was because its change failed.
+    pub failed: Vec<(String, String)>,
 }
 
 impl WriteOutcome {
@@ -497,6 +530,7 @@ impl WriteOutcome {
             WriteOutcome::Updated(..) => "Updated",
             WriteOutcome::Fact(_) => "Fact",
             WriteOutcome::Marked { .. } => "Marked",
+            WriteOutcome::Bulk(_) => "Bulk",
             WriteOutcome::Undo(_) => "Undo",
             WriteOutcome::Resolved(_) => "Resolved",
             WriteOutcome::Merged(_) => "Merged",
@@ -949,6 +983,18 @@ fn update(
     actor: &Actor,
     st: &mut State,
 ) -> Result<WriteOutcome> {
+    update_in(conn, id, update, actor, st, None)
+}
+
+/// [`update`], with every event it records in `forced` when given (a bulk's group).
+fn update_in(
+    conn: &Connection,
+    id: &str,
+    update: &MemoryUpdate,
+    actor: &Actor,
+    st: &mut State,
+    forced: Option<&str>,
+) -> Result<WriteOutcome> {
     // Snapshots by the memory's own id (the caller may have named it by a legacy id).
     let before = match memories::id_of(conn, id)? {
         Some(own) => snap(conn, &own)?,
@@ -964,7 +1010,7 @@ fn update(
     };
     // A move into a slug no project has creates its placeholder first, in this transaction;
     // the event that records it shares the group with the move, so undo reverses both.
-    let mut group = None;
+    let mut group: Option<String> = forced.map(String::from);
     if update.action == UpdateAction::Move {
         let own = memories::id_of(conn, id)?.ok_or_else(|| {
             AliceError::NotFound(format!(
@@ -1004,7 +1050,7 @@ fn update(
                 }
             }
             None => {
-                let g = new_id();
+                let g = group.clone().unwrap_or_else(new_id);
                 let spec = projects::create_placeholder(conn, &slug)?;
                 record(
                     conn,
@@ -1102,6 +1148,106 @@ fn update(
         }
     }
     Ok(WriteOutcome::Updated(m, Some(event)))
+}
+
+/// `WriteOp::Bulk`: each item in a savepoint of its own (one that fails changes nothing, its
+/// events are not streamed, and the others go on), every event in one group. A failure that
+/// puts the writer in read-only mode (a full disk) fails the whole bulk instead.
+fn bulk(
+    conn: &Connection,
+    items: Vec<BulkItem>,
+    actor: &Actor,
+    st: &mut State,
+) -> Result<BulkDone> {
+    let group = new_id();
+    let mut done = BulkDone::default();
+    for item in items {
+        let streamed = st.stream.len();
+        conn.execute_batch("SAVEPOINT bulk_item")?;
+        match bulk_one(conn, &item, actor, st, &group) {
+            Ok(Some(event)) => {
+                conn.execute_batch("RELEASE bulk_item")?;
+                done.events.push(event);
+                done.changed.push(item.id);
+            }
+            Ok(None) => {
+                conn.execute_batch("RELEASE bulk_item")?;
+                done.unchanged.push(item.id);
+            }
+            Err(e) => {
+                conn.execute_batch("ROLLBACK TO bulk_item; RELEASE bulk_item")?;
+                st.stream.truncate(streamed);
+                if fatal_reason(&e).is_some() {
+                    return Err(e);
+                }
+                done.failed.push((item.id, e.to_string()));
+            }
+        }
+    }
+    if !done.events.is_empty() {
+        done.group = Some(group);
+    }
+    Ok(done)
+}
+
+/// One item of a bulk: its event, or `None` when the memory is already as asked.
+fn bulk_one(
+    conn: &Connection,
+    item: &BulkItem,
+    actor: &Actor,
+    st: &mut State,
+    group: &str,
+) -> Result<Option<String>> {
+    let own = memories::id_of(conn, &item.id)?.ok_or_else(|| {
+        AliceError::NotFound(format!(
+            "memory {}; check the id returned by the list or recall",
+            item.id
+        ))
+    })?;
+    let current = memories::get_many(conn, std::slice::from_ref(&own))?
+        .pop()
+        .ok_or_else(|| AliceError::NotFound(format!("memory {}", item.id)))?;
+    let mut update = item.update.clone();
+    if let Some((add, remove)) = &item.retag {
+        let mut topics: Vec<String> = current
+            .topics
+            .iter()
+            .filter(|t| !remove.contains(t))
+            .cloned()
+            .collect();
+        for t in add {
+            if !topics.contains(t) {
+                topics.push(t.clone());
+            }
+        }
+        let same = topics.len() == current.topics.len()
+            && topics.iter().all(|t| current.topics.contains(t));
+        if same {
+            return Ok(None);
+        }
+        update = MemoryUpdate {
+            action: UpdateAction::Edit,
+            topics: Some(topics),
+            ..Default::default()
+        };
+    } else {
+        let target = match update.action {
+            UpdateAction::Archive => Some(Status::Archived),
+            UpdateAction::Forget => Some(Status::Trashed),
+            UpdateAction::Restore => Some(Status::Active),
+            _ => None,
+        };
+        if target == Some(current.status) {
+            return Ok(None);
+        }
+    }
+    match update_in(conn, &own, &update, actor, st, Some(group))? {
+        WriteOutcome::Updated(_, event) => Ok(event),
+        other => Err(AliceError::Other(format!(
+            "a bulk update answered {}",
+            other.name()
+        ))),
+    }
 }
 
 /// `assert_fact`: the change, a `relation.close` event for each open relation of the subject
@@ -2111,6 +2257,7 @@ fn apply(
             update: u,
             actor,
         } => update(conn, &id, &u, &actor, st)?,
+        WriteOp::Bulk { items, actor } => WriteOutcome::Bulk(bulk(conn, items, &actor, st)?),
         WriteOp::AssertFact {
             fact,
             actor,
