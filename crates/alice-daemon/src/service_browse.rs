@@ -9,18 +9,26 @@ use alice_core::error::{AliceError, Result};
 use alice_core::ids::now_rfc3339;
 use alice_core::model::{Memory, limits};
 use alice_core::normalize::normalize_topic;
+use alice_core::settings::ProjectTree;
 use alice_core::store::browse::{
     self, FacetCount, Facets, ListItem, ListQuery, ListResponse, MemoryFilter,
 };
 use alice_core::store::events::Actor;
 use alice_core::store::memories::{MemoryUpdate, UpdateAction};
+use alice_core::store::projects;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// The most memories one bulk request changes.
 pub const MAX_BULK: usize = 1_000;
 /// The most memories one export holds; a larger filter is cut (`truncated`).
 pub const MAX_EXPORT: usize = 5_000;
+/// The most text (titles and bodies, in bytes) one export holds: it is built in memory, so a
+/// filter of many long memories is cut here (`truncated`) before it reaches 5,000 of them.
+pub const MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
+/// Memories read at a time while an export is gathered.
+const EXPORT_PAGE: usize = 250;
 
 /// What a bulk request does to each memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -157,11 +165,13 @@ impl Service {
         let facets = q.facets.unwrap_or(q.cursor.is_none());
         let filter = q.filter.clone();
         let cursor = q.cursor.clone();
-        // A project whose labels hide topics shows none in the counts either.
+        // A project whose labels hide topics shows none in the counts either, and a topic
+        // filter does not match its memories (or a count would tell its topics).
         let topics_hidden = guard.hidden_topic_projects();
         let (page, mut out) = self
             .read(move |c| {
-                let compiled = filter.compile(c)?;
+                let mut compiled = filter.compile(c)?;
+                compiled.hide_topics_of(topics_hidden.as_deref());
                 let total = compiled.count(c)?;
                 if wanted.is_some_and(|w| w != side) {
                     let empty = ListResponse {
@@ -187,7 +197,13 @@ impl Service {
                 Ok((page, out))
             })
             .await?;
+        let topic_filtered = q
+            .filter
+            .topic
+            .as_deref()
+            .is_some_and(|t| t.split(',').any(|t| normalize_topic(t).is_some()));
         let mut verdicts = Verdicts::new();
+        let mut gate_failed = false;
         for m in page {
             let held = if guard.passes_all() {
                 None
@@ -198,6 +214,13 @@ impl Service {
             };
             let mut item = ListItem::from_memory(m, side);
             if let Some(h) = held {
+                gate_failed |= h.is_error();
+                // An item whose label hides its topics is not shown under a topic filter: being
+                // there would tell that it carries the topic. (Its project's are not matched at
+                // all; this leaves out one the gate failed on.)
+                if topic_filtered && h.hides_topics() {
+                    continue;
+                }
                 item.title = h.label.clone();
                 item.snippet = String::new();
                 if h.hides_topics() {
@@ -206,6 +229,11 @@ impl Service {
                 item.held = Some(h);
             }
             out.items.push(item);
+        }
+        // The gate failed on an item: what it could not decide about may be in the topic
+        // counts, so the answer has none (fail closed).
+        if gate_failed && let Some(f) = out.facets.as_mut() {
+            f.topic.clear();
         }
         self.record_json_with(aud, None, GatePath::P6, &out.items, verdicts);
         Ok(guard.release(out))
@@ -223,10 +251,21 @@ impl Service {
                 "the team store takes no bulk change; change team memories one at a time with /api/v1/update",
             ));
         }
-        let mut ids: Vec<String> = Vec::with_capacity(req.ids.len());
+        // Repeats are dropped in one pass, and the cap is checked as the ids come: a request
+        // with a huge list is refused at its 1,001st distinct id, whatever its length.
+        let too_many = || {
+            AliceError::invalid(format!(
+                "more than {MAX_BULK} memories in one request; send at most {MAX_BULK} at a time"
+            ))
+        };
+        let mut ids: Vec<String> = Vec::with_capacity(req.ids.len().min(MAX_BULK));
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for id in &req.ids {
             let id = id.trim();
-            if !id.is_empty() && !ids.iter().any(|x| x == id) {
+            if !id.is_empty() && seen.insert(id) {
+                if ids.len() == MAX_BULK {
+                    return Err(too_many());
+                }
                 ids.push(id.to_string());
             }
         }
@@ -234,12 +273,6 @@ impl Service {
             return Err(AliceError::invalid(
                 "ids is empty; name the memories to change",
             ));
-        }
-        if ids.len() > MAX_BULK {
-            return Err(AliceError::invalid(format!(
-                "{} memories in one request; send at most {MAX_BULK} at a time",
-                ids.len()
-            )));
         }
         let project_given = req.project.as_deref().is_some_and(|p| !p.trim().is_empty());
         let topics_given = !req.add_topics.is_empty() || !req.remove_topics.is_empty();
@@ -377,8 +410,13 @@ impl Service {
     }
 
     /// `GET /api/v1/memories/export` for `aud`: every memory a filter matches (at most
-    /// [`MAX_EXPORT`]), whole, without values that look like a secret (whatever the privacy
+    /// [`MAX_EXPORT`] and [`MAX_EXPORT_BYTES`]), whole, without values that look like a secret
+    /// (by the rules of each memory's project, `.alice.toml` included, whatever the privacy
     /// settings say: an export leaves the store) and without what the read guard holds back.
+    ///
+    /// Not streamed: each memory passes the gate and the redactor before anything is sent, and
+    /// the answer names what was held and redacted at its head, so it is gathered first; the
+    /// two caps bound what that holds in memory.
     pub async fn export_for(
         &self,
         q: ExportQuery,
@@ -389,16 +427,39 @@ impl Service {
         let side = self.is_team_store();
         let wanted = q.filter.shared()?;
         let filter = q.filter.clone();
-        let (found, truncated) = self
+        let (found, truncated, trees) = self
             .read(move |c| {
                 let compiled = filter.compile(c)?;
                 if wanted.is_some_and(|w| w != side) {
-                    return Ok((Vec::new(), false));
+                    return Ok((Vec::new(), false, HashMap::new()));
                 }
-                compiled.all(c, MAX_EXPORT)
+                let (found, truncated) = gather(c, &compiled)?;
+                // Each project's own rules: `.alice.toml` may add patterns to the global ones.
+                // A project whose tree cannot be read is redacted with the closed rules.
+                let mut trees: HashMap<String, Option<ProjectTree>> = HashMap::new();
+                for m in &found {
+                    if !trees.contains_key(&m.project) {
+                        let tree = projects::tree_of(c, &m.project).unwrap_or_else(|e| {
+                            tracing::warn!(error = %e, "a project's rules could not be read; its memories are exported with the closed rules");
+                            Some(ProjectTree::unreadable(m.project.clone(), None))
+                        });
+                        trees.insert(m.project.clone(), tree);
+                    }
+                }
+                Ok((found, truncated, trees))
             })
             .await?;
-        let secrets = self.redactors.for_root_always_on(None);
+        let redactors = self.redactors.clone();
+        let secrets_by_project: HashMap<String, std::sync::Arc<alice_core::redact::Redactor>> =
+            tokio::task::spawn_blocking(move || {
+                trees
+                    .into_iter()
+                    .map(|(p, t)| (p, redactors.for_root_always_on(t.as_ref())))
+                    .collect()
+            })
+            .await
+            .map_err(super::join_err)?;
+        let global = self.redactors.for_root_always_on(None);
         let mut out = ExportResponse {
             exported_at: now_rfc3339(),
             filter: q.filter,
@@ -415,6 +476,7 @@ impl Service {
                     continue;
                 }
             }
+            let secrets = secrets_by_project.get(&m.project).unwrap_or(&global);
             let mut found_secret = false;
             let mut clean = |t: &mut String| {
                 let r = secrets.apply(t);
@@ -436,6 +498,36 @@ impl Service {
         out.count = out.memories.len();
         self.record_json_with(aud, None, GatePath::P6, &out.memories, verdicts);
         Ok(guard.release(out))
+    }
+}
+
+/// The memories of an export, newest first, read a page at a time until [`MAX_EXPORT`] of them
+/// or [`MAX_EXPORT_BYTES`] of text; `true` when more matched.
+fn gather(c: &rusqlite::Connection, compiled: &browse::Compiled) -> Result<(Vec<Memory>, bool)> {
+    let mut out: Vec<Memory> = Vec::new();
+    let mut bytes = 0usize;
+    let mut cursor: Option<String> = None;
+    loop {
+        let want = EXPORT_PAGE.min(MAX_EXPORT - out.len());
+        let (page, next) = compiled.page(c, cursor.as_deref(), want)?;
+        let mut cut = false;
+        for m in page {
+            let size = m.title.len() + m.body.len();
+            if bytes + size > MAX_EXPORT_BYTES && !out.is_empty() {
+                cut = true;
+                break;
+            }
+            bytes += size;
+            out.push(m);
+        }
+        if cut {
+            return Ok((out, true));
+        }
+        match next {
+            Some(n) if out.len() < MAX_EXPORT => cursor = Some(n),
+            Some(_) => return Ok((out, true)),
+            None => return Ok((out, false)),
+        }
     }
 }
 
@@ -468,7 +560,8 @@ pub fn export_markdown(e: &ExportResponse) -> String {
     s.push_str(&format!("- Memories: {}\n", e.count));
     if e.truncated {
         s.push_str(&format!(
-            "- Cut at {MAX_EXPORT}: more memories matched; narrow the filter\n"
+            "- Cut at {MAX_EXPORT} memories or {} MB of text: more memories matched; narrow the filter\n",
+            MAX_EXPORT_BYTES / (1024 * 1024)
         ));
     }
     if !e.redacted.is_empty() {
@@ -536,7 +629,7 @@ mod tests {
         };
         let md = export_markdown(&e);
         assert!(md.contains("- Filter: project=app"), "{md}");
-        assert!(md.contains("Cut at 5000"), "{md}");
+        assert!(md.contains("Cut at 5000 memories or 32 MB"), "{md}");
         assert!(md.contains("left out of 1 memories"), "{md}");
         assert!(md.contains("2 memories held back"), "{md}");
     }

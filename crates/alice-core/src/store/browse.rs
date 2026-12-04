@@ -377,6 +377,35 @@ impl MemoryFilter {
 }
 
 impl Compiled {
+    /// Keeps the `topic` filter from matching a memory of a project whose topics the reader may
+    /// not see (`hidden`, the read guard's; `None`: no topic may be seen, so a topic filter
+    /// matches nothing). Without it a count would say whether such a project has a topic its
+    /// labels hide. A filter without a topic is unchanged.
+    pub fn hide_topics_of(&mut self, hidden: Option<&[String]>) {
+        for c in self.clauses.iter_mut().filter(|c| c.dim == Dim::Topic) {
+            match hidden {
+                None => {
+                    c.sql = "0".into();
+                    c.params.clear();
+                }
+                Some([]) => {}
+                Some(hidden) => {
+                    c.sql = format!(
+                        "({} AND m.project_id NOT IN (SELECT id FROM projects WHERE slug IN ({})))",
+                        c.sql,
+                        placeholders(hidden.len())
+                    );
+                    c.params.extend(hidden.iter().cloned().map(Value::Text));
+                }
+            }
+        }
+    }
+
+    /// Whether the filter names a topic.
+    pub fn has_topic(&self) -> bool {
+        self.clauses.iter().any(|c| c.dim == Dim::Topic)
+    }
+
     /// `WHERE …` of every clause but those of `skip`.
     fn where_sql(&self, skip: Option<Dim>) -> (String, Vec<Value>) {
         let mut sql = Vec::new();
@@ -732,6 +761,43 @@ mod tests {
         let hidden = all.facets(&c, Some(&["a".to_string()])).unwrap();
         assert_eq!(pv(&hidden.topic), vec![("t2".into(), 1)]);
         assert!(all.facets(&c, None).unwrap().topic.is_empty());
+    }
+
+    #[test]
+    fn a_topic_filter_does_not_match_a_project_whose_topics_are_hidden() {
+        let (_d, c) = db();
+        add(&c, "open", "one", Kind::Fact, &["shared-word"], "a");
+        add(
+            &c,
+            "secret",
+            "two",
+            Kind::Fact,
+            &["shared-word", "only-here"],
+            "a",
+        );
+        let topic = |t: &str| MemoryFilter {
+            topic: Some(t.into()),
+            ..Default::default()
+        };
+        let hidden = ["secret".to_string()];
+        let mut only = f(&c, topic("only-here"));
+        only.hide_topics_of(Some(&hidden));
+        assert_eq!(only.count(&c).unwrap(), 0);
+        assert!(only.facets(&c, Some(&hidden)).unwrap().project.is_empty());
+        let mut both = f(&c, topic("shared-word"));
+        both.hide_topics_of(Some(&hidden));
+        assert_eq!(both.count(&c).unwrap(), 1);
+        // Nothing hidden: as before; marks unreadable: a topic filter matches nothing.
+        let mut open = f(&c, topic("only-here"));
+        open.hide_topics_of(Some(&[]));
+        assert_eq!(open.count(&c).unwrap(), 1);
+        let mut closed = f(&c, topic("shared-word"));
+        closed.hide_topics_of(None);
+        assert_eq!(closed.count(&c).unwrap(), 0);
+        // A filter without a topic is unchanged.
+        let mut all = f(&c, MemoryFilter::default());
+        all.hide_topics_of(None);
+        assert_eq!(all.count(&c).unwrap(), 2);
     }
 
     #[test]

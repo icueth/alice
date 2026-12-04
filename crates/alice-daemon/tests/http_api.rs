@@ -3842,7 +3842,7 @@ async fn review_a_failing_item_rolls_back_alone() {
     )
     .await;
     until_listed(&s, "project=alpha", 3).await;
-    let before = state_of(&s, &[crowded.clone()]).await;
+    let before = state_of(&s, std::slice::from_ref(&crowded)).await;
     let evs_before: Vec<EventRow> = s
         .get_json(&format!("/api/v1/events?target_id={crowded}"))
         .await;
@@ -3853,7 +3853,7 @@ async fn review_a_failing_item_rolls_back_alone() {
     .await;
     assert_eq!(r["changed"], serde_json::json!([a, b]), "{r}");
     assert_eq!(r["failed"][0]["id"], crowded, "{r}");
-    assert_eq!(state_of(&s, &[crowded.clone()]).await, before);
+    assert_eq!(state_of(&s, std::slice::from_ref(&crowded)).await, before);
     let evs_after: Vec<EventRow> = s
         .get_json(&format!("/api/v1/events?target_id={crowded}"))
         .await;
@@ -3953,9 +3953,9 @@ async fn review_a_bulk_beside_other_writes_loses_nothing() {
     assert_eq!(in_group, 150);
 }
 
-/// The 1,000 cap: 1,000 distinct ids are taken, 1,001 refused. And how long a request with many
-/// distinct ids takes to be refused: the repeats are dropped with a linear scan per id, before
-/// the cap is checked (finding F3).
+/// The 1,000 cap: 1,000 distinct ids are taken, 1,001 refused, and a request with many distinct
+/// ids is refused at once (finding F3: the repeats were dropped with a scan per id before the
+/// cap was checked, 80,000 ids took 12.6 s).
 #[tokio::test(flavor = "multi_thread")]
 async fn review_the_bulk_cap_and_the_cost_of_refusing_a_huge_list() {
     let s = Srv::start().await;
@@ -3985,12 +3985,14 @@ async fn review_the_bulk_cap_and_the_cost_of_refusing_a_huge_list() {
                 &serde_json::json!({"action": "archive", "ids": many}),
             )
             .await;
+        let took = t.elapsed();
         eprintln!(
-            "REVIEW bulk of {n} distinct ids refused in {:?} (status {})",
-            t.elapsed(),
+            "REVIEW bulk of {n} distinct ids refused in {took:?} (status {})",
             r.status()
         );
         assert_eq!(r.status(), 400);
+        // Refused at the 1,001st distinct id: the time is the request's transfer and parse.
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
     }
 }
 
@@ -4048,10 +4050,9 @@ async fn review_a_bulk_move_checks_the_destination_privacy() {
     assert_eq!(list(&s, "project=beta").await["total"], 2);
 }
 
-/// "An export never holds a secret": a project's own `.alice.toml` pattern must be applied too
-/// (finding F2). The export uses the global rules only (`for_root_always_on(None)`).
+/// "An export never holds a secret": a project's own `.alice.toml` pattern is applied too
+/// (finding F2: the export used the global rules only).
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "review T-508 F2: fails on 2689dab, export ignores a project's .alice.toml patterns"]
 async fn review_export_applies_the_projects_own_patterns() {
     let s = Srv::start_with(quiet()).await;
     let _: serde_json::Value = ok_json(

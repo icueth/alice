@@ -2438,6 +2438,7 @@ impl Service {
         let max_tokens = req.max_tokens.unwrap_or(cfg.search.default_max_tokens);
         let format = req.format;
         let include_raw = req.include_raw;
+        let topic_filtered = req.topics.iter().any(|t| normalize_topic(t).is_some());
         // The model in force and its index, as one pair (a model switch replaces both at once).
         let (active, index) = snapshot(&self.active, &self.index);
         // Embedded before a reader connection is taken: the model is shared with the
@@ -2697,6 +2698,9 @@ impl Service {
         };
         let guard = self.guard_with(aud, chat, marks);
         let verdicts = self.gate_search(&guard, &mut out, &judged_query).await;
+        if topic_filtered {
+            drop_topic_hidden(&mut out);
+        }
         let mut items: Vec<Item> = Vec::new();
         let dropped = std::mem::take(&mut out.related_dropped);
         let (response, touched) = match format {
@@ -6821,6 +6825,41 @@ fn merge_team(
         }
     }
     (ok, rest)
+}
+
+/// A recall filtered by topic leaves out the hits held with a label that hides their topics
+/// (`outside --hide-titles`, `always`, a gate error): being in the answer would tell that they
+/// carry the topic. `memory_seqs` and `memory_importance` follow the knowledge hits they belong
+/// to.
+fn drop_topic_hidden(out: &mut SearchOutput) {
+    if !out
+        .hits
+        .iter()
+        .any(|h| h.held.as_ref().is_some_and(|x| x.hides_topics()))
+    {
+        return;
+    }
+    let hits = std::mem::take(&mut out.hits);
+    let seqs = std::mem::take(&mut out.memory_seqs);
+    let importance = std::mem::take(&mut out.memory_importance);
+    let mut knowledge = 0;
+    for h in hits {
+        let memory = (h.tier == Tier::Knowledge).then(|| {
+            knowledge += 1;
+            (
+                seqs.get(knowledge - 1).copied(),
+                importance.get(knowledge - 1).copied(),
+            )
+        });
+        if h.held.as_ref().is_some_and(|x| x.hides_topics()) {
+            continue;
+        }
+        if let Some((Some(seq), Some(imp))) = memory {
+            out.memory_seqs.push(seq);
+            out.memory_importance.push(imp);
+        }
+        out.hits.push(h);
+    }
 }
 
 /// Puts the team hits the judge did not see after the graded results, up to `limit`.
