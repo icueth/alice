@@ -4064,6 +4064,138 @@ async fn hook_script_handles_utf8_and_skips_u_escapes() {
     );
 }
 
+// ---- A session's labels and bounds (Alula design `alice-core`, AL-2) ----
+
+/// `agent session label topics read write share` of every row of the tenant's `session_bounds`.
+fn declared_rows(home: &AliceHome) -> Vec<String> {
+    let c = db(home);
+    let mut st = c
+        .prepare(
+            "SELECT agent || ' ' || session_id || ' ' || coalesce(label, '-') || ' ' || topics
+                    || ' ' || read_scope || ' ' || write_scope || ' ' || share
+             FROM session_bounds ORDER BY session_id",
+        )
+        .unwrap();
+    st.query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// The tenant script declares what the launch declared for the hook's session before it sends
+/// the session's transcript: the server keeps it. A session that writes nothing is not sent,
+/// and a later hook of it that declares nothing is not captured by the server either. The
+/// briefing is read within the session's bounds. A worker's sweep of other sessions carries
+/// none of this session's declaration.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tenant_script_declares_a_sessions_bounds_and_a_write_off_session_is_not_sent() {
+    let s = Server::start(&["ann"]).await;
+    let t = s.tenant("ann");
+    for (project, kind, text) in [
+        (Some("Repo One"), Kind::Decision, "Repo One deploys with blue green switching"),
+        (None, Kind::Preference, "Replies are always written in British English"),
+    ] {
+        t.svc
+            .remember(RememberRequest {
+                content: text.into(),
+                kind: Some(kind),
+                importance: Some(5),
+                project_hint: project.map(String::from),
+                project: project.is_none().then(|| "global".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    let env = Env::new();
+    env.install(&s);
+    let repo = env.root.join("code/Repo One");
+    env.git_repo(&repo);
+
+    // A session that declared nothing, left unsent while the server was away: the worker of
+    // the next session's start sweeps it.
+    let mut plain = Session::new(&env, "plain", &repo);
+    plain.turn(1, "plainquokka");
+    s.pause(true);
+    env.hook(&plain.input("Stop"));
+    env.wait_idle();
+    s.pause(false);
+    assert_eq!(env.offset(&plain.key()), Some(0), "{}", env.log());
+    assert!(declared_rows(&t.home).is_empty(), "nothing declared: no row");
+
+    // A labelled, bounded session: declared, then captured.
+    for (k, v) in [
+        ("ALICE_SESSION", "pane-7"),
+        ("ALICE_TOPICS", "alula:bot:coder, alula:pane:7"),
+        ("ALICE_READ_SCOPE", "project"),
+        ("ALICE_WRITE", "private"),
+        ("ALICE_SHARE", "deny"),
+    ] {
+        env.set_var(k, Some(v));
+    }
+    let mut lab = Session::new(&env, "lab", &repo);
+    lab.turn(1, "labquokka");
+    // Its briefing is its project's alone: nothing of the general memory.
+    let r = env.hook(&lab.input("SessionStart"));
+    assert!(r.stdout.contains("blue green"), "{r}");
+    assert!(!r.stdout.contains("British English"), "bounded to its project: {r}");
+    env.hook(&lab.input("Stop"));
+    env.wait_idle();
+    assert_eq!(turns_of(&t.home, &uri("lab")), 1, "{}", env.log());
+    assert_eq!(
+        declared_rows(&t.home),
+        [r#"claude-code lab pane-7 ["alula:bot:coder","alula:pane:7"] project private deny"#],
+        "the labelled session alone: the sweep of `plain` carried nothing; {}",
+        env.log()
+    );
+    assert_eq!(
+        turns_of(&t.home, &uri("plain")),
+        1,
+        "the labelled session's worker swept the other session; {}",
+        env.log()
+    );
+    assert_eq!(uploads(&s, "plain").last().unwrap()["event"], "sweep");
+
+    // A session that writes nothing (`none`, an empty value, a value nobody knows).
+    for (i, value) in ["none", "", "all-of-it"].into_iter().enumerate() {
+        env.set_var("ALICE_WRITE", Some(value));
+        let mut off = Session::new(&env, &format!("off{i}"), &repo);
+        off.turn(1, "offquokka");
+        env.hook(&off.input("SessionStart"));
+        env.hook(&off.input("Stop"));
+        env.wait_idle();
+        assert!(uploads(&s, &off.id).is_empty(), "{value:?}: nothing is sent");
+        assert!(env.offset(&off.key()).is_none(), "{value:?}: no state, so no sweep finds it");
+        assert!(
+            env.log().contains(&format!("session {}: not captured", off.id)),
+            "{}",
+            env.log()
+        );
+    }
+    let rows = declared_rows(&t.home);
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert!(
+        rows[1..].iter().all(|r| r.ends_with(" project none deny")),
+        "{rows:?}"
+    );
+    // Later, outside its launcher (nothing declared): the script sends it, the server takes
+    // nothing of it.
+    for k in ["ALICE_SESSION", "ALICE_TOPICS", "ALICE_READ_SCOPE", "ALICE_WRITE", "ALICE_SHARE"] {
+        env.set_var(k, None);
+    }
+    let mut off = Session::new(&env, "off0", &repo);
+    off.turn(1, "offquokka");
+    env.hook(&off.input("SessionEnd"));
+    env.wait_idle();
+    assert!(!uploads(&s, "off0").is_empty(), "{}", env.log());
+    assert_eq!(capture_row(&t.home, &uri("off0")), None);
+    assert_eq!(chunks_holding(&t.home, "offquokka"), 0);
+    // And a session that declares nothing gets the whole briefing, as before.
+    let r = env.hook(&Session::new(&env, "whole", &repo).input("SessionStart"));
+    assert!(r.stdout.contains("blue green") && r.stdout.contains("British English"), "{r}");
+    env.wait_idle();
+}
+
 // ---- The briefing ----
 
 #[tokio::test(flavor = "multi_thread")]
