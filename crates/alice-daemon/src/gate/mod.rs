@@ -4,11 +4,13 @@
 //!
 //! The log is written off the answer's path: a read only appends rows to a bounded buffer
 //! (rows over [`BUFFER_ROWS`] are counted and dropped), and a thread of its own hands them to
-//! the writer every [`FLUSH_EVERY`], in small batches the writer runs only when no other write
-//! waits. Identical reads in one window are one row that counts them (`reads`): a client that
-//! polls the same memories many times a second writes a row per memory every two seconds, not
-//! thousands of rows a second (each commit of the log resets the page cache of every reader,
-//! and its checkpoints compete with the readers' disk reads: measured in `docs/read-guard.md`).
+//! the writer [`FLUSH_EVERY`] after the first of them came, in small batches the writer runs
+//! only when no other write waits. While no row waits the thread sleeps: a daemon nobody reads
+//! from is not woken for its log. Identical reads in one window are one row that counts them
+//! (`reads`): a client that polls the same memories many times a second writes a row per memory
+//! every two seconds, not thousands of rows a second (each commit of the log resets the page
+//! cache of every reader, and its checkpoints compete with the readers' disk reads: measured in
+//! `docs/read-guard.md`).
 //! A failed write never changes or delays an answer; `alice doctor` reports it.
 //!
 //! ## Paths
@@ -116,8 +118,8 @@ pub fn agent_shell<'a>(set: impl IntoIterator<Item = (&'a str, &'a str)>) -> boo
 pub const BUFFER_ROWS: usize = 10_000;
 /// Rows per write of the log, at most: no write of the log holds the writer long.
 const BATCH_ROWS: usize = 256;
-/// The waiting rows go to the writer this often (at once when half the buffer is used).
-/// Identical reads within one window are one row.
+/// The waiting rows go to the writer this long after the first of them came (at once when
+/// half the buffer is used): a window. Identical reads within one window are one row.
 pub const FLUSH_EVERY: Duration = Duration::from_secs(2);
 /// The longest declared value kept.
 const MAX_DECLARED_CHARS: usize = 64;
@@ -801,7 +803,6 @@ impl Buffer {
         self.rows.len()
     }
 
-    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
@@ -963,7 +964,7 @@ impl GateLog {
             items,
         });
         drop(later);
-        s.wake.notify_one();
+        wake(s);
     }
 
     pub fn status(&self) -> GateLogStatus {
@@ -992,32 +993,56 @@ impl GateLog {
     /// Ends the thread after a last flush.
     pub fn stop(&self) {
         self.shared.stop.store(true, Ordering::Relaxed);
-        self.shared.wake.notify_one();
+        wake(&self.shared);
     }
 }
 
+/// Wakes the log's thread for something it does not find in the buffer (an answer recorded
+/// later, the stop). The thread looks for those and goes to sleep under the buffer's lock, and
+/// while nothing waits it sleeps with no deadline: taking the lock here means it either has
+/// not looked yet, or sleeps already and is woken, so the call is never missed.
+fn wake(s: &Shared) {
+    let _buf = s.buf.lock();
+    s.wake.notify_one();
+}
+
 fn run(s: &Shared, writer: &WriterHandle, free: &FreeSpace) {
-    let mut last = std::time::Instant::now();
+    // When the window of the rows now waiting began; `None` while none waits.
+    let mut window: Option<std::time::Instant> = None;
     loop {
         {
             let mut buf = s.buf.lock();
-            let left = FLUSH_EVERY.saturating_sub(last.elapsed());
-            if buf.len() < BUFFER_ROWS / 2
-                && !s.stop.load(Ordering::Relaxed)
-                && s.later.lock().is_empty()
-                && !left.is_zero()
-            {
+            loop {
+                if s.stop.load(Ordering::Relaxed)
+                    || buf.len() >= BUFFER_ROWS / 2
+                    || !s.later.lock().is_empty()
+                {
+                    break;
+                }
+                // A paused log takes no row, so nothing would wake it: it keeps looking at the
+                // disk once a window, to resume by itself.
+                if buf.is_empty() && !s.paused.load(Ordering::Relaxed) {
+                    // Nothing to write: asleep until a read, or the stop, wakes it.
+                    window = None;
+                    s.wake.wait(&mut buf);
+                    continue;
+                }
+                let began = *window.get_or_insert_with(std::time::Instant::now);
+                let left = FLUSH_EVERY.saturating_sub(began.elapsed());
+                if left.is_zero() {
+                    break;
+                }
                 s.wake.wait_for(&mut buf, left);
             }
         }
         resolve_later(s);
-        let due = last.elapsed() >= FLUSH_EVERY
+        let due = window.is_some_and(|began| began.elapsed() >= FLUSH_EVERY)
             || s.buf.lock().len() >= BUFFER_ROWS / 2
             || s.stop.load(Ordering::Relaxed);
         if !due {
             continue;
         }
-        last = std::time::Instant::now();
+        window = None;
         let low = free().is_some_and(|f| f < MIN_FREE_BYTES);
         if low != s.paused.swap(low, Ordering::Relaxed) {
             if low {
@@ -1074,6 +1099,7 @@ fn record_in(s: &Shared, at: String, aud: &Audience, chat_project: Option<&str>,
         reads: 1,
     });
     let mut buf = s.buf.lock();
+    let first = buf.is_empty();
     let mut lost = 0u64;
     for r in rows {
         if !buf.add(r) {
@@ -1085,7 +1111,8 @@ fn record_in(s: &Shared, at: String, aud: &Audience, chat_project: Option<&str>,
     if lost > 0 {
         s.dropped.fetch_add(lost, Ordering::Relaxed);
     }
-    if full {
+    // The first row of a window wakes the sleeping thread, which then waits the window out.
+    if first || full {
         s.wake.notify_one();
     }
 }
@@ -1558,6 +1585,105 @@ mod tests {
         assert_eq!(log.status().written, 4);
         log.stop();
         thread.join().unwrap();
+    }
+
+    /// The log's thread on a disk with room, and how many rounds it made (it looks at the disk
+    /// once a round).
+    fn started(w: &WriterHandle) -> (GateLog, std::thread::JoinHandle<()>, Arc<AtomicU64>) {
+        let rounds = Arc::new(AtomicU64::new(0));
+        let r2 = rounds.clone();
+        let (log, thread) = GateLog::start(
+            w.clone(),
+            Box::new(move || {
+                r2.fetch_add(1, Ordering::Relaxed);
+                Some(MIN_FREE_BYTES * 2)
+            }),
+        )
+        .unwrap();
+        (log, thread, rounds)
+    }
+
+    fn written(log: &GateLog, rows: u64, within: Duration) -> bool {
+        let asked = std::time::Instant::now();
+        while asked.elapsed() < within {
+            if log.status().written >= rows {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// With nothing to write the thread sleeps: it made a round every [`FLUSH_EVERY`] in a
+    /// daemon nobody read from (0.5 wakes a second). The first read starts a window, the
+    /// identical reads inside it are its row, and the row is written when the window ends.
+    #[test]
+    fn an_idle_log_sleeps_and_a_read_is_written_one_window_later() {
+        let (_d, w) = gate_writer();
+        let (log, thread, rounds) = started(&w);
+        std::thread::sleep(FLUSH_EVERY + Duration::from_millis(500));
+        assert_eq!(rounds.load(Ordering::Relaxed), 0, "a round with no row");
+        let a = Audience::new(Channel::Mcp);
+        let asked = std::time::Instant::now();
+        log.record(&a, None, items(1));
+        std::thread::sleep(FLUSH_EVERY / 4);
+        log.record(&a, None, items(1));
+        assert!(written(&log, 1, FLUSH_EVERY * 3), "{:?}", log.status());
+        assert!(
+            asked.elapsed() >= FLUSH_EVERY,
+            "written before its window ended"
+        );
+        assert_eq!(
+            log.status().written,
+            1,
+            "the second read is the first one's row"
+        );
+        assert_eq!(rounds.load(Ordering::Relaxed), 1);
+        // Asleep again.
+        std::thread::sleep(FLUSH_EVERY + Duration::from_millis(500));
+        assert_eq!(rounds.load(Ordering::Relaxed), 1, "a round with no row");
+        log.stop();
+        thread.join().unwrap();
+    }
+
+    /// The sleeping thread is woken by an answer recorded later, and by the stop, which still
+    /// writes the rows that wait.
+    #[test]
+    fn a_sleeping_log_takes_a_late_answer_and_the_stop() {
+        let (_d, w) = gate_writer();
+        let (log, thread, _rounds) = started(&w);
+        std::thread::sleep(Duration::from_millis(100));
+        let a = Audience::new(Channel::Http);
+        log.record_later(&a, None, Box::new(|| items(2)));
+        assert!(written(&log, 2, FLUSH_EVERY * 3), "{:?}", log.status());
+        std::thread::sleep(Duration::from_millis(100));
+        log.record(&a, None, items(3));
+        let asked = std::time::Instant::now();
+        log.stop();
+        thread.join().unwrap();
+        assert!(
+            asked.elapsed() < FLUSH_EVERY / 2,
+            "the stop waited for a window"
+        );
+        assert_eq!(
+            log.status().written,
+            5,
+            "rows waiting at the stop are written"
+        );
+    }
+
+    /// Stopped while nothing waits, the thread ends at once.
+    #[test]
+    fn a_sleeping_log_with_no_row_ends_at_the_stop() {
+        let (_d, w) = gate_writer();
+        let (log, thread, rounds) = started(&w);
+        std::thread::sleep(Duration::from_millis(100));
+        let asked = std::time::Instant::now();
+        log.stop();
+        thread.join().unwrap();
+        assert!(asked.elapsed() < FLUSH_EVERY / 2);
+        assert_eq!(log.status().written, 0);
+        assert!(rounds.load(Ordering::Relaxed) <= 1);
     }
 
     /// Off (its table could not be made): nothing is recorded, and doctor says why.

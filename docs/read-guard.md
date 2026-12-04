@@ -75,8 +75,11 @@ same parameters.
 
 **Off the answer's path.** A read only adds its rows to an in-memory buffer of at most 10,000 distinct rows. A JSON
 answer (get_memory, facts, history, reviews, the compat tools) is serialized once on the answer's path; the log's own
-thread finds its items afterwards (at most 64 answers wait). Every 2 s (at once when the buffer is half full), the
-log's thread hands the rows to the writer, 256 rows per write. The writer runs these writes last: while any other
+thread finds its items afterwards (at most 64 answers wait). 2 s after the first waiting row came (at once when the
+buffer is half full), the log's thread hands the rows to the writer, 256 rows per write. While no row waits, the thread
+sleeps until a read wakes it, so a daemon nobody reads from is not woken for its log; only a paused log (low disk)
+keeps looking every 2 s, to resume by itself. The rows waiting when the daemon stops are written before the writer
+ends. The writer runs these writes last: while any other
 write waits, a log write waits too (at most 16 rounds), and log rows commit in a transaction of their own, never in
 the same transaction as a memory's write.
 
