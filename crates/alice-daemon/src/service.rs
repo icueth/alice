@@ -57,6 +57,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[path = "service_browse.rs"]
+pub mod browse;
+
 /// `None` while the index is being rebuilt; searches then use lexical candidates only.
 pub type IndexSlot = RwLock<Option<Arc<VectorIndex>>>;
 

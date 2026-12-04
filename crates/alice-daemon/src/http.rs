@@ -627,6 +627,67 @@ async fn resolve_review(
         )
         .await?)
 }
+/// `GET /api/v1/memories`: a page of the memories a filter matches, with counts per filter
+/// value (AL-1).
+async fn list_memories(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    query: Result<Query<alice_core::store::browse::ListQuery>, QueryRejection>,
+) -> Gated<alice_core::store::browse::ListResponse> {
+    let Query(q) = query.map_err(|r| {
+        ApiError(AliceError::Invalid(format!(
+            "{}; use /api/v1/memories?project=<slug>&kind=<k1,k2>&status=<s1,s2|all>&author=<agent>&session=<id>&topic=<t1,t2>&shared=<true|false>&since=<date>&before=<date>&cursor=<next_cursor>&limit=<1-200>&facets=<true|false>",
+            r.body_text()
+        )))
+    })?;
+    Ok(st
+        .svc
+        .list_memories_for(q, &Audience::from_headers(&headers))
+        .await?)
+}
+/// `POST /api/v1/memories/bulk`: one action on many memories, one undoable group (AL-3).
+async fn bulk_memories(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<crate::service::browse::BulkRequest>,
+) -> ApiResult<crate::service::browse::BulkResponse> {
+    Ok(Json(
+        st.svc
+            .bulk_update(req, &Audience::from_headers(&headers))
+            .await?,
+    ))
+}
+/// `GET /api/v1/memories/export`: the memories a filter matches as JSON or Markdown, without
+/// values that look like secrets (AL-6).
+async fn export_memories(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    query: Result<Query<crate::service::browse::ExportQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Query(q) = query.map_err(|r| {
+        ApiError(AliceError::Invalid(format!(
+            "{}; use /api/v1/memories/export?format=<json|markdown> with the filters of /api/v1/memories",
+            r.body_text()
+        )))
+    })?;
+    let format = q.format()?;
+    let out = st
+        .svc
+        .export_for(q, &Audience::from_headers(&headers))
+        .await?
+        .into_inner();
+    Ok(match format {
+        crate::service::browse::ExportFormat::Json => Json(out).into_response(),
+        crate::service::browse::ExportFormat::Markdown => (
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/markdown; charset=utf-8",
+            )],
+            crate::service::browse::export_markdown(&out),
+        )
+            .into_response(),
+    })
+}
 async fn merge(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -1288,6 +1349,9 @@ pub fn router(svc: Arc<Service>, token: String, port: u16, shutdown: Cancellatio
         .route("/api/v1/reviews/{id}", get(get_review))
         .route("/api/v1/reviews/{id}/resolve", post(resolve_review))
         .route("/api/v1/memories/merge", post(merge))
+        .route("/api/v1/memories", get(list_memories))
+        .route("/api/v1/memories/bulk", post(bulk_memories))
+        .route("/api/v1/memories/export", get(export_memories))
         .route("/api/v1/stats", get(stats))
         .route("/api/v1/gate/log", get(gate_log))
         .route("/api/v1/gate/labels", get(gate_labels).post(gate_label))

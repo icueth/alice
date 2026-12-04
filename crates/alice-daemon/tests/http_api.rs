@@ -1512,7 +1512,10 @@ async fn the_provider_test_and_secret_errors_speak_plainly() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_settings_routes_are_guarded() {
     let s = Srv::start_with(quiet()).await;
-    let routes: [(reqwest::Method, &str); 21] = [
+    let routes: [(reqwest::Method, &str); 24] = [
+        (reqwest::Method::GET, "/api/v1/memories"),
+        (reqwest::Method::POST, "/api/v1/memories/bulk"),
+        (reqwest::Method::GET, "/api/v1/memories/export"),
         (reqwest::Method::GET, "/api/v1/reviews"),
         (reqwest::Method::GET, "/api/v1/reviews/counts"),
         (reqwest::Method::POST, "/api/v1/reviews/dismiss"),
@@ -3300,4 +3303,398 @@ async fn projects_merge_route_moves_keeps_the_old_name_and_undoes_exactly() {
         .unwrap();
     let id = r.id.unwrap();
     assert_eq!(placement(&s)[&id], "alpha");
+}
+
+// ---- The management page's API (Alula AL-1, AL-3, AL-6).
+
+/// `remember` over HTTP into `project` (detected from a folder of that name), with a kind,
+/// topics and an author; the new id.
+async fn note(
+    s: &Srv,
+    project: &str,
+    content: &str,
+    kind: &str,
+    topics: &[&str],
+    agent: &str,
+) -> String {
+    let dir = s._d.path().join(project);
+    std::fs::create_dir_all(&dir).unwrap();
+    let r: RememberResponse = s
+        .post_json(
+            "/api/v1/remember",
+            &serde_json::json!({
+                "content": content,
+                "cwd": dir.to_string_lossy(),
+                "kind": kind,
+                "topics": topics,
+                "author": {"agent": agent, "session": format!("s-{agent}")},
+            }),
+        )
+        .await;
+    r.id.unwrap()
+}
+
+/// A list page, decoded (it must succeed).
+async fn list(s: &Srv, query: &str) -> serde_json::Value {
+    s.get_json(&format!("/api/v1/memories?{query}")).await
+}
+
+/// Waits (at most 20 s) until `query` lists `n` memories: a new memory is `pending` until the
+/// judge has seen it.
+async fn until_listed(s: &Srv, query: &str, n: u64) {
+    let start = std::time::Instant::now();
+    loop {
+        let r = list(s, query).await;
+        if r["total"].as_u64() == Some(n) {
+            return;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "{query}: want {n}, got {r}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+fn ids_of(page: &serde_json::Value) -> Vec<String> {
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn facet(page: &serde_json::Value, name: &str) -> Vec<(String, u64)> {
+    page["facets"][name]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["value"].as_str().unwrap().to_string(),
+                f["count"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_memory_list_filters_pages_and_counts() {
+    let s = Srv::start().await;
+    let mut alpha = Vec::new();
+    for i in 0..5 {
+        alpha.push(
+            note(
+                &s,
+                "alpha",
+                &format!("alpha fact number {i}"),
+                "fact",
+                &["x"],
+                "bot-a",
+            )
+            .await,
+        );
+    }
+    for i in 0..2 {
+        note(
+            &s,
+            "beta",
+            &format!("beta decision {i}"),
+            "decision",
+            &["x", "y"],
+            "bot-b",
+        )
+        .await;
+    }
+    until_listed(&s, "", 7).await;
+
+    // Pages of 2 reach every memory of alpha once, newest first; the last page has no cursor.
+    let mut seen = Vec::new();
+    let mut query = "project=alpha&limit=2".to_string();
+    loop {
+        let page = list(&s, &query).await;
+        assert_eq!(page["total"], 5);
+        seen.extend(ids_of(&page));
+        match page["next_cursor"].as_str() {
+            Some(c) => {
+                assert!(page.get("facets").is_none() || seen.len() == 2);
+                query = format!("project=alpha&limit=2&cursor={}", url_enc(c));
+            }
+            None => break,
+        }
+    }
+    alpha.reverse();
+    assert_eq!(seen, alpha);
+
+    // Facets: a filter's own counts leave its selection out; topics count within the list.
+    let page = list(&s, "project=alpha").await;
+    assert_eq!(
+        facet(&page, "project"),
+        vec![("alpha".into(), 5), ("beta".into(), 2)]
+    );
+    assert_eq!(facet(&page, "kind"), vec![("fact".into(), 5)]);
+    assert_eq!(facet(&page, "topic"), vec![("x".into(), 5)]);
+    assert_eq!(facet(&page, "author"), vec![("bot-a".into(), 5)]);
+    assert_eq!(facet(&page, "session"), vec![("s-bot-a".into(), 5)]);
+    assert_eq!(facet(&page, "status"), vec![("active".into(), 5)]);
+    assert_eq!(facet(&page, "shared"), vec![("false".into(), 5)]);
+    let item = &page["items"][0];
+    assert_eq!(item["project"], "alpha");
+    assert_eq!(item["shared"], false);
+    assert!(item["snippet"].as_str().unwrap().starts_with("alpha fact"));
+
+    // The other filters.
+    assert_eq!(list(&s, "topic=x,y").await["total"], 2);
+    assert_eq!(list(&s, "kind=decision,fact").await["total"], 7);
+    assert_eq!(list(&s, "author=bot-b&session=s-bot-b").await["total"], 2);
+    assert_eq!(
+        list(&s, "since=2000-01-01&before=2999-01-01").await["total"],
+        7
+    );
+    assert_eq!(list(&s, "before=2000-01-01").await["total"], 0);
+    // This store holds private memories only.
+    let team = list(&s, "shared=true").await;
+    assert_eq!((team["total"].as_u64(), ids_of(&team).len()), (Some(0), 0));
+    assert_eq!(list(&s, "shared=false").await["total"], 7);
+    // Statuses: active by default, `all` includes the archived and trashed.
+    let one = alpha[0].clone();
+    let _: serde_json::Value = s
+        .post_json(
+            "/api/v1/update",
+            &serde_json::json!({"id": one, "action": "forget"}),
+        )
+        .await;
+    assert_eq!(list(&s, "").await["total"], 6);
+    assert_eq!(list(&s, "status=trashed").await["total"], 1);
+    assert_eq!(list(&s, "status=all").await["total"], 7);
+    assert_eq!(list(&s, "status=active,trashed").await["total"], 7);
+    // An unknown project lists nothing (its counts still show the others).
+    let none = list(&s, "project=nowhere").await;
+    assert_eq!(none["total"], 0);
+    assert_eq!(facet(&none, "project").len(), 2);
+    // `facets=false` leaves them out; a later page has none unless asked.
+    assert!(list(&s, "facets=false").await.get("facets").is_none());
+
+    // Bad input is a 400 that says what to send.
+    for bad in [
+        "status=gone",
+        "kind=nope",
+        "limit=0",
+        "limit=201",
+        "cursor=junk",
+        "since=yesterday",
+        "shared=maybe",
+    ] {
+        let r = s.get(&format!("/api/v1/memories?{bad}")).await;
+        assert_eq!(r.status(), 400, "{bad}");
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(body["kind"], "invalid", "{bad}: {body}");
+    }
+}
+
+fn url_enc(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+async fn bulk(s: &Srv, body: serde_json::Value) -> serde_json::Value {
+    s.post_json("/api/v1/memories/bulk", &body).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bulk_change_is_one_group_that_one_undo_reverses() {
+    let s = Srv::start().await;
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        ids.push(
+            note(
+                &s,
+                "alpha",
+                &format!("bulk subject {i}"),
+                "fact",
+                &["x"],
+                "bot-a",
+            )
+            .await,
+        );
+    }
+    until_listed(&s, "project=alpha", 3).await;
+
+    // Archive three and one id that does not exist: three change, one fails, nothing else.
+    let mut asked = ids.clone();
+    asked.push("NOPE".into());
+    let r = bulk(&s, serde_json::json!({"action": "archive", "ids": asked})).await;
+    assert_eq!(r["changed"].as_array().unwrap().len(), 3, "{r}");
+    assert_eq!(r["failed"][0]["id"], "NOPE", "{r}");
+    assert!(r["failed"][0]["error"].as_str().unwrap().contains("NOPE"));
+    let group = r["group"].as_str().unwrap().to_string();
+    let event = r["event_id"].as_str().unwrap().to_string();
+    assert_eq!(list(&s, "status=archived").await["total"], 3);
+    // Every change is one event of the same group.
+    for id in &ids {
+        let evs: Vec<EventRow> = s.get_json(&format!("/api/v1/events?target_id={id}")).await;
+        assert_eq!(evs[0].action, "memory.archive");
+        assert_eq!(evs[0].group_id.as_deref(), Some(group.as_str()));
+    }
+    // One undo reverses all three.
+    let u: UndoResponse = s
+        .post_json("/api/v1/undo", &serde_json::json!({"event_id": event}))
+        .await;
+    assert!(u.undone, "{}", u.message);
+    assert_eq!(u.reverted.len(), 3);
+    assert_eq!(list(&s, "project=alpha").await["total"], 3);
+    assert_eq!(list(&s, "status=archived").await["total"], 0);
+
+    // A memory already as asked records nothing.
+    let r = bulk(
+        &s,
+        serde_json::json!({"action": "restore", "ids": [ids[0]]}),
+    )
+    .await;
+    assert_eq!(r["unchanged"], serde_json::json!([ids[0]]), "{r}");
+    assert!(
+        r.get("event_id").is_none() && r.get("group").is_none(),
+        "{r}"
+    );
+
+    // Retag: add one topic, take one away.
+    let r = bulk(
+        &s,
+        serde_json::json!({"action": "retag", "ids": [ids[0], ids[1]], "add_topics": ["Alula Bot"], "remove_topics": ["x"]}),
+    )
+    .await;
+    assert_eq!(r["changed"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(list(&s, "topic=alula-bot").await["total"], 2);
+    assert_eq!(list(&s, "topic=x").await["total"], 1);
+
+    // Move two into a project that does not exist yet; undo takes them back and drops it.
+    let r = bulk(
+        &s,
+        serde_json::json!({"action": "move", "ids": [ids[0], ids[1]], "project": "Gamma Lab"}),
+    )
+    .await;
+    assert_eq!(r["changed"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(list(&s, "project=gamma-lab").await["total"], 2);
+    let u: UndoResponse = s
+        .post_json(
+            "/api/v1/undo",
+            &serde_json::json!({"event_id": r["event_id"]}),
+        )
+        .await;
+    assert!(u.undone, "{}", u.message);
+    assert_eq!(list(&s, "project=alpha").await["total"], 3);
+    let projects: serde_json::Value = s.get_json("/api/v1/projects").await;
+    assert!(!projects.to_string().contains("gamma-lab"), "{projects}");
+
+    // Forget, then restore.
+    let r = bulk(&s, serde_json::json!({"action": "forget", "ids": [ids[2]]})).await;
+    assert_eq!(r["changed"], serde_json::json!([ids[2]]));
+    assert_eq!(list(&s, "status=trashed").await["total"], 1);
+    let r = bulk(
+        &s,
+        serde_json::json!({"action": "restore", "ids": [ids[2]]}),
+    )
+    .await;
+    assert_eq!(r["changed"], serde_json::json!([ids[2]]));
+    assert_eq!(list(&s, "status=trashed").await["total"], 0);
+
+    // Requests that cannot be right are refused whole; nothing changes.
+    for bad in [
+        serde_json::json!({"action": "archive", "ids": []}),
+        serde_json::json!({"action": "move", "ids": [ids[0]]}),
+        serde_json::json!({"action": "retag", "ids": [ids[0]]}),
+        serde_json::json!({"action": "archive", "ids": [ids[0]], "project": "beta"}),
+        serde_json::json!({"action": "forget", "ids": [ids[0]], "add_topics": ["z"]}),
+        serde_json::json!({"action": "purge", "ids": [ids[0]]}),
+        serde_json::json!({"action": "edit", "ids": [ids[0]]}),
+    ] {
+        let r = s.post("/api/v1/memories/bulk", &bad).await;
+        assert_eq!(r.status(), 400, "{bad}");
+    }
+    assert_eq!(list(&s, "project=alpha").await["total"], 3);
+    let too_many: Vec<String> = (0..1001).map(|i| format!("id{i}")).collect();
+    let r = s
+        .post(
+            "/api/v1/memories/bulk",
+            &serde_json::json!({"action": "archive", "ids": too_many}),
+        )
+        .await;
+    assert_eq!(r.status(), 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_export_follows_the_filter_and_leaves_secrets_out() {
+    let s = Srv::start_with(quiet()).await;
+    // Stored as written: the person turned redaction off (the export still leaves it out).
+    let _: serde_json::Value = ok_json(
+        s.patch(
+            "/api/v1/settings",
+            &serde_json::json!({"privacy.redact": false}),
+        )
+        .await,
+    )
+    .await;
+    let secret = note(
+        &s,
+        "alpha",
+        "staging login\npassword = hunter22xyz",
+        "howto",
+        &[],
+        "bot-a",
+    )
+    .await;
+    let plain = note(
+        &s,
+        "alpha",
+        "the deploy runs on fridays",
+        "fact",
+        &["ops"],
+        "bot-a",
+    )
+    .await;
+    note(&s, "beta", "beta only", "fact", &[], "bot-b").await;
+    until_listed(&s, "", 3).await;
+
+    let e: serde_json::Value = s.get_json("/api/v1/memories/export?project=alpha").await;
+    assert_eq!(e["count"], 2);
+    assert_eq!(e["truncated"], false);
+    assert_eq!(e["redacted"], serde_json::json!([secret]));
+    let text = e.to_string();
+    assert!(!text.contains("hunter22xyz"), "{text}");
+    assert!(text.contains("[REDACTED:"), "{text}");
+    assert!(text.contains("the deploy runs on fridays"));
+    assert!(!text.contains("beta only"));
+    let ids: Vec<&str> = e["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![plain.as_str(), secret.as_str()]);
+
+    let r = s
+        .get("/api/v1/memories/export?project=alpha&format=markdown")
+        .await;
+    assert_eq!(r.status(), 200);
+    assert!(
+        r.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/markdown")
+    );
+    let md = r.text().await.unwrap();
+    assert!(md.starts_with("# Alice export"), "{md}");
+    assert!(md.contains("- Filter: project=alpha"), "{md}");
+    assert!(md.contains("## the deploy runs on fridays"), "{md}");
+    assert!(md.contains("- topics: ops"), "{md}");
+    assert!(!md.contains("hunter22xyz"), "{md}");
+    assert!(!md.contains("beta only"), "{md}");
+    // The stored memory itself is not changed by an export.
+    let got: GetResponse = s
+        .post_json("/api/v1/get", &serde_json::json!({"ids": [secret]}))
+        .await;
+    assert!(got.memories[0].memory.body.contains("hunter22xyz"));
+
+    let bad = s.get("/api/v1/memories/export?format=pdf").await;
+    assert_eq!(bad.status(), 400);
 }

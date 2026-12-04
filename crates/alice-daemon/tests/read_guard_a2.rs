@@ -1973,6 +1973,28 @@ async fn every_path_holds_the_canaries() {
     let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
     // (route, method, path to call, body, canaries it may show).
     let routes: Vec<Route> = vec![
+        // The management page's list and export (AL-1, AL-6): every status, from no chat.
+        (
+            "/api/v1/memories",
+            get.clone(),
+            "/api/v1/memories?status=all&limit=200".into(),
+            None,
+            vec![],
+        ),
+        (
+            "/api/v1/memories/export",
+            get.clone(),
+            "/api/v1/memories/export?status=all".into(),
+            None,
+            vec![],
+        ),
+        (
+            "/api/v1/memories/bulk",
+            post.clone(),
+            "/api/v1/memories/bulk".into(),
+            Some(serde_json::json!({"action": "archive", "ids": ["NOPE"]})),
+            vec![],
+        ),
         (
             "/api/v1/recall",
             post.clone(),

@@ -594,6 +594,18 @@ async fn every_logged_route_writes_its_row() {
             s.req(get.clone(), "/api/v1/events", "r-events")
                 .header("x-alice-channel", "cli"),
         ),
+        (
+            "/api/v1/memories",
+            s.req(get.clone(), "/api/v1/memories?status=all", "r-list"),
+        ),
+        (
+            "/api/v1/memories/export",
+            s.req(
+                get.clone(),
+                "/api/v1/memories/export?format=markdown",
+                "r-export",
+            ),
+        ),
     ];
     let mut covered = std::collections::BTreeSet::new();
     for (route, rb) in calls {
@@ -653,6 +665,8 @@ async fn every_logged_route_writes_its_row() {
         ("/api/v1/compat/call", "r-compat"),
         ("/api/v1/events", "r-events"),
         ("/api/v1/events/stream", "r-stream"),
+        ("/api/v1/memories", "r-list"),
+        ("/api/v1/memories/export", "r-export"),
     ] {
         let rows = f.rows(session).await;
         let (code, channel) = expect(route);
