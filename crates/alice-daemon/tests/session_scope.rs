@@ -451,6 +451,26 @@ async fn nothing_declared_is_as_before() {
         // The wide calls.
         assert!(f.svc.stats_for(aud).await.is_ok());
         assert!(f.svc.projects_for(aud).await.unwrap().into_inner().len() >= 3);
+        assert!(f.svc.project_counts_for(aud).await.unwrap().into_inner().len() >= 3);
+        let listed = f
+            .svc
+            .list_memories_for(serde_json::from_value(serde_json::json!({})).unwrap(), aud)
+            .await
+            .unwrap()
+            .into_inner();
+        let listed = js(&listed);
+        assert!(listed.contains(BETA_TITLE), "{listed}");
+        assert!(f.svc.graph_for(f.b1.clone(), None, None, None, aud).await.is_ok());
+        assert!(f.svc.entities_for(None, None, None, aud).await.is_ok());
+        assert!(f.svc.project_links_for(None, aud).await.is_ok());
+        assert!(f.svc.team_list_for(None, aud).await.is_ok());
+        let exported = f
+            .svc
+            .export_for(serde_json::from_value(serde_json::json!({})).unwrap(), aud)
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(js(&exported).contains(BETA_TITLE));
         let ev = f
             .svc
             .events_for(serde_json::from_value(serde_json::json!({})).unwrap(), aud)
@@ -728,6 +748,85 @@ async fn a_bounded_session_reads_only_its_project() {
                     .unwrap_err()
                     .to_string(),
             ),
+            // The manager's calls: the list, a bulk change, an export, the graph, the team.
+            (
+                "list",
+                f.svc
+                    .list_memories_for(serde_json::from_value(serde_json::json!({})).unwrap(), &aud)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+            ),
+            (
+                "bulk",
+                f.svc
+                    .bulk_update(
+                        serde_json::from_value(serde_json::json!({
+                            "action": "retag", "ids": [f.a1], "remove_topics": ["alula-bot-coder"],
+                        }))
+                        .unwrap(),
+                        &aud,
+                    )
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+            ),
+            (
+                "export",
+                f.svc
+                    .export_for(serde_json::from_value(serde_json::json!({})).unwrap(), &aud)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+            ),
+            (
+                "graph",
+                f.svc
+                    .graph_for(f.b1.clone(), None, None, None, &aud)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+            ),
+            (
+                "entities",
+                f.svc
+                    .entities_for(None, Some("beta".into()), None, &aud)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+            ),
+            (
+                "project links",
+                f.svc
+                    .project_links_for(None, &aud)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+            ),
+            (
+                "project counts",
+                f.svc
+                    .project_counts_for(&aud)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+            ),
+            (
+                "team list",
+                f.svc
+                    .team_list_for(None, &aud)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+            ),
+            (
+                "share",
+                f.svc
+                    .share_memory_for(f.b1.clone(), &aud)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+            ),
         ];
         for (what, e) in wide {
             assert!(e.contains(REFUSED), "{what}: {e}");
@@ -1000,6 +1099,47 @@ async fn labels_are_on_every_write_and_cannot_be_forged_or_removed() {
         .unwrap()
         .into_inner();
     assert_eq!(up.memory.topics, [labels[0], labels[1], labels[2], "other"]);
+    // A bulk retag (the manager's route) by the session: a label is neither removed nor added.
+    for (add, remove) in [
+        (vec![], vec!["alula-bot-coder"]),
+        (vec![], vec!["alula:pane:7"]),
+        (vec!["alula:bot:debugger"], vec![]),
+        (vec!["fine"], vec!["Alula Task T-493"]),
+    ] {
+        let e = f
+            .svc
+            .bulk_update(
+                serde_json::from_value(serde_json::json!({
+                    "action": "retag", "ids": [id], "add_topics": add, "remove_topics": remove,
+                }))
+                .unwrap(),
+                &aud,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("its launcher's"), "{add:?} {remove:?}: {e}");
+    }
+    assert_eq!(
+        stored(id.clone()).await.topics,
+        [labels[0], labels[1], labels[2], "other"]
+    );
+    // Its other topics are its own, there too.
+    for (add, remove, has_fine) in [(vec!["fine"], vec![], true), (vec![], vec!["fine"], false)] {
+        f.svc
+            .bulk_update(
+                serde_json::from_value(serde_json::json!({
+                    "action": "retag", "ids": [id], "add_topics": add, "remove_topics": remove,
+                }))
+                .unwrap(),
+                &aud,
+            )
+            .await
+            .unwrap();
+        let after = stored(id.clone()).await.topics;
+        assert!(labels.iter().all(|l| after.contains(&l.to_string())), "{after:?}");
+        assert_eq!(after.contains(&"fine".to_string()), has_fine, "{after:?}");
+    }
     // Another session's labels on a memory stay through this session's edit.
     let theirs = f
         .svc

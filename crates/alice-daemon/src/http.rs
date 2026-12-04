@@ -390,13 +390,126 @@ async fn doctor(State(st): State<AppState>) -> ApiResult<crate::doctor::DoctorRe
         checks: crate::doctor::daemon_checks(&st.svc).await?,
     }))
 }
+#[derive(Debug, serde::Deserialize)]
+struct ProjectsQuery {
+    #[serde(default)]
+    counts: Option<String>,
+}
+
+/// `?counts=1` gives each project's memories, open reviews and last update (AL-4).
 async fn projects(
     State(st): State<AppState>,
     headers: HeaderMap,
-) -> Gated<Vec<alice_core::store::projects::ResolvedProject>> {
+    Query(q): Query<ProjectsQuery>,
+) -> Gated<serde_json::Value> {
+    let aud = Audience::from_headers(&headers);
+    if matches!(q.counts.as_deref(), Some("1" | "true")) {
+        let r = st.svc.project_counts_for(&aud).await?;
+        return Ok(r.map(|v| serde_json::to_value(v).unwrap_or_default()));
+    }
+    let r = st.svc.projects_for(&aud).await?;
+    Ok(r.map(|v| serde_json::to_value(v).unwrap_or_default()))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct TeamListQuery {
+    limit: Option<usize>,
+}
+
+/// The team's memories (AL-5): empty, with `configured: false`, when there is no team.
+async fn team_memories(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TeamListQuery>,
+) -> Gated<crate::service::TeamList> {
     Ok(st
         .svc
-        .projects_for(&Audience::from_headers(&headers))
+        .team_list_for(q.limit, &Audience::from_headers(&headers))
+        .await?)
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ShareBody {
+    id: String,
+}
+
+/// "Share with the team" (AL-5): refused for anything that looks like a credential.
+async fn share_memory(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(b): ApiJson<ShareBody>,
+) -> ApiResult<crate::service::ShareResponse> {
+    Ok(Json(
+        st.svc
+            .share_memory_for(b.id, &Audience::from_headers(&headers))
+            .await?,
+    ))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ProjectLinksQuery {
+    project: Option<String>,
+}
+
+async fn project_links(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ProjectLinksQuery>,
+) -> Gated<Vec<alice_core::store::graph::ProjectLink>> {
+    Ok(st
+        .svc
+        .project_links_for(q.project, &Audience::from_headers(&headers))
+        .await?)
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct EntitiesQuery {
+    q: Option<String>,
+    project: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn entities(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<EntitiesQuery>,
+) -> Gated<Vec<alice_core::store::graph::EntityRow>> {
+    Ok(st
+        .svc
+        .entities_for(q.q, q.project, q.limit, &Audience::from_headers(&headers))
+        .await?)
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GraphQuery {
+    node: String,
+    depth: Option<usize>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+/// One layer of the graph around `node` (AL-4): at most `limit` nodes (default 40, at most
+/// 200), with the cross-project lines flagged and the count left out.
+async fn graph(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    query: Result<Query<GraphQuery>, QueryRejection>,
+) -> Gated<alice_core::store::graph::Graph> {
+    let Query(q) = query.map_err(|r| {
+        ApiError(AliceError::Invalid(format!(
+            "{}; use /api/v1/graph?node=<memory id|entity id|project slug>&depth=1&limit=<1-200>&offset=<n>",
+            r.body_text()
+        )))
+    })?;
+    Ok(st
+        .svc
+        .graph_for(
+            q.node,
+            q.depth,
+            q.limit,
+            q.offset,
+            &Audience::from_headers(&headers),
+        )
         .await?)
 }
 
@@ -674,6 +787,67 @@ async fn resolve_review(
             &Audience::from_headers(&headers),
         )
         .await?)
+}
+/// `GET /api/v1/memories`: a page of the memories a filter matches, with counts per filter
+/// value (AL-1).
+async fn list_memories(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    query: Result<Query<alice_core::store::browse::ListQuery>, QueryRejection>,
+) -> Gated<alice_core::store::browse::ListResponse> {
+    let Query(q) = query.map_err(|r| {
+        ApiError(AliceError::Invalid(format!(
+            "{}; use /api/v1/memories?project=<slug>&kind=<k1,k2>&status=<s1,s2|all>&author=<agent>&session=<id>&topic=<t1,t2>&shared=<true|false>&since=<date>&before=<date>&cursor=<next_cursor>&limit=<1-200>&facets=<true|false>",
+            r.body_text()
+        )))
+    })?;
+    Ok(st
+        .svc
+        .list_memories_for(q, &Audience::from_headers(&headers))
+        .await?)
+}
+/// `POST /api/v1/memories/bulk`: one action on many memories, one undoable group (AL-3).
+async fn bulk_memories(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<crate::service::browse::BulkRequest>,
+) -> ApiResult<crate::service::browse::BulkResponse> {
+    Ok(Json(
+        st.svc
+            .bulk_update(req, &Audience::from_headers(&headers))
+            .await?,
+    ))
+}
+/// `GET /api/v1/memories/export`: the memories a filter matches as JSON or Markdown, without
+/// values that look like secrets (AL-6).
+async fn export_memories(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    query: Result<Query<crate::service::browse::ExportQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Query(q) = query.map_err(|r| {
+        ApiError(AliceError::Invalid(format!(
+            "{}; use /api/v1/memories/export?format=<json|markdown> with the filters of /api/v1/memories",
+            r.body_text()
+        )))
+    })?;
+    let format = q.format()?;
+    let out = st
+        .svc
+        .export_for(q, &Audience::from_headers(&headers))
+        .await?
+        .into_inner();
+    Ok(match format {
+        crate::service::browse::ExportFormat::Json => Json(out).into_response(),
+        crate::service::browse::ExportFormat::Markdown => (
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/markdown; charset=utf-8",
+            )],
+            crate::service::browse::export_markdown(&out),
+        )
+            .into_response(),
+    })
 }
 async fn merge(
     State(st): State<AppState>,
@@ -1349,6 +1523,11 @@ pub fn router(svc: Arc<Service>, token: String, port: u16, shutdown: Cancellatio
         .route("/api/v1/doctor", get(doctor))
         .route("/api/v1/projects", get(projects))
         .route("/api/v1/projects/merge", post(merge_projects))
+        .route("/api/v1/projects/links", get(project_links))
+        .route("/api/v1/entities", get(entities))
+        .route("/api/v1/graph", get(graph))
+        .route("/api/v1/team/memories", get(team_memories))
+        .route("/api/v1/memories/share", post(share_memory))
         .route("/api/v1/remember", post(remember))
         .route("/api/v1/recall", post(recall))
         .route("/api/v1/context", post(context))
@@ -1365,6 +1544,9 @@ pub fn router(svc: Arc<Service>, token: String, port: u16, shutdown: Cancellatio
         .route("/api/v1/reviews/{id}", get(get_review))
         .route("/api/v1/reviews/{id}/resolve", post(resolve_review))
         .route("/api/v1/memories/merge", post(merge))
+        .route("/api/v1/memories", get(list_memories))
+        .route("/api/v1/memories/bulk", post(bulk_memories))
+        .route("/api/v1/memories/export", get(export_memories))
         .route("/api/v1/stats", get(stats))
         .route("/api/v1/gate/log", get(gate_log))
         .route("/api/v1/gate/labels", get(gate_labels).post(gate_label))

@@ -585,6 +585,26 @@ async fn every_logged_route_writes_its_row() {
             s.req(get.clone(), "/api/v1/projects", "r-projects"),
         ),
         (
+            "/api/v1/projects/links",
+            s.req(get.clone(), "/api/v1/projects/links", "r-plinks"),
+        ),
+        (
+            "/api/v1/entities",
+            s.req(get.clone(), "/api/v1/entities", "r-entities"),
+        ),
+        (
+            "/api/v1/graph",
+            s.req(
+                get.clone(),
+                &format!("/api/v1/graph?node={}", f.hit),
+                "r-graph",
+            ),
+        ),
+        (
+            "/api/v1/team/memories",
+            s.req(get.clone(), "/api/v1/team/memories", "r-team"),
+        ),
+        (
             "/api/v1/compat/call",
             s.req(post.clone(), "/api/v1/compat/call", "r-compat")
                 .json(&serde_json::json!({"tool": "mempalace_status", "arguments": {}})),
@@ -593,6 +613,18 @@ async fn every_logged_route_writes_its_row() {
             "/api/v1/events",
             s.req(get.clone(), "/api/v1/events", "r-events")
                 .header("x-alice-channel", "cli"),
+        ),
+        (
+            "/api/v1/memories",
+            s.req(get.clone(), "/api/v1/memories?status=all", "r-list"),
+        ),
+        (
+            "/api/v1/memories/export",
+            s.req(
+                get.clone(),
+                "/api/v1/memories/export?format=markdown",
+                "r-export",
+            ),
         ),
     ];
     let mut covered = std::collections::BTreeSet::new();
@@ -650,9 +682,15 @@ async fn every_logged_route_writes_its_row() {
         ("/api/v1/reviews", "r-reviews"),
         ("/api/v1/stats", "r-stats"),
         ("/api/v1/projects", "r-projects"),
+        ("/api/v1/projects/links", "r-plinks"),
+        ("/api/v1/entities", "r-entities"),
+        ("/api/v1/graph", "r-graph"),
+        ("/api/v1/team/memories", "r-team"),
         ("/api/v1/compat/call", "r-compat"),
         ("/api/v1/events", "r-events"),
         ("/api/v1/events/stream", "r-stream"),
+        ("/api/v1/memories", "r-list"),
+        ("/api/v1/memories/export", "r-export"),
     ] {
         let rows = f.rows(session).await;
         let (code, channel) = expect(route);

@@ -46,7 +46,8 @@ program happens to start does not inherit them (the daemon is the person's, not 
 * **Forging.** A declared topic reserves its namespace, the part before its first `:`. A topic the agent sends in that
   namespace (`alula:bot:reviewer`, `alula-task-t-9`, `Alula Bot X`) is dropped on `remember`; on `update_memory` the
   reserved topics a memory already has stay as they are, whatever the agent sends, so a label can be neither added nor
-  removed by the agent. Topics outside the namespace are the agent's as before.
+  removed by the agent. Topics outside the namespace are the agent's as before. A bulk retag
+  (`POST /api/v1/memories/bulk`) sent with the session's labels is refused when it names a topic in the namespace.
 
 Labels alone (topics and a session, no bound) do not restrict anything.
 
@@ -82,10 +83,12 @@ away, and the session is not captured (below). `private`: writes go to the perso
 anything is sent to the team store, and so is every change to a `team:` memory. The refusal does not repeat the text.
 
 **Everything else is refused to a bounded session**: stats, the project list, history, reviews, merges, undo, ingest,
-import, labels, settings, the admin routes, and every `mempalace_*` compatibility tool. Over HTTP this is a default
-deny: `http::BOUNDED_ROUTES` lists the routes a bounded request may call, and a route added later is refused until it
-is listed (`the_bounds_guard_covers_every_private_route` checks the list against the router). In the service the
-same calls refuse by themselves (`refuse_bounded`), so MCP and the local backend are covered too. A test
+import, labels, settings, the admin routes, every `mempalace_*` compatibility tool, and the manager's routes (the
+memory list, bulk changes, export, the graph, entities, the lines between projects, the team's list, "share with the
+team"). Over HTTP this is a default deny: `http::BOUNDED_ROUTES` lists the routes a bounded request may call, and a
+route added later is refused until it is listed (`the_bounds_guard_covers_every_private_route` checks the list
+against the router). In the service the same calls refuse by themselves (`refuse_bounded`), so MCP and the local
+backend are covered too. A test
 (`responders_write_only_through_the_bounded_calls`) fails when a responder writes through any door but
 `remember_for`, `assert_fact_for` and `update_for`.
 
@@ -154,6 +157,9 @@ sends other sessions' transcripts.
 * Sessions captured through the tenant script are declared by the script's worker, a moment before their first
   upload; an upload that some other client sends for the same session id before that is captured as undeclared.
 * A fact with no source memory counts as general memory, as in the read guard.
+* Labels without a bound restrict nothing, so such a session can still merge, move, archive or forget memories, undo
+  and resolve review items: changes that put no label on anything. A launcher that wants every change of a session
+  held to `remember`, `update_memory` and `assert_fact` declares a bound (`ALICE_SHARE=deny` is enough).
 
 ## Upgrading and going back
 

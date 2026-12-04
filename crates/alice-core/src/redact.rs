@@ -211,6 +211,12 @@ fn secret_value(v: &str) -> bool {
     (letters && digits) || separator || (v.chars().count() >= 16 && entropy(v) >= 3.0)
 }
 
+/// [`secret_value`] for a value written after a Thai sentence ("รหัสผ่านเครื่อง staging คือ
+/// Tr0ub4dor&3tH2"): ASCII only, so a Thai word that follows `คือ` in prose is never taken for one.
+fn thai_secret_value(v: &str) -> bool {
+    v.is_ascii() && secret_value(v)
+}
+
 /// The value after a command-line flag such as `--password`: anything that is not another
 /// flag, a variable or code.
 fn flag_value(v: &str) -> bool {
@@ -230,6 +236,64 @@ fn not_hex_only_escaped(v: &str) -> bool {
 
 fn high_entropy(v: &str) -> bool {
     !v.starts_with("[REDACTED") && !code_like(v) && !path_like(v) && entropy(v) >= HIGH_ENTROPY
+}
+
+/// Zero-width and other invisible format characters that can be slipped inside a token.
+fn invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{034F}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}')
+}
+
+/// `text` with every run of three or more short ASCII groups that are not plain lower-case
+/// words (`SPCD ODNN 7EXA MPLE`) written as one token, the rest untouched.
+fn join_groups(text: &str) -> String {
+    let group = |t: &str| {
+        (2..=8).contains(&t.len())
+            && t.bytes().all(|b| b.is_ascii_alphanumeric())
+            && !t.bytes().all(|b| b.is_ascii_lowercase())
+    };
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        let mut j = i;
+        while j < toks.len() && group(toks[j]) {
+            j += 1;
+        }
+        if j - i >= 3 {
+            out.push(toks[i..j].concat());
+            i = j;
+        } else {
+            out.push(toks[i].to_string());
+            i += 1;
+        }
+    }
+    out.join(" ")
+}
+
+/// The forms of `text` a stricter screen (sharing with a team) checks besides the text itself:
+/// compatibility-normalised (NFKC) with invisible characters removed, and that with every
+/// whitespace run inside it removed too (a key written in groups: `AKIA SPCD ODNN 7EXA MPLE`).
+/// Sharing refuses on a hit in any of them; a false hit only costs an edit before sharing.
+///
+/// ```
+/// use alice_core::redact::screen_variants;
+/// let v = screen_variants("key AKIA\u{200b}IOSFODNN7EXAMPLE and AKIA IOSF ODNN 7EXA MPLE");
+/// assert!(v.iter().any(|t| t.contains("AKIAIOSFODNN7EXAMPLE")));
+/// ```
+pub fn screen_variants(text: &str) -> Vec<String> {
+    use unicode_normalization::UnicodeNormalization;
+    let clean: String = text.nfkc().filter(|c| !invisible(*c)).collect();
+    let packed: String = clean.chars().filter(|c| !c.is_whitespace()).collect();
+    let grouped = join_groups(&clean);
+    let mut out = vec![text.to_string()];
+    for v in [clean, grouped, packed] {
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out
 }
 
 fn builtin_detectors() -> Vec<Detector> {
@@ -346,6 +410,14 @@ fn builtin_detectors() -> Vec<Detector> {
             r#"(?i)(?:[A-Za-z0-9_]*(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|auth[_-]?token|client[_-]?secret)|รหัสผ่าน)["']?\s*[:=]\s*["']?([^\s"',;]{6,})"#,
             1,
             secret_value,
+        ),
+        // A password said in Thai: "รหัสผ่านเครื่อง staging คือ <value>" / "พาสเวิร์ด: <value>". The
+        // keyword, up to 40 characters of the same line, then คือ, เป็น, `:` or `=`.
+        d(
+            "password_assignment",
+            r#"(?:รหัสผ่าน|รหัส|พาสเวิร์ด|พาสเวิด|พาส|ยูสเซอร์|ยูเซอร์)[^\n]{0,40}?(?:คือ|เป็น|[:=])\s*["']?([^\s"',;]{6,})"#,
+            1,
+            thai_secret_value,
         ),
         d(
             "password_assignment",
@@ -1322,6 +1394,57 @@ mod tests {
                 out.text
             );
         }
+    }
+
+    #[test]
+    fn a_password_said_in_thai_is_redacted_and_thai_prose_is_not() {
+        let r = Redactor::builtin();
+        for (input, secret) in [
+            ("รหัสผ่านเครื่อง staging คือ Tr0ub4dor&3tH2", "Tr0ub4dor&3tH2"),
+            ("พาสเวิร์ด: Tr0ub4dor&3tH2 ห้ามบอกใคร", "Tr0ub4dor&3tH2"),
+            ("รหัส wifi เป็น Hunter22xyz", "Hunter22xyz"),
+        ] {
+            let out = r.apply(input);
+            assert!(
+                out.found.contains(&"password_assignment".to_string()),
+                "{input}: {out:?}"
+            );
+            assert!(!out.text.contains(secret), "{input} → {}", out.text);
+        }
+        for prose in [
+            "รหัสผ่านคือการยืนยันตัวตนของผู้ใช้งานระบบ",
+            "ตั้งรหัสผ่านให้ยาวและเดาไม่ได้ เป็นวิธีที่ดี",
+            "รหัสไปรษณีย์ของบ้านคือ 10110 ครับ",
+            "ยูสเซอร์ใหม่เป็นพนักงานฝ่ายขาย",
+        ] {
+            let out = r.apply(prose);
+            assert!(out.found.is_empty(), "{prose}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn screen_variants_see_through_invisible_characters_and_grouping() {
+        let r = Redactor::builtin();
+        for text in [
+            "the key is AKIA\u{200b}IOSFODNN7EXAMPLE ok",
+            "the key is AKIA IOSF ODNN 7EXA MPLE ok",
+        ] {
+            assert!(
+                r.apply(text).found.is_empty(),
+                "the plain text slips through: {text}"
+            );
+            assert!(
+                screen_variants(text)
+                    .iter()
+                    .any(|v| !r.apply(v).found.is_empty()),
+                "{text}"
+            );
+        }
+        assert!(
+            screen_variants("plain words")
+                .iter()
+                .all(|v| r.apply(v).found.is_empty())
+        );
     }
 
     /// Final review A-I2: a value is a reference only when the whole value is one; an upper-case

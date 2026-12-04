@@ -1,11 +1,13 @@
 //! SQLite storage. Only the daemon opens the database.
 
+pub mod browse;
 pub mod capture;
 pub mod compat;
 pub mod embeddings;
 pub mod events;
 pub mod fts;
 pub mod gate_labels;
+pub mod graph;
 pub mod history;
 pub mod import;
 pub mod judge;

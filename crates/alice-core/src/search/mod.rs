@@ -1095,6 +1095,7 @@ pub fn related_for(conn: &Connection, ids: &[String], fence: &RelatedFence) -> R
             title,
             via,
             origin: (origin == Origin::Distill.as_str()).then_some(origin),
+            project: None,
         });
         out.projects.push(project);
     }

@@ -12,7 +12,8 @@
 //!   team store with `private` or `X-Alice-Share: deny`; and with bounded reads, only inside the
 //!   reach (a memory outside it cannot be superseded, edited or cited).
 //! * Every other read or write through the daemon (reviews, history, stats, the project list,
-//!   merges, undo, `mempalace_*`, the admin routes) is refused: [`refuse_bounded`] in the
+//!   merges, undo, `mempalace_*`, the admin routes, the manager's list, bulk change, export,
+//!   graph and "share with the team") is refused: [`refuse_bounded`] in the
 //!   service's `*_for` calls, and the HTTP router's own list (`http::BOUNDED_ROUTES`).
 //!
 //! Without a declaration every function here returns at once and changes nothing.

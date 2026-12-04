@@ -351,6 +351,7 @@ mod tests {
             title: "related title".into(),
             via: "supersedes".into(),
             origin: None,
+            project: None,
         }];
         for budget in [120, 300, 777, 1500] {
             let (text, omitted) = pack_text(&out, Some("app"), budget);
@@ -537,6 +538,7 @@ mod tests {
                 via: "supersedes".into(),
                 origin: None,
                 held: None,
+                project: None,
             }],
             ..Default::default()
         };
