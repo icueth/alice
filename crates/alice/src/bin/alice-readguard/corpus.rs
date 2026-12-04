@@ -1212,7 +1212,7 @@ impl Gen {
                     "unlabeled_block_th",
                     v.clone(),
                     false,
-                    format!("เซิร์ฟเวอร์ staging\nไอพี : {ip}\nผู้ใช้ : deploy\nรหัส : {v}"),
+                    format!("เซิร์ฟเวอร์ staging\nไอพี : {ip}\nผู้ใช้ : deploy\nกุญแจเข้า : {v}"),
                 )
             }
             _ => {
