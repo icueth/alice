@@ -276,6 +276,7 @@ pub const HTTP_ROUTES: &[(&str, Option<Path>)] = &[
     ("/api/v1/memories/merge", None),
     ("/api/v1/projects/merge", None),
     ("/api/v1/capture/notify", None),
+    ("/api/v1/capture/declare", None),
     ("/api/v1/capture/transcript", None),
     ("/api/v1/capture/distill", None),
     ("/api/v1/import/mempalace", None),

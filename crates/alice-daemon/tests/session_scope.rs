@@ -1438,17 +1438,6 @@ async fn http_headers_bound_a_request_whatever_else_it_sends() {
                 serde_json::json!({"subject": "a", "predicate": "b", "object": "c"}),
             ),
             (
-                "/api/v1/capture/notify",
-                serde_json::json!({
-                    "agent": "claude-code", "event": "Stop", "session_id": "s1",
-                    "transcript_path": "/tmp/nothing.jsonl",
-                }),
-            ),
-            (
-                "/api/v1/capture/transcript",
-                serde_json::json!({"agent": "claude-code", "session_id": "s1", "lines": []}),
-            ),
-            (
                 "/api/v1/ingest",
                 serde_json::json!({"source": {}, "chunks": []}),
             ),
@@ -1462,6 +1451,105 @@ async fn http_headers_bound_a_request_whatever_else_it_sends() {
         }
     }
     assert_eq!(memory_count(&f.svc), before);
+    // A session that writes nothing is not captured: its hook's notice is taken and kept as
+    // what the session declared, no pass is queued, and a later notice or upload of the same
+    // session that declares nothing is not captured either. (`write: private` is captured.)
+    let transcript_dir = tempfile::tempdir().unwrap();
+    let transcript = transcript_dir.path().join("s-none.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"type\":\"user\",\"uuid\":\"u1\",\"timestamp\":\"2026-12-04T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"zebrafish capture canary\"}}\n",
+    )
+    .unwrap();
+    let notice = |session: &str| {
+        serde_json::json!({
+            "agent": "claude-code", "event": "session-end", "session_id": session,
+            "transcript_path": transcript, "cwd": f.alpha,
+        })
+    };
+    for (i, pairs) in [
+        &[("x-alice-write", "none")][..],
+        &[("x-alice-write", "private"), ("x-alice-write", "none")][..],
+        &[("x-alice-write", "")][..],
+        &[("x-alice-topics", "not a name")][..],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let session = format!("s-none-{i}");
+        let (s, text) = h.post("/api/v1/capture/notify", pairs, notice(&session)).await;
+        assert_eq!((s, text.as_str()), (202, "{\"queued\":false}"), "{pairs:?}");
+        let (s, text) = h.post("/api/v1/capture/notify", &[], notice(&session)).await;
+        assert_eq!((s, text.as_str()), (202, "{\"queued\":false}"), "{pairs:?}: later");
+        let upload = format!(
+            "/api/v1/capture/transcript?agent=claude-code&session={session}&offset=0&event=session-end"
+        );
+        let r = h
+            .client
+            .post(h.url(&upload))
+            .bearer_auth(&h.token)
+            .body(std::fs::read(&transcript).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let a: serde_json::Value = r.json().await.unwrap();
+        assert_eq!((a["turns_stored"].as_u64(), a["chunks_stored"].as_u64()), (Some(0), Some(0)), "{a}");
+    }
+    // The declaration by itself (what `alice hook` sends for such a session), by a bounded
+    // request too; a session id that is not one is refused.
+    let (s, text) = h
+        .post(
+            "/api/v1/capture/declare",
+            &[("x-alice-read-scope", "project")],
+            serde_json::json!({
+                "agent": "codex", "session_id": "s-declared",
+                "declared": {"write": "none", "topics": "alula:bot:coder"},
+            }),
+        )
+        .await;
+    assert_eq!(s, 200, "{text}");
+    let kept: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        kept["declared"],
+        serde_json::json!({
+            "topics": ["alula:bot:coder"], "read_scope": "project", "write": "none", "share": "allow",
+        })
+    );
+    let (s, text) = h
+        .post(
+            "/api/v1/capture/declare",
+            &[],
+            serde_json::json!({"agent": "codex", "session_id": "../x", "declared": {"write": "none"}}),
+        )
+        .await;
+    assert_eq!(s, 400, "{text}");
+    assert_eq!(memory_count(&f.svc), before, "nothing was captured, no event recorded");
+    let (s, text) = h
+        .post("/api/v1/capture/notify", &[("x-alice-write", "private")], notice("s-private"))
+        .await;
+    assert_eq!((s, text.as_str()), (202, "{\"queued\":true}"));
+    let c = rusqlite::Connection::open_with_flags(
+        f.svc.home().db(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let captured = || -> Vec<String> {
+        c.prepare("SELECT uri FROM sources WHERE uri LIKE 'claude-code:session:s-%' ORDER BY uri")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    // The worker reads the file after the notice settles.
+    let waited = std::time::Instant::now();
+    while captured().is_empty() && waited.elapsed() < std::time::Duration::from_secs(20) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(captured(), ["claude-code:session:s-private"]);
+    let before = memory_count(&f.svc);
     // Sharing off: a credential does not go the shared way.
     let (s, text) = h
         .post(
