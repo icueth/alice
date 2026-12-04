@@ -2689,3 +2689,178 @@ fn responders_call_only_gated_reads() {
         "listed but no longer called (remove them): {stale:?}"
     );
 }
+
+// ---- Review T-508 of T-492 (AL-1, AL-6): the list and export behind the read guard.
+
+fn list_q(filter: serde_json::Value) -> alice_core::store::browse::ListQuery {
+    serde_json::from_value(filter).unwrap()
+}
+
+/// The list's counts must not tell a reader the topics of a project whose labels hide them
+/// (`outside --hide-titles`, `always`): a `topic=` filter of such a topic counts the same as a
+/// topic nobody has (finding F1). On 2689dab `total` (and the items, as labels) answer "yes".
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "review T-508 F1: fails on 2689dab, topic= filter is an oracle for hidden topics"]
+async fn review_a_topic_filter_does_not_reveal_hidden_topics() {
+    let f = fx(&[], |_| {}).await;
+    let aud = mcp_aud();
+    let total = |topic: &'static str| {
+        let svc = f.svc.clone();
+        let aud = aud.clone();
+        async move {
+            svc.list_memories_for(
+                list_q(serde_json::json!({"topic": topic, "status": "all"})),
+                &aud,
+            )
+            .await
+            .unwrap()
+            .into_inner()
+            .total
+        }
+    };
+    let nobody = total("nobody-has-this-topic").await;
+    let hidden = total(HIDE_TOPIC).await;
+    let vault = total(VAULT_TOPIC).await;
+    eprintln!("REVIEW topic oracle: nobody={nobody} hide-titles={hidden} always={vault}");
+    assert_eq!((hidden, vault), (nobody, nobody));
+}
+
+/// Same question asked of `recall`'s `topics` filter (to tell whether F1 is new with the list or
+/// already there): prints what it answers; asserts nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_recall_topic_filter_for_comparison() {
+    let f = fx(&[], |_| {}).await;
+    for topic in [HIDE_TOPIC, VAULT_TOPIC, "nobody-has-this-topic"] {
+        let mut req = recall("zebrafish", &f.alpha, OutputFormat::Json);
+        req.topics = vec![topic.into()];
+        let out = f
+            .svc
+            .recall_for(req, &mcp_aud())
+            .await
+            .unwrap()
+            .into_inner();
+        let s = serde_json::to_string(&out).unwrap();
+        let hits = s.matches("\"held\"").count();
+        eprintln!(
+            "REVIEW recall topics=[{topic}]: {} bytes, held markers {hits}, kbiz id present {}",
+            s.len(),
+            s.contains(&f.kbiz)
+        );
+    }
+}
+
+/// The list's held items and its counts, from another project's chat and from none: no canary in
+/// the answer (titles, topics, bodies, snippets), every status; the export leaves the held ones
+/// out and names them.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_list_and_export_hold_every_marked_item() {
+    let f = fx(&[], |_| {}).await;
+    let aud = mcp_aud();
+    let mut page = f
+        .svc
+        .list_memories_for(
+            list_q(serde_json::json!({"status": "all", "limit": 200})),
+            &aud,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let body = serde_json::to_string(&page).unwrap();
+    assert!(leaks(&body).is_empty(), "{:?}", leaks(&body));
+    // Each held kind is there, as a label.
+    for id in [&f.person, &f.bank, &f.vault, &f.kbiz] {
+        let it = page.items.iter().find(|i| &i.id == id).unwrap();
+        assert!(it.held.is_some() && it.snippet.is_empty(), "{id}");
+    }
+    let kbiz = page.items.iter().find(|i| i.id == f.kbiz).unwrap();
+    assert!(kbiz.topics.is_empty() && kbiz.title.is_empty(), "{kbiz:?}");
+    // Each topic filter value of the counts, every page shape (limit 1 pages).
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut q = serde_json::json!({"status": "all", "limit": 1, "facets": true});
+        if let Some(c) = &cursor {
+            q["cursor"] = c.clone().into();
+        }
+        let p = f
+            .svc
+            .list_memories_for(list_q(q), &aud)
+            .await
+            .unwrap()
+            .into_inner();
+        let b = serde_json::to_string(&p).unwrap();
+        assert!(leaks(&b).is_empty(), "{:?}", leaks(&b));
+        match p.next_cursor {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    page.items.clear();
+    let e = f
+        .svc
+        .export_for(
+            serde_json::from_value(serde_json::json!({"status": "all"})).unwrap(),
+            &aud,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    let b = serde_json::to_string(&e).unwrap();
+    assert!(leaks(&b).is_empty(), "{:?}", leaks(&b));
+    for id in [&f.person, &f.bank, &f.vault, &f.kbiz] {
+        assert!(e.held.contains(id), "{id} not named held");
+        assert!(!e.memories.iter().any(|m| &m.id == id));
+    }
+    assert!(e.memories.iter().any(|m| m.id == f.normal));
+    // A `titles` reader: every list item is a label without a snippet, the export holds nothing.
+    let titles = Audience {
+        level: Level::Titles,
+        ..mcp_aud()
+    };
+    let p = f
+        .svc
+        .list_memories_for(
+            list_q(serde_json::json!({"status": "all", "limit": 200})),
+            &titles,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        p.items
+            .iter()
+            .all(|i| i.held.is_some() && i.snippet.is_empty())
+    );
+    let e = f
+        .svc
+        .export_for(
+            serde_json::from_value(serde_json::json!({})).unwrap(),
+            &titles,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(e.memories.is_empty(), "{}", e.memories.len());
+    // `off` reads nothing, bulk included.
+    let off = Audience {
+        level: Level::Off,
+        ..mcp_aud()
+    };
+    assert!(
+        f.svc
+            .list_memories_for(list_q(serde_json::json!({})), &off)
+            .await
+            .is_err()
+    );
+    assert!(f.svc.export_for(Default::default(), &off).await.is_err());
+    let req = serde_json::from_value(serde_json::json!({"action": "archive", "ids": [f.normal]}))
+        .unwrap();
+    assert!(f.svc.bulk_update(req, &off).await.is_err());
+    // A team id in a bulk is refused for that item, the rest goes on.
+    let req = serde_json::from_value(
+        serde_json::json!({"action": "archive", "ids": ["team:01XYZ", f.spare[0]]}),
+    )
+    .unwrap();
+    let r = f.svc.bulk_update(req, &aud).await.unwrap();
+    assert_eq!(r.changed, vec![f.spare[0].clone()]);
+    assert_eq!(r.failed[0].id, "team:01XYZ");
+}
