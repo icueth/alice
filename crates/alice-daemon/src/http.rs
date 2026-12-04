@@ -185,6 +185,52 @@ pub async fn host_guard(State(g): State<Guard>, req: Request, next: Next) -> Res
     }
 }
 
+/// The routes a bounded session (AL-2, [`crate::gate::Bounds`]) may call: each applies the
+/// session's bounds itself, or gives no memory content and changes nothing. Every other route
+/// is refused to it by [`bounds_guard`], whatever it does: a route added later is refused until
+/// it is listed here (a test checks the list against the router).
+pub const BOUNDED_ROUTES: &[&str] = &[
+    // The daemon's state, as `alice mcp` and the launcher ask for it.
+    "/api/v1/health",
+    "/api/v1/settings/flags",
+    // Bounded by the service (`*_for`).
+    "/api/v1/recall",
+    "/api/v1/context",
+    "/api/v1/get",
+    "/api/v1/facts/query",
+    "/api/v1/remember",
+    "/api/v1/update",
+    "/api/v1/facts/assert",
+    "/api/v1/capture/briefing",
+    // A session's own transcript, captured by its hook: refused below when its writes are off.
+    "/api/v1/capture/notify",
+    "/api/v1/capture/transcript",
+];
+/// Of [`BOUNDED_ROUTES`], those that write for a session without going through the service's
+/// own check: refused when the session writes nothing.
+const BOUNDED_WRITES: &[&str] = &["/api/v1/capture/notify", "/api/v1/capture/transcript"];
+
+/// Refuses a bounded session every route outside [`BOUNDED_ROUTES`]. A request that declares no
+/// bound passes untouched.
+pub async fn bounds_guard(req: Request, next: Next) -> Response {
+    let bounds = crate::gate::Bounds::from_headers(req.headers());
+    if bounds.bounded() {
+        let path = req.uri().path();
+        if !BOUNDED_ROUTES.contains(&path) {
+            let e = crate::gate::refuse_bounded(&bounds, path)
+                .err()
+                .unwrap_or_else(|| AliceError::invalid("refused"));
+            return ApiError(e).into_response();
+        }
+        if BOUNDED_WRITES.contains(&path)
+            && let Err(e) = bounds.check_write("capturing this session")
+        {
+            return ApiError(e).into_response();
+        }
+    }
+    next.run(req).await
+}
+
 pub struct ApiError(pub AliceError);
 
 impl From<AliceError> for ApiError {
@@ -321,6 +367,8 @@ async fn ping(
     if st.svc.is_tenant() {
         capabilities.push(CAP_TENANT.to_string());
     }
+    // AL-2: a launcher that bounds a session checks this before it relies on the bounds.
+    capabilities.push(crate::gate::SCOPE_CAPABILITY.to_string());
     // Read guard A2 (§5.3): a launcher that asks for `titles` or `off` checks this first.
     if st.svc.settings().gate.mode != alice_core::settings::GateMode::Off {
         capabilities.push(crate::gate::CAPABILITY.to_string());
@@ -416,11 +464,14 @@ async fn merge_projects(
 /// A read-only database never loses a `remember`: it is spooled (202) and applied after repair.
 async fn remember(
     State(st): State<AppState>,
+    headers: HeaderMap,
     ApiJson(mut req): ApiJson<RememberRequest>,
 ) -> Result<Response, ApiError> {
     clear_wire_hint(&st.svc, &mut req.project_hint);
     let scope_req = req.clone();
-    let r = match st.svc.remember_or_spool(req).await {
+    // The session's labels and bounds (AL-2) apply to the write.
+    let aud = Audience::from_headers(&headers);
+    let r = match st.svc.remember_for(req, &aud).await {
         Ok(r) => r,
         Err(e) if alice_core::redact::is_refusal(&e) => {
             let later = st.svc.rules_fail_closed(scope_req.scope()).await;
@@ -478,9 +529,11 @@ async fn facts(
 }
 async fn assert_fact(
     State(st): State<AppState>,
+    headers: HeaderMap,
     ApiJson(req): ApiJson<AssertFactRequest>,
 ) -> ApiResult<alice_core::store::kg::FactOutcome> {
-    Ok(Json(st.svc.assert_fact(req).await?))
+    let aud = Audience::from_headers(&headers);
+    Ok(Json(st.svc.assert_fact_for(req, &aud).await?))
 }
 async fn ingest(
     State(st): State<AppState>,
@@ -1324,6 +1377,8 @@ pub fn router(svc: Arc<Service>, token: String, port: u16, shutdown: Cancellatio
         .route("/api/v1/admin/shutdown", post(admin_shutdown))
         .route("/api/v1/admin/token/rotate", post(rotate_token))
         .with_state(state.clone())
+        // Inside the token guard: only an authenticated request is told what it may not do.
+        .layer(middleware::from_fn(bounds_guard))
         // Before the guard layer, so `/mcp` is covered by it. Its streams end on a rotation too.
         .merge(
             Router::new()
@@ -1378,6 +1433,36 @@ mod tests {
                     .any(|(p, path)| p == route && path.is_some()),
                 "`alice {cmd}` calls {route}, which is not logged"
             );
+        }
+    }
+
+    /// AL-2: the bounds guard wraps every route that takes the token, and the routes a bounded
+    /// session may call are routes of that router by their exact path. A route added after the
+    /// guard's layer, or a listed path that is no route, fails here.
+    #[test]
+    fn the_bounds_guard_covers_every_private_route() {
+        let src = include_str!("http.rs");
+        let body = &src[src.find("pub fn router(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let private = &body[body.find("let private = Router::new()").unwrap()..];
+        let layer = private
+            .find(".layer(middleware::from_fn(bounds_guard))")
+            .expect("the bounds guard is a layer of the private router");
+        let (guarded, after) = private.split_at(layer);
+        assert!(
+            !after.contains(".route("),
+            "a route added after the bounds guard's layer is not guarded"
+        );
+        assert!(guarded.matches(".route(").count() > 40);
+        for r in BOUNDED_ROUTES {
+            assert!(!r.contains('{'), "{r}: the guard compares exact paths");
+            assert!(
+                guarded.contains(&format!(".route(\"{r}\"")),
+                "BOUNDED_ROUTES names `{r}`, no such private route"
+            );
+        }
+        for w in BOUNDED_WRITES {
+            assert!(BOUNDED_ROUTES.contains(w), "{w}");
         }
     }
 

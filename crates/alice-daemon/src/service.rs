@@ -1825,7 +1825,7 @@ impl Service {
     /// Project for a request (precedence: spec §4.1, then §2.8's project hint on a tenant). A `client_project` is mirrored first
     /// (on the blocking pool), whatever wins; a working directory not seen in the last minute is
     /// resolved with git on the blocking pool, and never on a server tenant.
-    async fn choose(&self, scope: Scope<'_>) -> Result<ProjectChoice> {
+    pub(crate) async fn choose(&self, scope: Scope<'_>) -> Result<ProjectChoice> {
         let mirrored = match scope.client_project {
             Some(cp) => {
                 let (home, cp) = (self.home.clone(), cp.clone());
@@ -2172,7 +2172,7 @@ impl Service {
         team.call(method, path, body, SHARED_TIMEOUT).await
     }
 
-    async fn team_get(&self, req: GetRequest) -> Result<GetResponse> {
+    pub(crate) async fn team_get(&self, req: GetRequest) -> Result<GetResponse> {
         self.team_json(reqwest::Method::POST, "/api/v1/get", Some(&req))
             .await
     }
@@ -2466,6 +2466,9 @@ impl Service {
         // Resolved before a reader connection is taken: it may run git. (And before the query is
         // embedded: a remote embedder gets the query only if the project may use it.)
         let explicit = explicit_slug(req.project.as_deref()).is_some();
+        // A session with bounded reads (AL-2): the projects it may see, and none other named.
+        let reach = self.reach_for(aud, Some(req.scope())).await?;
+        Self::check_named(reach.as_ref(), req.project.as_deref(), "recall")?;
         let choice = self.choose(req.scope()).await?;
         // A call that names a project is still read from the chat's own project (§2.9).
         let own_chat = if explicit && matches!(&marks, Ok(m) if !m.projects.is_empty()) {
@@ -2554,13 +2557,22 @@ impl Service {
         };
         let logging = cfg.gate.log && aud.logged();
         let related_mode = cfg.gate.related;
+        let bound = reach.clone();
         let (out, slug, fence) = self
             .read(move |c| {
                 let scope = ProjectResolver::read_scope(c, choice, explicit)?;
+                // A name that resolves to a project out of reach (an older name of one).
+                if let Some(r) = &bound
+                    && explicit
+                    && !r.allows(&scope.project.slug)
+                {
+                    return Err(r.refusal("recall"));
+                }
                 let fence = recall_fence(related_mode, &scope);
                 let params = SearchParams {
                     query: req.query,
                     project_filter_id: scope.filter_id.clone(),
+                    project_scope_ids: bound.as_ref().map(crate::gate::Reach::ids),
                     current_project_id: scope.current_id(),
                     topics: req
                         .topics
@@ -2610,6 +2622,10 @@ impl Service {
         if let Some(task) = team_task {
             match task.await {
                 Ok(Ok(mut hits)) => {
+                    // The team's memory is seen within the same reach.
+                    if let Some(r) = &reach {
+                        hits.retain(|h| r.allows(&h.project));
+                    }
                     if precise {
                         withhold_from_judge(&self.settings, &mut hits);
                     }
@@ -2685,6 +2701,11 @@ impl Service {
             for h in &mut out.hits {
                 h.cloud_ok = Some(allowed.contains(&h.project));
             }
+        }
+        // What is out of a bounded session's reach is not in the answer at all, as a label
+        // either (the related memories of a link, and anything the filters above let by).
+        if let Some(r) = &reach {
+            crate::bounds::bound_search(&mut out, r);
         }
         // Read guard A2: after the ranking and the judge, before the pack (§2.1).
         let chat = if explicit {
@@ -3124,13 +3145,26 @@ impl Service {
         let marks = self.marks_for(aud).await;
         let max_tokens = req.max_tokens.unwrap_or(limits::DEFAULT_CONTEXT_TOKENS);
         let explicit = explicit_slug(req.project.as_deref()).is_some();
+        // A session with bounded reads (AL-2): only its reach, and no part from outside it.
+        let reach = self.reach_for(aud, Some(req.scope())).await?;
+        Self::check_named(reach.as_ref(), req.project.as_deref(), "context")?;
+        let parts = alice_core::context::Parts {
+            preferences: reach.as_ref().is_none_or(|r| r.global),
+            reviews: reach.is_none(),
+        };
         let choice = self.choose(req.scope()).await?;
         let own_chat = if explicit && matches!(&marks, Ok(m) if !m.projects.is_empty()) {
             self.chat_of(req.scope()).await
         } else {
             None
         };
-        let team_task = self.start_team_context(&req, &choice, max_tokens);
+        // The team's briefing of a project has the team's general preferences in it: only a
+        // session that may read the general memory gets it.
+        let team_task = if parts.preferences {
+            self.start_team_context(&req, &choice, max_tokens)
+        } else {
+            None
+        };
         let (mode, fault, who) = (
             self.settings().gate.mode,
             self.opts.gate_fault.clone(),
@@ -3139,6 +3173,11 @@ impl Service {
         let (guard, mut out, shown, verdicts) = self
             .read(move |c| {
                 let scope = ProjectResolver::read_scope(c, choice, explicit)?;
+                if let Some(r) = &reach
+                    && !r.allows(&scope.project.slug)
+                {
+                    return Err(r.refusal("context"));
+                }
                 let chat = if explicit {
                     own_chat
                 } else {
@@ -3155,12 +3194,13 @@ impl Service {
                     v.held()
                 };
                 // A placeholder project (never written to) gets the hint and the global preferences.
-                let (text, shown) = alice_core::context::build_gated(
+                let (text, shown) = alice_core::context::build_bounded(
                     c,
                     &scope.project,
                     max_tokens,
                     chrono::Utc::now(),
                     &hold,
+                    parts,
                 )?;
                 let verdicts = verdicts.into_inner();
                 Ok((
@@ -3759,7 +3799,9 @@ impl Service {
     /// item the gate fails on comes without its content.
     pub async fn get_for(&self, req: GetRequest, aud: &Audience) -> Result<Released<GetResponse>> {
         let guard = self.guard_for(&aud.clone().at(None), None).await?;
-        let mut out = self.get(req).await?;
+        // A session with bounded reads (AL-2): an id out of its reach is one nothing has.
+        let reach = self.reach_for(aud, None).await?;
+        let mut out = self.get_within(req, reach).await?;
         let mut verdicts = Verdicts::new();
         if !guard.passes_all() {
             for f in &mut out.memories {
@@ -3794,9 +3836,16 @@ impl Service {
         aud: &Audience,
     ) -> Result<Released<FactsResponse>> {
         let guard = self.guard_for(aud, None).await?;
+        let reach = self.reach_for(aud, None).await?;
         let mut out = self.facts(req).await?;
+        let mut bounded = false;
+        if let Some(r) = &reach {
+            let before = out.facts.len();
+            self.bound_facts(r, &mut out.facts).await;
+            bounded = out.facts.len() != before;
+        }
         let verdicts = self.gate_facts(&guard, &mut out.facts, &out.entity).await;
-        if verdicts.values().any(|v| v.0 == Outcome::Held) {
+        if bounded || verdicts.values().any(|v| v.0 == Outcome::Held) {
             out.text = facts_text(&out.entity, &out.facts);
         }
         self.record_json_with(aud, None, GatePath::P7, &out, verdicts);
@@ -3856,11 +3905,26 @@ impl Service {
     /// (P8, §2.7: a write is not a request to read).
     pub async fn update_for(
         &self,
-        req: UpdateRequest,
+        mut req: UpdateRequest,
         aud: &Audience,
     ) -> Result<Released<MemoryFull>> {
         let guard = self.guard_for(aud, None).await?;
+        self.bound_update(&mut req, aud).await?;
         let mut out = self.update(req).await?;
+        if let Some(r) = self.reach_for(aud, None).await? {
+            // As `get`: the links of a memory the session sees name only memories it may see.
+            let others: Vec<String> = out.links.iter().map(|l| l.id.clone()).collect();
+            let ok: std::collections::HashSet<String> = self
+                .read(move |c| {
+                    Ok(memories::get_many(c, &others)?
+                        .into_iter()
+                        .filter(|m| r.allows(&m.project))
+                        .map(|m| m.id)
+                        .collect())
+                })
+                .await?;
+            out.links.retain(|l| ok.contains(&l.id));
+        }
         let mut verdicts = Verdicts::new();
         if !guard.passes_all() {
             let m = &out.memory;
@@ -3880,6 +3944,7 @@ impl Service {
         req: MergeRequest,
         aud: &Audience,
     ) -> Result<Released<MergeResponse>> {
+        Self::wide(aud, "merge_memories")?;
         let guard = self.guard_for(aud, None).await?;
         Ok(guard.release(self.merge(req).await?))
     }
@@ -3891,6 +3956,7 @@ impl Service {
         req: EventsRequest,
         aud: &Audience,
     ) -> Result<Released<Vec<EventRow>>> {
+        Self::wide(aud, "the change history")?;
         let guard = self.guard_for(aud, None).await?;
         let mut out = self.events(req).await?;
         let verdicts = self.gate_events(&guard, &mut out).await;
@@ -3900,6 +3966,7 @@ impl Service {
 
     /// [`events_for`](Self::events_for) for the events of the history stream, one at a time.
     pub async fn event_for(&self, event: EventRow, aud: &Audience) -> Result<Released<EventRow>> {
+        Self::wide(aud, "the change history")?;
         let guard = self.guard_for(aud, None).await?;
         let mut out = vec![event];
         let verdicts = self.gate_events(&guard, &mut out).await;
@@ -3985,6 +4052,7 @@ impl Service {
         q: ReviewQuery,
         aud: &Audience,
     ) -> Result<Released<Vec<ReviewItem>>> {
+        Self::wide(aud, "review_list")?;
         let guard = self.guard_for(aud, None).await?;
         let mut out = self.reviews(q).await?;
         let verdicts = self.gate_reviews(&guard, &mut out).await;
@@ -3994,6 +4062,7 @@ impl Service {
 
     /// [`review`](Self::review) for `aud`, through the gate and recorded in the read log (P9).
     pub async fn review_for(&self, id: String, aud: &Audience) -> Result<Released<ReviewItem>> {
+        Self::wide(aud, "a review item")?;
         let guard = self.guard_for(aud, None).await?;
         let mut out = vec![self.review(id).await?];
         let verdicts = self.gate_reviews(&guard, &mut out).await;
@@ -4011,6 +4080,7 @@ impl Service {
         req: ResolveRequest,
         aud: &Audience,
     ) -> Result<Released<ResolveResponse>> {
+        Self::wide(aud, "review_resolve")?;
         let guard = self.guard_for(aud, None).await?;
         let ResolveResponse { review, message } = self.resolve_review(req).await?;
         let mut one = vec![review];
@@ -4075,6 +4145,7 @@ impl Service {
 
     /// [`stats`](Self::stats) for `aud`, recorded in the read log (P9: project names).
     pub async fn stats_for(&self, aud: &Audience) -> Result<Released<Stats>> {
+        Self::wide(aud, "stats")?;
         let guard = self.guard_for(aud, None).await?;
         let out = self.stats().await?;
         // Counts and project names, no item: one row with the answer's size.
@@ -4085,6 +4156,7 @@ impl Service {
 
     /// [`projects`](Self::projects) for `aud`, recorded in the read log (P9: project names).
     pub async fn projects_for(&self, aud: &Audience) -> Result<Released<Vec<ResolvedProject>>> {
+        Self::wide(aud, "the project list")?;
         let guard = self.guard_for(aud, None).await?;
         let out = self.projects().await?;
         // A project is not an item: one row with the answer's size.
@@ -4095,14 +4167,24 @@ impl Service {
 
     /// Memories by id. A duplicate that was merged into another memory is answered with the
     /// survivor, and `redirects` says so (spec §5.2).
-    pub async fn get(&self, mut req: GetRequest) -> Result<GetResponse> {
+    pub async fn get(&self, req: GetRequest) -> Result<GetResponse> {
+        self.get_within(req, None).await
+    }
+
+    /// [`get`](Self::get), with only the memories and chunks within `reach` when there is one:
+    /// an id that leads to anything else is answered as missing.
+    pub(crate) async fn get_within(
+        &self,
+        mut req: GetRequest,
+        reach: Option<crate::gate::Reach>,
+    ) -> Result<GetResponse> {
         let _busy = self.activity.enter();
         let (team_ids, own): (Vec<String>, Vec<String>) = std::mem::take(&mut req.ids)
             .into_iter()
             .partition(|id| id.starts_with(TEAM_PREFIX));
         if team_ids.is_empty() {
             req.ids = own;
-            return self.get_personal(req).await;
+            return self.get_personal(req, reach).await;
         }
         let team_req = GetRequest {
             ids: team_ids
@@ -4115,9 +4197,13 @@ impl Service {
             GetResponse::default()
         } else {
             req.ids = own;
-            self.get_personal(req).await?
+            self.get_personal(req, reach.clone()).await?
         };
-        let shared = self.team_get(team_req).await?;
+        let asked = team_req.ids.clone();
+        let mut shared = self.team_get(team_req).await?;
+        if let Some(r) = &reach {
+            Self::bound_team_get(r, &asked, &mut shared);
+        }
         out.memories
             .extend(shared.memories.into_iter().map(into_team_view));
         out.missing
@@ -4131,9 +4217,16 @@ impl Service {
         Ok(out)
     }
 
-    async fn get_personal(&self, req: GetRequest) -> Result<GetResponse> {
+    async fn get_personal(
+        &self,
+        req: GetRequest,
+        reach: Option<crate::gate::Reach>,
+    ) -> Result<GetResponse> {
         self.read(move |c| {
-            let found = memories::get_many(c, &req.ids)?;
+            let within = |slug: &str| reach.as_ref().is_none_or(|r| r.allows(slug));
+            let mut found = memories::get_many(c, &req.ids)?;
+            // Out of a bounded session's reach: as if no memory had the id.
+            found.retain(|m| within(&m.project));
             let mut out = GetResponse::default();
             for id in &req.ids {
                 if !found
@@ -4159,6 +4252,11 @@ impl Service {
                     }
                     continue;
                 };
+                // Merged into a memory out of reach: the id leads nowhere the session may see.
+                if !within(&followed.last.project) {
+                    out.missing.push(asked);
+                    continue;
+                }
                 for (i, hop) in followed.hops.into_iter().enumerate() {
                     let hop = if i == 0 {
                         Redirect { from: asked.clone(), to: hop.to }
@@ -4204,12 +4302,25 @@ impl Service {
                         })
                         .optional()?;
                     match found {
+                        Some(ch) if !within(&ch.project) => still.push(id),
                         Some(ch) if !out.chunks.iter().any(|x| x.id == ch.id) => out.chunks.push(ch),
                         Some(_) => {}
                         None => still.push(id),
                     }
                 }
                 out.missing = still;
+            }
+            // The links of a memory the session sees name only memories it may see.
+            if let Some(r) = &reach {
+                for f in &mut out.memories {
+                    let others: Vec<String> = f.links.iter().map(|l| l.id.clone()).collect();
+                    let ok: std::collections::HashSet<String> = memories::get_many(c, &others)?
+                        .into_iter()
+                        .filter(|m| r.allows(&m.project))
+                        .map(|m| m.id)
+                        .collect();
+                    f.links.retain(|l| ok.contains(&l.id));
+                }
             }
             Ok(out)
         })
@@ -6060,6 +6171,17 @@ impl Service {
                 ..ContextRequest::default()
             }
         };
+        // On a tenant the request names the project the hook's chat is in: that is the
+        // session's own place (a bounded session reads from there).
+        let placed;
+        let aud = if self.opts.tenant && aud.bounds.reads_bounded() {
+            placed = aud
+                .clone()
+                .at(crate::gate::ChatPlace::new(None, req.project.clone()));
+            &placed
+        } else {
+            aud
+        };
         let (out, items, grown) = self.context_items(req, GatePath::P2, aud).await?;
         let project = out.get().project.clone();
         // A held line is no longer than the entry it replaced, but for a bare label over a
@@ -6415,7 +6537,7 @@ fn screen_resolution(
 }
 
 /// The prefix of an id that lives in the team store.
-const TEAM_PREFIX: &str = "team:";
+pub(crate) const TEAM_PREFIX: &str = "team:";
 
 /// What a person is told when a shared write fails. The team store's own answer (its redaction
 /// rules' refusal, an invalid request, a missing memory) is passed on as it is; no answer, or a

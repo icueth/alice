@@ -60,6 +60,9 @@ pub struct SearchParams {
     pub query: String,
     /// Restrict to this project id.
     pub project_filter_id: Option<String>,
+    /// Restrict to these project ids (a session with bounded reads; `None`: no restriction).
+    /// Applied with `project_filter_id`: a row passes both. An empty list passes nothing.
+    pub project_scope_ids: Option<Vec<String>>,
     /// Boost this project id.
     pub current_project_id: Option<String>,
     pub topics: Vec<String>,
@@ -95,6 +98,13 @@ pub struct SearchParams {
     pub lists: Lists,
     /// Which projects memories related through a shared entity may come from (default: all).
     pub related_fence: RelatedFence,
+}
+
+/// Whether a row of `project_id` is outside the projects the search is bounded to.
+fn outside_scope(p: &SearchParams, project_id: &str) -> bool {
+    p.project_scope_ids
+        .as_ref()
+        .is_some_and(|ids| !ids.iter().any(|id| id == project_id))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -642,6 +652,7 @@ pub fn run_with_chunk_reads(
         before: time_bound(&p.before),
     };
     let filtered = p.project_filter_id.is_some()
+        || p.project_scope_ids.is_some()
         || !p.kinds.is_empty()
         || !topics.is_empty()
         || window.since.is_some()
@@ -829,6 +840,7 @@ impl Filters<'_> {
             if p.project_filter_id
                 .as_deref()
                 .is_some_and(|f| f != project_id)
+                || outside_scope(p, project_id)
                 || (!p.kinds.is_empty() && !p.kinds.contains(&m.kind))
                 || (!self.topics.is_empty() && !self.topics.iter().any(|t| m.topics.contains(t)))
                 || !self.window.contains(&m.created_at)
@@ -852,6 +864,7 @@ impl Filters<'_> {
             if p.project_filter_id
                 .as_deref()
                 .is_some_and(|f| f != c.project_id)
+                || outside_scope(p, &c.project_id)
                 || !self.window.contains(when)
             {
                 continue;
@@ -1544,6 +1557,52 @@ mod tests {
             assert!(!out.raw_fallback);
             assert!(out.hits.iter().all(|h| h.tier == Tier::Knowledge));
         }
+    }
+
+    /// A search bounded to some projects (a session with bounded reads) returns memories and
+    /// raw chunks of those projects only, whatever else matches; an empty bound returns nothing;
+    /// with a named project a row must pass both.
+    #[test]
+    fn a_project_bound_keeps_other_projects_memories_and_chunks_out() {
+        let f = fx();
+        let global = projects::upsert_project(&f.c, &crate::project::ProjectRef::global()).unwrap();
+        let (app, _) = f.add(&f.app, Kind::Decision, "zebra rollout decided for the app");
+        let (other, _) = f.add(&f.other, Kind::Decision, "zebra rollout decided elsewhere");
+        let (general, _) = f.add(&global, Kind::Preference, "zebra rollout notes are kept short");
+        f.chunk(&f.app, "s-app", "zebra rollout chatter in the app session");
+        f.chunk(&f.other, "s-other", "zebra rollout chatter in the other session");
+        let ids = |scope: Option<Vec<String>>, filter: Option<String>| {
+            let out = f.search(&SearchParams {
+                project_scope_ids: scope,
+                project_filter_id: filter,
+                include_raw: true,
+                ..f.params("zebra rollout")
+            });
+            let mut projects: Vec<String> = out.hits.iter().map(|h| h.project.clone()).collect();
+            projects.sort();
+            projects.dedup();
+            (
+                out.hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+                projects,
+            )
+        };
+        let (all, all_projects) = ids(None, None);
+        assert!(all.contains(&app) && all.contains(&other) && all.contains(&general));
+        assert_eq!(all_projects, ["app", "global", "other"]);
+        let (only_app, p) = ids(Some(vec![f.app.id.clone()]), None);
+        assert!(only_app.contains(&app) && !only_app.contains(&other) && !only_app.contains(&general));
+        assert_eq!(p, ["app"], "memories and raw chunks alike");
+        let (with_global, p) = ids(Some(vec![f.app.id.clone(), GLOBAL_ID.to_string()]), None);
+        assert!(with_global.contains(&app) && with_global.contains(&general));
+        assert_eq!(p, ["app", "global"]);
+        assert_eq!(ids(Some(Vec::new()), None).0, Vec::<String>::new());
+        // A named project outside the bound: nothing. Inside it: that project only.
+        assert!(ids(Some(vec![f.app.id.clone()]), Some(f.other.id.clone())).0.is_empty());
+        let (named, p) = ids(
+            Some(vec![f.app.id.clone(), GLOBAL_ID.to_string()]),
+            Some(GLOBAL_ID.to_string()),
+        );
+        assert_eq!((named, p), (vec![general], vec!["global".to_string()]));
     }
 
     /// SP2 spec §6.6: a distilled memory is found only once its judge stage is over, and then

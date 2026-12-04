@@ -3,6 +3,7 @@
 pub mod adopt;
 pub mod agent_hooks;
 pub mod backup;
+mod bounds;
 pub mod capture;
 pub mod client;
 pub mod client_projects;

@@ -28,13 +28,17 @@
 //! | session | `X-Alice-Session` | `ALICE_AUDIENCE_SESSION` |
 //! | pane | `X-Alice-Pane` | `ALICE_AUDIENCE_PANE` |
 //!
+//! | session labels and bounds | see [`Bounds`] | see [`Bounds`] |
+//!
 //! A value is a short name: 1 to 64 characters of `A-Z a-z 0-9 . _ : # % + -`, and nothing the
 //! secret detector would take for a credential. Anything else (a URL, a key, an e-mail address)
 //! is not recorded.
 
 mod guard;
 pub mod labels;
+mod scope;
 pub use guard::*;
+pub use scope::*;
 
 use crate::writer::{WriteOp, WriterHandle};
 use alice_core::error::Result;
@@ -64,6 +68,7 @@ pub const SESSION_ENV: &str = "ALICE_AUDIENCE_SESSION";
 pub const PANE_ENV: &str = "ALICE_AUDIENCE_PANE";
 /// The audience variables (not settings: `alice config` and `doctor` leave them alone).
 pub const AUDIENCE_ENV: [&str; 5] = [CLI_ENV, PROVIDER_ENV, SESSION_ENV, PANE_ENV, LEVEL_ENV];
+// The session's labels and bounds are [`BOUNDS_ENV`].
 
 /// Variables an agent or a launcher sets in the shells it starts (read guard A2, review S4).
 /// A CLI run with any of them set is not taken for a person at a terminal: its reads are gated
@@ -74,6 +79,11 @@ pub const AGENT_MARKERS: &[&str] = &[
     PROVIDER_ENV,
     SESSION_ENV,
     PANE_ENV,
+    SESSION_LABEL_ENV,
+    TOPICS_ENV,
+    READ_SCOPE_ENV,
+    WRITE_ENV,
+    SHARE_ENV,
     "CLAUDECODE",
     "CLAUDE_CODE_ENTRYPOINT",
     "CLAUDE_CODE_SESSION_ID",
@@ -328,6 +338,8 @@ pub struct Audience {
     /// Where the chat is (A2): what a request that carries no project of its own (facts,
     /// history, reviews, update) resolves the chat's project from. `None`: the chat is unknown.
     pub place: Option<ChatPlace>,
+    /// The session's labels and bounds (AL-2), as its launcher declared them.
+    pub bounds: Bounds,
 }
 
 /// The place a chat reads from, as `recall` would resolve its project: a working directory
@@ -508,6 +520,7 @@ impl Audience {
                 };
                 ChatPlace::new(dec(CHAT_CWD_HEADER), dec(CHAT_PROJECT_HEADER))
             },
+            bounds: Bounds::from_headers(h),
         }
     }
 
@@ -524,7 +537,8 @@ impl Audience {
             client: client_name(client),
             cli: get(CLI_ENV),
             provider: get(PROVIDER_ENV),
-            session: get(SESSION_ENV),
+            // The session a launch declares for its writes names its reads too.
+            session: get(SESSION_LABEL_ENV).or_else(|| get(SESSION_ENV)),
             pane: get(PANE_ENV),
             level: var(LEVEL_ENV)
                 .as_deref()
@@ -532,6 +546,7 @@ impl Audience {
                 .unwrap_or_default(),
             full: false,
             place: None,
+            bounds: Bounds::from_vars(&var),
         }
     }
 
@@ -610,6 +625,7 @@ impl Audience {
                 out.push((CHAT_PROJECT_HEADER, header_encode(h)));
             }
         }
+        out.extend(self.bounds.headers());
         out
     }
 

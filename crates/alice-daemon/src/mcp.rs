@@ -132,6 +132,13 @@ impl RemoteBackend {
     }
 
     /// Trust the daemon's answer about the admin tools for `ttl` (tests use zero).
+    /// What this session declares, instead of what the process's environment does (a host
+    /// that runs more than one session in a process; tests).
+    pub fn with_audience(mut self, audience: Audience) -> Self {
+        self.audience = audience;
+        self
+    }
+
     pub fn with_admin_ttl(mut self, ttl: Duration) -> Self {
         self.admin_ttl = ttl;
         self
@@ -318,11 +325,16 @@ impl Backend {
             Backend::Remote(b) => b.client_for(aud).await?.recall(&r).await,
         }
     }
-    /// Never fails because the daemon is down or read-only: the write is spooled instead.
-    async fn remember(&self, r: RememberRequest) -> AliceResult<RememberResponse> {
+    /// Never fails because the daemon is down or read-only: the write is spooled instead. The
+    /// session's labels and bounds apply (AL-2): in the daemon, and in `alice mcp` before a
+    /// write is queued for a daemon that is not there to apply them.
+    async fn remember(&self, r: RememberRequest, aud: &Audience) -> AliceResult<RememberResponse> {
         match self {
-            Backend::Local(s) => s.remember_or_spool(r).await,
-            Backend::Remote(b) => remember_via(&b.home, b.try_client(WRITE_WAIT).await, r).await,
+            Backend::Local(s) => s.remember_for(r, aud).await,
+            Backend::Remote(b) => {
+                let client = b.try_client(WRITE_WAIT).await.map(|c| c.with_audience(aud));
+                remember_via(&b.home, client, r, aud).await
+            }
         }
     }
     async fn context(
@@ -356,10 +368,11 @@ impl Backend {
     async fn assert_fact(
         &self,
         r: AssertFactRequest,
+        aud: &Audience,
     ) -> AliceResult<alice_core::store::kg::FactOutcome> {
         match self {
-            Backend::Local(s) => s.assert_fact(r).await,
-            Backend::Remote(b) => b.client(READ_WAIT).await?.assert_fact(&r).await,
+            Backend::Local(s) => s.assert_fact_for(r, aud).await,
+            Backend::Remote(b) => b.client_for(aud).await?.assert_fact(&r).await,
         }
     }
 }
@@ -686,6 +699,9 @@ impl AliceMcp {
 
     /// Who this request is for (read guard A1): over HTTP, what the request's headers declare;
     /// on stdio, what `alice mcp`'s environment declares; and the client's own name.
+    ///
+    /// The session's labels and bounds (AL-2) come with it, from the same headers or
+    /// environment: never from a tool's arguments.
     fn audience(&self, ctx: &RequestContext<RoleServer>, channel: Channel) -> Audience {
         let base = match &self.backend {
             Backend::Local(_) => ctx
@@ -719,6 +735,40 @@ impl AliceMcp {
     fn author(ctx: &RequestContext<RoleServer>) -> String {
         Self::agent(ctx).unwrap_or_else(|| "unknown".into())
     }
+
+    /// [`audience`](Self::audience) for a tool whose request carries no project, when the
+    /// session's reads are bounded (AL-2): the bound is to the project the chat is in, so the
+    /// chat's place goes with the call. Other sessions get the audience as before. A place
+    /// that cannot be read fails the call: nothing is read for a session whose project is not
+    /// known.
+    async fn bounded_audience(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        channel: Channel,
+    ) -> Result<Audience, McpError> {
+        let aud = self.audience(ctx, channel);
+        if !aud.bounds.reads_bounded() {
+            return Ok(aud);
+        }
+        let (hint, cwd) = self.hint_and_cwd(ctx).await?;
+        Ok(aud.at(crate::gate::ChatPlace::new(cwd, hint)))
+    }
+
+    /// What a labelled or bounded session's write is recorded as (AL-2): the client alone. The
+    /// fields a tool's schema does not show (`author.session`, `author.model`) are the
+    /// launcher's and the daemon's to fill, not the agent's.
+    fn session_author(aud: &Audience, ctx: &RequestContext<RoleServer>, sent: Author) -> Author {
+        let agent = Some(Self::author(ctx));
+        if aud.bounds.bounded() || aud.bounds.labelled() || aud.session.is_some() {
+            Author {
+                agent,
+                model: None,
+                session: aud.session.clone(),
+            }
+        } else {
+            Author { agent, ..sent }
+        }
+    }
 }
 
 #[tool_router]
@@ -735,6 +785,10 @@ impl AliceMcp {
         (req.project_hint, req.cwd) = self.hint_and_cwd(&ctx).await?;
         let format = req.format;
         let aud = self.audience(&ctx, Channel::Mcp);
+        if aud.bounds.reads_bounded() {
+            // Where a bounded session is, is not for its own arguments to say.
+            req.client_project = None;
+        }
         Ok(match self.backend.recall(req, &aud).await {
             Ok(r) if format == OutputFormat::Json => reply(r),
             Ok(r) => text(r.into_inner().text.unwrap_or_default()),
@@ -751,8 +805,12 @@ impl AliceMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         (req.project_hint, req.cwd) = self.hint_and_cwd(&ctx).await?;
-        req.author.agent = Some(Self::author(&ctx));
-        Ok(match self.backend.remember(req).await {
+        let aud = self.audience(&ctx, Channel::Mcp);
+        req.author = Self::session_author(&aud, &ctx, std::mem::take(&mut req.author));
+        if aud.bounds.reads_bounded() {
+            req.client_project = None;
+        }
+        Ok(match self.backend.remember(req, &aud).await {
             Ok(r) => match (r.status, r.id) {
                 (RememberStatus::Spooled, _) => text(queued_text(r.reason.as_deref())),
                 (RememberStatus::Duplicate, Some(id)) => {
@@ -780,6 +838,9 @@ impl AliceMcp {
     ) -> Result<CallToolResult, McpError> {
         (req.project_hint, req.cwd) = self.hint_and_cwd(&ctx).await?;
         let aud = self.audience(&ctx, Channel::Mcp);
+        if aud.bounds.reads_bounded() {
+            req.client_project = None;
+        }
         Ok(match self.backend.context(req, &aud).await {
             Ok(r) => text(r.into_inner().text),
             Err(e) => tool_err(e),
@@ -795,7 +856,7 @@ impl AliceMcp {
         Parameters(req): Parameters<GetRequest>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let aud = self.audience(&ctx, Channel::Mcp);
+        let aud = self.bounded_audience(&ctx, Channel::Mcp).await?;
         Ok(match self.backend.get(req, &aud).await {
             Ok(r) => reply(r),
             Err(e) => tool_err(e),
@@ -817,8 +878,8 @@ impl AliceMcp {
             )));
         }
         // The change is the client's: history records it as `agent:<client name>`.
-        req.author.agent = Some(Self::author(&ctx));
         let aud = self.placed_audience(&ctx, Channel::Mcp).await?;
+        req.author = Self::session_author(&aud, &ctx, std::mem::take(&mut req.author));
         Ok(match self.backend.update(req, &aud).await {
             Ok(r) => reply(r),
             Err(e) => tool_err(e),
@@ -849,8 +910,9 @@ impl AliceMcp {
         Parameters(mut req): Parameters<AssertFactRequest>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        req.author.agent = Some(Self::author(&ctx));
-        Ok(match self.backend.assert_fact(req).await {
+        let aud = self.bounded_audience(&ctx, Channel::Mcp).await?;
+        req.author = Self::session_author(&aud, &ctx, std::mem::take(&mut req.author));
+        Ok(match self.backend.assert_fact(req, &aud).await {
             Ok(r) => json(&r),
             Err(e) => tool_err(e),
         })
@@ -1110,7 +1172,7 @@ impl ServerHandler for AliceMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
         let uri = request.uri.clone();
-        let aud = self.audience(&ctx, Channel::Resource);
+        let aud = self.bounded_audience(&ctx, Channel::Resource).await?;
         let body = if uri == "memory://context" {
             let (project_hint, cwd) = self.hint_and_cwd(&ctx).await?;
             let r = self

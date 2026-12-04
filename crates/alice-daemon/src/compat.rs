@@ -331,6 +331,8 @@ impl Service {
         aud: &crate::gate::Audience,
     ) -> Result<crate::gate::Released<CompatResult>> {
         crate::service::refuse_off(aud)?;
+        // The `mempalace_*` tools read and write over every project: not for a bounded session.
+        Self::wide(aud, "the mempalace_* compatibility tools")?;
         let marks = self.marks_for(aud).await;
         let chat = if matches!(&marks, Ok(m) if !m.projects.is_empty()) {
             self.chat_of(crate::service::Scope {
@@ -392,14 +394,14 @@ impl Service {
             "mempalace_list_rooms" => self.compat_list_rooms(args, g).await,
             "mempalace_search" => self.compat_search(call, args, g).await,
             "mempalace_get_drawer" => self.compat_get_drawer(args, g).await,
-            "mempalace_add_drawer" => self.compat_add_drawer(call, args).await,
+            "mempalace_add_drawer" => self.compat_add_drawer(call, args, g.aud).await,
             "mempalace_update_drawer" => self.compat_update_drawer(call, args, g).await,
-            "mempalace_delete_drawer" => self.compat_delete_drawer(call, args).await,
-            "mempalace_diary_write" => self.compat_diary_write(call, args).await,
+            "mempalace_delete_drawer" => self.compat_delete_drawer(call, args, g.aud).await,
+            "mempalace_diary_write" => self.compat_diary_write(call, args, g.aud).await,
             "mempalace_diary_read" => self.compat_diary_read(args, g).await,
             "mempalace_kg_query" => self.compat_kg_query(args, g).await,
-            "mempalace_kg_add" => self.compat_kg_add(call, args).await,
-            "mempalace_kg_invalidate" => self.compat_kg_invalidate(call, args).await,
+            "mempalace_kg_add" => self.compat_kg_add(call, args, g.aud).await,
+            "mempalace_kg_invalidate" => self.compat_kg_invalidate(call, args, g.aud).await,
             "mempalace_kg_supersede" => self.compat_kg_supersede(call, args, g).await,
             "mempalace_kg_timeline" => self.compat_kg_timeline(args, g).await,
             name if is_compat_name(name) => Ok(unsupported(name)),
@@ -934,6 +936,7 @@ impl Service {
         &self,
         call: &CompatCall,
         args: &Args,
+        aud: &crate::gate::Audience,
     ) -> std::result::Result<Value, String> {
         let wing = args.required_str("wing")?;
         let room = args.required_str("room")?;
@@ -947,7 +950,8 @@ impl Service {
         };
         let topic = normalize_topic(&room);
         let r = self
-            .remember_or_spool(RememberRequest {
+            // The session's labels go on the memory (AL-2).
+            .remember_for(RememberRequest {
                 content,
                 kind: Some(kind_for_room(&room)),
                 project: target.project.clone(),
@@ -957,7 +961,7 @@ impl Service {
                 project_hint: call.project_hint.clone(),
                 author: self.author(call, added_by),
                 ..Default::default()
-            })
+            }, aud)
             .await
             .map_err(write_error)?;
         let mut notes: Vec<String> = Vec::new();
@@ -1073,8 +1077,7 @@ impl Service {
         if content.is_none() && topics.is_none() {
             return Ok(json!({ "success": true, "drawer_id": drawer_id, "noop": true }));
         }
-        let done = self
-            .update(UpdateRequest {
+        let mut req = UpdateRequest {
                 id,
                 update: MemoryUpdate {
                     action: UpdateAction::Edit,
@@ -1083,7 +1086,13 @@ impl Service {
                     ..Default::default()
                 },
                 author: self.author(call, None),
-            })
+            };
+        // A session's labels stay on the memory, and its bounds apply (AL-2).
+        self.bound_update(&mut req, g.aud)
+            .await
+            .map_err(write_error)?;
+        let done = self
+            .update(req)
             .await
             .map_err(write_error)?;
         let m = done.memory;
@@ -1113,6 +1122,7 @@ impl Service {
         &self,
         call: &CompatCall,
         args: &Args,
+        aud: &crate::gate::Audience,
     ) -> std::result::Result<Value, String> {
         let drawer_id = args.required_str("drawer_id")?;
         let current = self.compat_memory(&drawer_id).await?;
@@ -1121,15 +1131,20 @@ impl Service {
         }
         let merged = self.merged_note(&drawer_id, &current);
         let id = current.id;
-        let done = self
-            .update(UpdateRequest {
+        let mut req = UpdateRequest {
                 id: id.clone(),
                 update: MemoryUpdate {
                     action: UpdateAction::Forget,
                     ..Default::default()
                 },
                 author: self.author(call, None),
-            })
+            };
+        // A session's labels stay on the memory, and its bounds apply (AL-2).
+        self.bound_update(&mut req, aud)
+            .await
+            .map_err(write_error)?;
+        let done = self
+            .update(req)
             .await
             .map_err(write_error)?;
         let mut out = json!({
@@ -1150,6 +1165,7 @@ impl Service {
         &self,
         call: &CompatCall,
         args: &Args,
+        aud: &crate::gate::Audience,
     ) -> std::result::Result<Value, String> {
         let agent = self
             .redact_echo(&args.required_str("agent_name")?)
@@ -1182,7 +1198,8 @@ impl Service {
             shown.chars().take(80).collect::<String>()
         );
         let r = self
-            .remember_or_spool(RememberRequest {
+            // The session's labels go on the memory (AL-2).
+            .remember_for(RememberRequest {
                 content: entry,
                 kind: Some(Kind::Diary),
                 title: Some(title),
@@ -1197,7 +1214,7 @@ impl Service {
                     ..Default::default()
                 },
                 ..Default::default()
-            })
+            }, aud)
             .await
             .map_err(write_error)?;
         let mut notes: Vec<String> = Vec::new();
@@ -1414,6 +1431,7 @@ impl Service {
         &self,
         call: &CompatCall,
         args: &Args,
+        aud: &crate::gate::Audience,
     ) -> std::result::Result<Value, String> {
         let subject = args.required_str("subject")?;
         let predicate = args.required_str("predicate")?;
@@ -1438,7 +1456,7 @@ impl Service {
         };
         let author = self.author(call, None);
         let added = self
-            .assert_fact(AssertFact {
+            .assert_fact_for(AssertFact {
                 subject: subject.clone(),
                 predicate: predicate.clone(),
                 object: object.clone(),
@@ -1447,7 +1465,7 @@ impl Service {
                 source_memory_id,
                 author: author.clone(),
                 ..Default::default()
-            })
+            }, aud)
             .await
             .map_err(write_error)?;
         let fact = self.fact_text(&subject, &added.predicate, &object);
@@ -1461,7 +1479,7 @@ impl Service {
         }
         if let Some(until) = valid_to {
             let ended = self
-                .assert_fact(AssertFact {
+                .assert_fact_for(AssertFact {
                     subject,
                     predicate,
                     object,
@@ -1469,7 +1487,7 @@ impl Service {
                     action: FactAction::End,
                     author,
                     ..Default::default()
-                })
+                }, aud)
                 .await;
             let problem = match ended {
                 Ok(e) if e.ended > 0 => None,
@@ -1500,6 +1518,7 @@ impl Service {
         &self,
         call: &CompatCall,
         args: &Args,
+        aud: &crate::gate::Audience,
     ) -> std::result::Result<Value, String> {
         let subject = args.required_str("subject")?;
         let predicate = args.required_str("predicate")?;
@@ -1509,7 +1528,7 @@ impl Service {
             .clone()
             .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
         let r = self
-            .assert_fact(AssertFact {
+            .assert_fact_for(AssertFact {
                 subject: subject.clone(),
                 predicate: predicate.clone(),
                 object: object.clone(),
@@ -1517,7 +1536,7 @@ impl Service {
                 action: FactAction::End,
                 author: self.author(call, None),
                 ..Default::default()
-            })
+            }, aud)
             .await
             .map_err(write_error)?;
         let mut out = json!({
@@ -1576,7 +1595,7 @@ impl Service {
             ))
         };
         let r = self
-            .assert_fact(AssertFact {
+            .assert_fact_for(AssertFact {
                 subject: subject.clone(),
                 predicate: predicate.clone(),
                 object: new_object.clone(),
@@ -1584,7 +1603,7 @@ impl Service {
                 action: FactAction::Supersede,
                 author: self.author(call, None),
                 ..Default::default()
-            })
+            }, g.aud)
             .await
             .map_err(write_error)?;
         let mut out = json!({
