@@ -254,6 +254,11 @@ pub const HTTP_ROUTES: &[(&str, Option<Path>)] = &[
     ("/api/v1/reviews/{id}/resolve", Some(Path::P9)),
     ("/api/v1/stats", Some(Path::P9)),
     ("/api/v1/projects", Some(Path::P9)),
+    // Names and counts of projects and entities, and the layer of a graph (titles gated).
+    ("/api/v1/projects/links", Some(Path::P9)),
+    ("/api/v1/entities", Some(Path::P9)),
+    ("/api/v1/graph", Some(Path::P9)),
+    ("/api/v1/team/memories", Some(Path::P9)),
     ("/api/v1/compat/call", Some(Path::P10)),
     ("/api/v1/events", Some(Path::History)),
     ("/api/v1/events/stream", Some(Path::History)),
@@ -265,6 +270,8 @@ pub const HTTP_ROUTES: &[(&str, Option<Path>)] = &[
     ("/api/v1/reviews/dismiss", None),
     ("/api/v1/memories/merge", None),
     ("/api/v1/projects/merge", None),
+    // The answer is the team id and an event id.
+    ("/api/v1/memories/share", None),
     ("/api/v1/capture/notify", None),
     ("/api/v1/capture/transcript", None),
     ("/api/v1/capture/distill", None),

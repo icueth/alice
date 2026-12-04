@@ -347,13 +347,121 @@ async fn doctor(State(st): State<AppState>) -> ApiResult<crate::doctor::DoctorRe
         checks: crate::doctor::daemon_checks(&st.svc).await?,
     }))
 }
+#[derive(Debug, serde::Deserialize)]
+struct ProjectsQuery {
+    #[serde(default)]
+    counts: Option<String>,
+}
+
+/// `?counts=1` gives each project's memories, open reviews and last update (AL-4).
 async fn projects(
     State(st): State<AppState>,
     headers: HeaderMap,
-) -> Gated<Vec<alice_core::store::projects::ResolvedProject>> {
+    Query(q): Query<ProjectsQuery>,
+) -> Gated<serde_json::Value> {
+    let aud = Audience::from_headers(&headers);
+    if matches!(q.counts.as_deref(), Some("1" | "true")) {
+        let r = st.svc.project_counts_for(&aud).await?;
+        return Ok(r.map(|v| serde_json::to_value(v).unwrap_or_default()));
+    }
+    let r = st.svc.projects_for(&aud).await?;
+    Ok(r.map(|v| serde_json::to_value(v).unwrap_or_default()))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct TeamListQuery {
+    limit: Option<usize>,
+}
+
+/// The team's memories (AL-5): empty, with `configured: false`, when there is no team.
+async fn team_memories(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TeamListQuery>,
+) -> Gated<crate::service::TeamList> {
     Ok(st
         .svc
-        .projects_for(&Audience::from_headers(&headers))
+        .team_list_for(q.limit, &Audience::from_headers(&headers))
+        .await?)
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ShareBody {
+    id: String,
+}
+
+/// "Share with the team" (AL-5): refused for anything that looks like a credential.
+async fn share_memory(
+    State(st): State<AppState>,
+    ApiJson(b): ApiJson<ShareBody>,
+) -> ApiResult<crate::service::ShareResponse> {
+    Ok(Json(st.svc.share_memory(b.id).await?))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ProjectLinksQuery {
+    project: Option<String>,
+}
+
+async fn project_links(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ProjectLinksQuery>,
+) -> Gated<Vec<alice_core::store::graph::ProjectLink>> {
+    Ok(st
+        .svc
+        .project_links_for(q.project, &Audience::from_headers(&headers))
+        .await?)
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct EntitiesQuery {
+    q: Option<String>,
+    project: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn entities(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<EntitiesQuery>,
+) -> Gated<Vec<alice_core::store::graph::EntityRow>> {
+    Ok(st
+        .svc
+        .entities_for(q.q, q.project, q.limit, &Audience::from_headers(&headers))
+        .await?)
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GraphQuery {
+    node: String,
+    depth: Option<usize>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+/// One layer of the graph around `node` (AL-4): at most `limit` nodes (default 40, at most
+/// 200), with the cross-project lines flagged and the count left out.
+async fn graph(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    query: Result<Query<GraphQuery>, QueryRejection>,
+) -> Gated<alice_core::store::graph::Graph> {
+    let Query(q) = query.map_err(|r| {
+        ApiError(AliceError::Invalid(format!(
+            "{}; use /api/v1/graph?node=<memory id|entity id|project slug>&depth=1&limit=<1-200>&offset=<n>",
+            r.body_text()
+        )))
+    })?;
+    Ok(st
+        .svc
+        .graph_for(
+            q.node,
+            q.depth,
+            q.limit,
+            q.offset,
+            &Audience::from_headers(&headers),
+        )
         .await?)
 }
 
@@ -1272,6 +1380,11 @@ pub fn router(svc: Arc<Service>, token: String, port: u16, shutdown: Cancellatio
         .route("/api/v1/doctor", get(doctor))
         .route("/api/v1/projects", get(projects))
         .route("/api/v1/projects/merge", post(merge_projects))
+        .route("/api/v1/projects/links", get(project_links))
+        .route("/api/v1/entities", get(entities))
+        .route("/api/v1/graph", get(graph))
+        .route("/api/v1/team/memories", get(team_memories))
+        .route("/api/v1/memories/share", post(share_memory))
         .route("/api/v1/remember", post(remember))
         .route("/api/v1/recall", post(recall))
         .route("/api/v1/context", post(context))

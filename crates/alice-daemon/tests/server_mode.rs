@@ -1594,3 +1594,95 @@ async fn a_query_whose_own_project_the_person_denies_sends_nothing_to_the_grader
     assert!(r.results.iter().all(|h| h.cloud_ok.is_none()));
     assert!(!r.results.is_empty());
 }
+
+// ---------------------------------------------------------------------------------------
+// AL-5: the team list and "share with the team" through a person's own daemon.
+// ---------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn share_copies_a_personal_memory_to_the_team_and_trashes_the_original() {
+    let s = Server::start_with_team(&["ann"]).await;
+    let ann = s.tenant("ann");
+    let mut req = RememberRequest {
+        content: "The deploy window is Friday afternoon".into(),
+        title: Some("Deploy window".into()),
+        ..Default::default()
+    };
+    req.project_hint = Some("ops".into());
+    let id = ann.svc.remember(req).await.unwrap().id.unwrap();
+    let out = ann.svc.share_memory(id.clone()).await.unwrap();
+    assert!(out.team_id.starts_with("team:"), "{out:?}");
+    assert!(out.trashed_event.is_some() && out.note.is_none(), "{out:?}");
+    // In the team store, as ann; the personal one is in the trash, not gone.
+    assert_eq!(
+        team_author(&s, &out.team_id).await.agent.as_deref(),
+        Some("ann")
+    );
+    let db = rusqlite::Connection::open(ann.home.db()).unwrap();
+    let st: String = db
+        .query_row("SELECT status FROM memories WHERE id = ?1", [&id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(st, "trashed");
+    // Sharing it again (it is in the trash now) or a team memory is refused.
+    assert!(ann.svc.share_memory(id).await.is_err());
+    assert!(ann.svc.share_memory(out.team_id).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn share_refuses_a_credential_and_sends_nothing_to_the_team() {
+    let s = Server::start_with_team(&["ann"]).await;
+    let ann = s.tenant("ann");
+    let mut req = RememberRequest {
+        content: "ordinary words".into(),
+        ..Default::default()
+    };
+    req.project_hint = Some("ops".into());
+    let id = ann.svc.remember(req).await.unwrap().id.unwrap();
+    let db = rusqlite::Connection::open(ann.home.db()).unwrap();
+    db.execute(
+        "UPDATE memories SET body = 'the key is AKIAIOSFODNN7EXAMPLE ok' WHERE id = ?1",
+        [&id],
+    )
+    .unwrap();
+    let e = ann
+        .svc
+        .share_memory(id.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("credential") && !e.contains("AKIAIOSFODNN7EXAMPLE"),
+        "{e}"
+    );
+    assert!(stored(&s.team.as_ref().unwrap().home).is_empty());
+    let st: String = db
+        .query_row("SELECT status FROM memories WHERE id = ?1", [&id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_ne!(st, "trashed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_team_list_never_errors_a_team_that_cannot_list_gives_an_empty_one_with_a_note() {
+    let s = Server::start_with_team(&["ann"]).await;
+    let l = s
+        .tenant("ann")
+        .svc
+        .team_list_for(None, &Default::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(l.configured && l.items.is_empty());
+    let solo = Server::start(&["solo"]).await;
+    let l = solo
+        .tenant("solo")
+        .svc
+        .team_list_for(None, &Default::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!l.configured && l.items.is_empty() && l.note.is_none());
+}

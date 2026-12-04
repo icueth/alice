@@ -153,6 +153,10 @@ pub struct RelatedRef {
     /// empty and the title is the label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<crate::held::Held>,
+    /// Slug of the project it is in. Only the HTTP API fills it (for a reader that sees
+    /// everything); MCP and the CLI never do, so their output is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -362,6 +366,10 @@ pub struct LinkRef {
     pub link_type: String,
     /// `out` when this memory points at `id`, `in` otherwise.
     pub direction: String,
+    /// Slug of the project `id` is in. Only the HTTP API fills it (for a reader that sees
+    /// everything); MCP and the CLI never do, so their output is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// A raw transcript chunk, whole (`get_memory` with a chunk's id).

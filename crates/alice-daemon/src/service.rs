@@ -8,7 +8,7 @@ use crate::capture::{CaptureCtl, PassInput, PassReport};
 use crate::capture::{CaptureWorker, LocalCaptureConfig, LocalCaptureCounts};
 use crate::config::SettingsHandle;
 use crate::embedding::{self, Builder, EmbeddingCtl};
-use crate::gate::{Audience, Guard, Item, Outcome, Path as GatePath, Released, Subject};
+use crate::gate::{Audience, Channel, Guard, Item, Outcome, Path as GatePath, Released, Subject};
 use crate::importer::{self, ImportEnv, ImportSlot};
 use crate::judge_http::{DaemonJevPolicy, JudgeHub};
 use crate::judge_worker::{JudgeWorkerConfig, spawn_judge_worker};
@@ -854,6 +854,27 @@ struct Threads {
     watcher: JoinHandle<()>,
     /// Hands the read log's rows to the writer.
     gate: JoinHandle<()>,
+}
+
+/// The team's memories for a page (AL-5).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct TeamList {
+    /// False on a daemon with no team (the list is then empty, not an error).
+    pub configured: bool,
+    pub items: Vec<alice_core::model::Memory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// What `share` did.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ShareResponse {
+    /// The id in the team store (`team:<id>`).
+    pub team_id: String,
+    /// The history event that moved the personal copy to the trash (`undo` or restore brings it back).
+    pub trashed_event: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 pub struct Service {
@@ -2227,6 +2248,165 @@ impl Service {
         })
     }
 
+    /// The team's memories for the person's page (AL-5), through this daemon's own link to the
+    /// team store. Without a team (the usual case: a person on their own) the list is empty and
+    /// `configured` is false; a team that cannot answer, or a server that does not list yet,
+    /// also gives an empty list with a `note`, never an error, so the page keeps working.
+    pub async fn team_list_for(
+        &self,
+        limit: Option<usize>,
+        aud: &Audience,
+    ) -> Result<Released<TeamList>> {
+        let guard = self.guard_for(aud, None).await?;
+        let _busy = self.activity.enter();
+        let mut out = TeamList::default();
+        if self.team().is_some() && self.tenant_name().is_some() {
+            out.configured = true;
+            let limit = limit.unwrap_or(50).clamp(1, 200);
+            let path = format!("/api/v1/memories?limit={limit}");
+            match self
+                .team_json::<(), serde_json::Value>(reqwest::Method::GET, &path, None)
+                .await
+            {
+                Ok(v) => {
+                    let arr = match &v {
+                        serde_json::Value::Array(a) => Some(a),
+                        o => ["items", "memories"]
+                            .iter()
+                            .find_map(|k| o.get(*k).and_then(|x| x.as_array())),
+                    };
+                    for item in arr.into_iter().flatten().take(limit) {
+                        if let Ok(mut m) =
+                            serde_json::from_value::<alice_core::model::Memory>(item.clone())
+                        {
+                            m.id = format!("{TEAM_PREFIX}{}", m.id);
+                            out.items.push(m);
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::info!(error = %e, "the team store gave no list");
+                    out.note = Some("the team memory could not be listed now".into());
+                }
+            }
+            if !guard.passes_all() {
+                for m in &mut out.items {
+                    let v = guard.decide(&Subject::new(&m.id, &m.project, &m.title, &m.body));
+                    if let Some(h) = v.held() {
+                        m.title = h.label.clone();
+                        m.body = h.body_text(&m.id);
+                        if h.hides_topics() {
+                            m.topics.clear();
+                        }
+                    }
+                }
+            }
+        }
+        let bytes = serde_json::to_string(&out).map_or(0, |s| s.len());
+        self.record(aud, None, Vec::new(), bytes, GatePath::P9);
+        Ok(guard.release(out))
+    }
+
+    /// "Share with the team" (AL-5): copy a personal memory to the team store, then move the
+    /// original to the trash (a person can restore it). Refused, and nothing is sent, when the
+    /// memory's title, text or topics look like a credential (the detectors of the always-on
+    /// redactor); the answer names the detector, never the text. Needs a team.
+    pub async fn share_memory(&self, id: String) -> Result<ShareResponse> {
+        if id.starts_with(TEAM_PREFIX) {
+            return Err(AliceError::invalid(
+                "that memory is already in the team store",
+            ));
+        }
+        let _busy = self.activity.enter();
+        let got = self
+            .get_personal(GetRequest {
+                ids: vec![id.clone()],
+                include_provenance: false,
+            })
+            .await?;
+        let m = got
+            .memories
+            .into_iter()
+            .next()
+            .ok_or_else(|| AliceError::NotFound(format!("memory {id}")))?
+            .memory;
+        if !matches!(
+            m.status,
+            alice_core::model::Status::Active | alice_core::model::Status::Pending
+        ) {
+            return Err(AliceError::invalid(format!(
+                "only a live memory can be shared, this one is {}",
+                m.status.as_str()
+            )));
+        }
+        let choice = self
+            .choose(Scope {
+                project: Some(&m.project),
+                cwd: None,
+                client_project: None,
+                project_hint: None,
+            })
+            .await?;
+        let r = self.redactor_always_on(&choice).await?;
+        let mut found: Vec<String> = Vec::new();
+        for text in std::iter::once(&m.title)
+            .chain(std::iter::once(&m.body))
+            .chain(m.topics.iter())
+        {
+            for d in r.apply(text).found {
+                if !found.contains(&d) {
+                    found.push(d);
+                }
+            }
+        }
+        if !found.is_empty() {
+            return Err(AliceError::invalid(format!(
+                "this memory looks like it holds a credential ({}); it is not shared. Edit it first, or keep it personal",
+                found.join(", ")
+            )));
+        }
+        // Checked after the credential screen: a credential is refused with or without a team.
+        self.team_parts()?;
+        let sent = self
+            .remember_shared(RememberRequest {
+                content: m.body.clone(),
+                kind: Some(m.kind),
+                title: Some(m.title.clone()),
+                project: Some(m.project.clone()),
+                topics: m.topics.clone(),
+                importance: Some(m.importance),
+                idempotency_key: Some(format!("share-{}", m.id)),
+                shared: true,
+                ..Default::default()
+            })
+            .await?;
+        let mut note = None;
+        let trashed = match self
+            .update(UpdateRequest {
+                id: m.id.clone(),
+                update: MemoryUpdate {
+                    action: UpdateAction::Forget,
+                    ..Default::default()
+                },
+                author: Author::default(),
+            })
+            .await
+        {
+            Ok(f) => f.event_id,
+            Err(e) => {
+                note = Some(format!(
+                    "shared, but the personal copy could not be moved to the trash: {e}"
+                ));
+                None
+            }
+        };
+        Ok(ShareResponse {
+            team_id: sent.id.unwrap_or_default(),
+            trashed_event: trashed,
+            note,
+        })
+    }
+
     /// The memory `id` from the team store, when this tenant is its author; otherwise the refusal.
     async fn require_shared_author(&self, id: &str) -> Result<()> {
         let (_, tenant) = self.team_parts()?;
@@ -2696,7 +2876,7 @@ impl Service {
         let verdicts = self.gate_search(&guard, &mut out, &judged_query).await;
         let mut items: Vec<Item> = Vec::new();
         let dropped = std::mem::take(&mut out.related_dropped);
-        let (response, touched) = match format {
+        let (mut response, touched) = match format {
             OutputFormat::Text => {
                 let packed = pack::pack_text_sized(&out, Some(&slug), max_tokens);
                 let (text, omitted) = (packed.text, packed.omitted);
@@ -2777,7 +2957,59 @@ impl Service {
             }
             self.gate.record(aud, response.project.as_deref(), items);
         }
+        if guard.passes_all() && aud.channel == Channel::Http {
+            self.fill_related_projects(&mut response).await;
+        }
         Ok(guard.release(response))
+    }
+
+    /// Project slugs of memories by id (a team memory or an unknown id has none).
+    async fn slugs_of(&self, ids: Vec<String>) -> HashMap<String, String> {
+        if ids.is_empty() {
+            return HashMap::new();
+        }
+        self.read(move |c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT p.slug FROM memories m JOIN projects p ON p.id = m.project_id WHERE m.id = ?1",
+            )?;
+            let mut out = HashMap::new();
+            for id in ids {
+                if let Some(s) = stmt
+                    .query_row([&id], |r| r.get::<_, String>(0))
+                    .optional()?
+                {
+                    out.insert(id, s);
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// The project of each related memory of a recall answer (the HTTP API's, AL-4).
+    async fn fill_related_projects(&self, r: &mut RecallResponse) {
+        let slugs = self
+            .slugs_of(r.related.iter().map(|x| x.id.clone()).collect())
+            .await;
+        for x in &mut r.related {
+            x.project = slugs.get(&x.id).cloned();
+        }
+    }
+
+    /// The project of the memory each link of a `get` answer points at (the HTTP API's, AL-4).
+    async fn fill_link_projects(&self, g: &mut GetResponse) {
+        let ids: Vec<String> = g
+            .memories
+            .iter()
+            .flat_map(|m| m.links.iter().map(|l| l.id.clone()))
+            .collect();
+        let slugs = self.slugs_of(ids).await;
+        for m in &mut g.memories {
+            for l in &mut m.links {
+                l.project = slugs.get(&l.id).cloned();
+            }
+        }
     }
 
     /// Precise mode (spec §4.4 step 4): the judge grades the top `PRECISE_TOP` results of every
@@ -3760,6 +3992,9 @@ impl Service {
     pub async fn get_for(&self, req: GetRequest, aud: &Audience) -> Result<Released<GetResponse>> {
         let guard = self.guard_for(&aud.clone().at(None), None).await?;
         let mut out = self.get(req).await?;
+        if guard.passes_all() && aud.channel == Channel::Http {
+            self.fill_link_projects(&mut out).await;
+        }
         let mut verdicts = Verdicts::new();
         if !guard.passes_all() {
             for f in &mut out.memories {
@@ -4090,6 +4325,173 @@ impl Service {
         // A project is not an item: one row with the answer's size.
         let bytes = serde_json::to_string(&out).map_or(0, |s| s.len());
         self.record(aud, None, Vec::new(), bytes, GatePath::P9);
+        Ok(guard.release(out))
+    }
+
+    /// [`project_counts`](alice_core::store::graph::project_counts) for `aud`, in the read log
+    /// (P9: project names and counts, no item).
+    pub async fn project_counts_for(
+        &self,
+        aud: &Audience,
+    ) -> Result<Released<Vec<alice_core::store::graph::ProjectCount>>> {
+        let guard = self.guard_for(aud, None).await?;
+        let _busy = self.activity.enter();
+        let out = self.read(alice_core::store::graph::project_counts).await?;
+        let bytes = serde_json::to_string(&out).map_or(0, |s| s.len());
+        self.record(aud, None, Vec::new(), bytes, GatePath::P9);
+        Ok(guard.release(out))
+    }
+
+    /// The lines between projects (P9: counts and project names).
+    pub async fn project_links_for(
+        &self,
+        project: Option<String>,
+        aud: &Audience,
+    ) -> Result<Released<Vec<alice_core::store::graph::ProjectLink>>> {
+        let guard = self.guard_for(aud, None).await?;
+        let _busy = self.activity.enter();
+        let out = self
+            .read(move |c| alice_core::store::graph::project_links(c, project.as_deref()))
+            .await?;
+        let bytes = serde_json::to_string(&out).map_or(0, |s| s.len());
+        self.record(aud, None, Vec::new(), bytes, GatePath::P9);
+        Ok(guard.release(out))
+    }
+
+    /// Entities by name with the projects that use them. A name is held (blank) when every
+    /// memory that mentions the entity is held from the reader, so it does not tell what a
+    /// held memory is about.
+    pub async fn entities_for(
+        &self,
+        q: Option<String>,
+        project: Option<String>,
+        limit: Option<usize>,
+        aud: &Audience,
+    ) -> Result<Released<Vec<alice_core::store::graph::EntityRow>>> {
+        let guard = self.guard_for(aud, None).await?;
+        let _busy = self.activity.enter();
+        let mut out = self
+            .read(move |c| {
+                alice_core::store::graph::entities(c, q.as_deref(), project.as_deref(), limit)
+            })
+            .await?;
+        if !guard.passes_all() {
+            let names: Vec<(String, Vec<String>)> = {
+                let ids: Vec<String> = out.iter().map(|e| e.id.clone()).collect();
+                self.read(move |c| entity_memories(c, &ids))
+                    .await
+                    .unwrap_or_default()
+            };
+            let mem: Vec<String> = names.iter().flat_map(|(_, m)| m.clone()).collect();
+            let subjects = self
+                .side_read("entities", move |c| subjects_of(c, &mem))
+                .await;
+            for e in &mut out {
+                let seen = match (&subjects, names.iter().find(|(i, _)| *i == e.id)) {
+                    (Ok(subj), Some((_, ms))) => ms.iter().any(|m| {
+                        subj.get(m)
+                            .is_some_and(|i| guard.decide(&i.subject(m)).held().is_none())
+                    }),
+                    _ => false,
+                };
+                if !seen {
+                    e.name = String::new();
+                    e.aliases.clear();
+                    e.projects.clear();
+                }
+            }
+        }
+        let bytes = serde_json::to_string(&out).map_or(0, |s| s.len());
+        self.record(aud, None, Vec::new(), bytes, GatePath::P9);
+        Ok(guard.release(out))
+    }
+
+    /// One layer of the graph around a node (P9). A memory's title the gate holds is its label,
+    /// as in `reviews_for`; an entity named only by held memories is nameless.
+    pub async fn graph_for(
+        &self,
+        node: String,
+        depth: Option<usize>,
+        limit: Option<usize>,
+        offset: Option<usize>,
+        aud: &Audience,
+    ) -> Result<Released<alice_core::store::graph::Graph>> {
+        let guard = self.guard_for(aud, None).await?;
+        let _busy = self.activity.enter();
+        let mut out = self
+            .read(move |c| alice_core::store::graph::graph(c, &node, depth, limit, offset))
+            .await?;
+        let mut verdicts = Verdicts::new();
+        if !guard.passes_all() {
+            let ids: Vec<String> = out
+                .nodes
+                .iter()
+                .filter(|n| n.kind == "memory")
+                .map(|n| n.id.clone())
+                .collect();
+            let ents: Vec<String> = out
+                .nodes
+                .iter()
+                .filter(|n| n.kind == "entity")
+                .map(|n| n.id.clone())
+                .collect();
+            let side = self
+                .side_read("graph", move |c| {
+                    let em = entity_memories(c, &ents)?;
+                    let all: Vec<String> = ids
+                        .iter()
+                        .cloned()
+                        .chain(em.iter().flat_map(|(_, m)| m.clone()))
+                        .collect();
+                    Ok((subjects_of(c, &all)?, em))
+                })
+                .await;
+            match side {
+                Err(()) => {
+                    // What the nodes are is unknown: every label is held (fail closed, §2.10).
+                    for n in &mut out.nodes {
+                        if n.kind != "project" {
+                            n.label = String::new();
+                        }
+                    }
+                }
+                Ok((subjects, em)) => {
+                    for n in &mut out.nodes {
+                        match n.kind.as_str() {
+                            "memory" => {
+                                let info = subjects.get(&n.id).cloned().unwrap_or_default();
+                                let v = guard.decide(&info.subject(&n.id));
+                                let log = v.log();
+                                if let Some(h) = v.held() {
+                                    n.label = h.label.clone();
+                                    verdicts.insert(
+                                        n.id.clone(),
+                                        (Outcome::Held, Some(h.category.clone())),
+                                    );
+                                } else if log.1.is_some() {
+                                    verdicts.insert(n.id.clone(), log);
+                                }
+                            }
+                            "entity" => {
+                                let seen =
+                                    em.iter().find(|(i, _)| *i == n.id).is_some_and(|(_, ms)| {
+                                        ms.iter().any(|m| {
+                                            subjects.get(m).is_some_and(|i| {
+                                                guard.decide(&i.subject(m)).held().is_none()
+                                            })
+                                        })
+                                    });
+                                if !seen {
+                                    n.label = String::new();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        self.record_json_with(aud, None, GatePath::P9, &out, verdicts);
         Ok(guard.release(out))
     }
 
@@ -6718,6 +7120,22 @@ impl SubjectInfo {
 }
 
 /// [`SubjectInfo`] of memories (a legacy id finds its memory), by the id asked.
+/// The memories (not trashed, at most 20 of the latest) that mention each entity.
+fn entity_memories(c: &rusqlite::Connection, ids: &[String]) -> Result<Vec<(String, Vec<String>)>> {
+    let mut stmt = c.prepare_cached(
+        "SELECT m.id FROM mentions x JOIN memories m ON m.id = x.memory_id
+         WHERE x.entity_id = ?1 AND m.status <> 'trashed' ORDER BY m.updated_at DESC LIMIT 20",
+    )?;
+    let mut out = Vec::new();
+    for id in ids {
+        let ms = stmt
+            .query_map([id], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        out.push((id.clone(), ms));
+    }
+    Ok(out)
+}
+
 fn subjects_of(c: &rusqlite::Connection, ids: &[String]) -> Result<HashMap<String, SubjectInfo>> {
     let mut out = HashMap::new();
     for m in memories::get_many(c, ids)? {
@@ -6871,6 +7289,7 @@ fn full(
             id: r.get(0)?,
             link_type: r.get(1)?,
             direction: r.get(2)?,
+            project: None,
         })
     })? {
         links.push(r?);
