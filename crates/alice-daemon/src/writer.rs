@@ -604,9 +604,18 @@ pub struct WriterHandle {
     pub read_only: Arc<ReadOnlyState>,
     /// Items the writer broadcasts after each commit (events, review items).
     stream: broadcast::Sender<StreamItem>,
+    /// Commits that may have changed what the health counts (see [`leaves_counts`]).
+    generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl WriterHandle {
+    /// Bumped after each commit that may change what the health counts, before its callers
+    /// have their replies: a reading taken at the same generation as an earlier one counts the
+    /// same rows. (Every write of the daemon's database goes through this writer.)
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Changes committed from now on (events, reviews); slow receivers miss old items.
     pub fn subscribe(&self) -> broadcast::Receiver<StreamItem> {
         self.stream.subscribe()
@@ -3132,6 +3141,20 @@ fn run_batch(
 /// Rounds a read-log job may be held back for other writes before it runs anyway.
 const LOG_DEFERRALS: usize = 16;
 
+/// A write that changes none of the rows the health counts (memories, chunks, capture state,
+/// events): the ones reads cause (access counts, the read log, a judge call's cache and cost).
+/// They do not bump [`WriterHandle::generation`], so reading does not make the next health
+/// count again.
+fn leaves_counts(op: &WriteOp) -> bool {
+    matches!(
+        op,
+        WriteOp::TouchAccess(_)
+            | WriteOp::GateLog(_)
+            | WriteOp::PruneGateLog { .. }
+            | WriteOp::JudgeCall(_)
+    )
+}
+
 /// A write of the read log (read guard A1): its failure is the log's alone.
 fn is_read_log_op(op: &WriteOp) -> bool {
     matches!(op, WriteOp::GateLog(_) | WriteOp::PruneGateLog { .. })
@@ -3220,6 +3243,8 @@ fn spawn_writer_inner(
     let ro = read_only.clone();
     let (stream, _) = broadcast::channel::<StreamItem>(STREAM_CAPACITY);
     let broadcaster = stream.clone();
+    let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let bumps = generation.clone();
     let handle = std::thread::Builder::new()
         .name("alice-writer".into())
         .spawn(move || {
@@ -3321,6 +3346,7 @@ fn spawn_writer_inner(
                     st.inserted = false;
                     st.chunk_budget = INGEST_SLICE;
                     st.byte_budget = INGEST_SLICE_BYTES;
+                    let counted = group.iter().any(|j| !leaves_counts(&j.op));
                     let out = run_batch(&mut conn, group, &mut st, &ro);
                     #[cfg(test)]
                     {
@@ -3334,6 +3360,11 @@ fn spawn_writer_inner(
                     }
                     match out.commit {
                         Ok(()) => {
+                            // Before the replies, like the broadcast: a caller that has its reply
+                            // and then asks for the health gets a count with its write in it.
+                            if counted {
+                                bumps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
                             // Wake before replying: once a caller has its reply, the wake for its
                             // text has been sent (tests on Windows saw it arrive after the reply).
                             if st.inserted {
@@ -3389,6 +3420,7 @@ fn spawn_writer_inner(
             tx,
             read_only,
             stream,
+            generation,
         },
         handle,
     )

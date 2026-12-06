@@ -202,6 +202,7 @@ pub fn plan_install(
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>30</integer>
+  <key>ProcessType</key><string>Interactive</string>
   <key>StandardOutPath</key><string>{}</string>
   <key>StandardErrorPath</key><string>{}</string>
 </dict>
@@ -1333,13 +1334,23 @@ mod tests {
     }
 
     /// The unit options that keep a daemon that cannot start from looping every few seconds,
-    /// and keep launchd from throttling it.
+    /// and keep launchd from throttling it. A job without `ProcessType` is not left alone:
+    /// launchd gives it "light resource limits" that throttle its CPU and I/O (`man
+    /// launchd.plist`; `launchctl print` shows `spawn type = daemon (3)`), and a request after
+    /// an idle spell then waited seconds on its reads while the disk was busy (Alula T-612:
+    /// 52-75 times slower than `Interactive` under two background readers). Agents wait on
+    /// every answer, so the job is `Interactive`; the daemon's own background threads lower
+    /// themselves to the utility QoS.
     #[test]
     fn the_units_restart_slowly_and_launchd_does_not_throttle_the_daemon() {
         let root = PathBuf::from("/tmp/root");
         let mac = plan_install(Platform::MacOs, &root, Path::new("/x/alice"), &home(), 1);
         let plist = &mac.files[0].1;
-        assert!(!plist.contains("ProcessType"), "{plist}");
+        assert!(
+            plist.contains("<key>ProcessType</key><string>Interactive</string>"),
+            "{plist}"
+        );
+        assert_eq!(plist.matches("ProcessType").count(), 1, "{plist}");
         assert!(plist.contains("<key>ThrottleInterval</key><integer>30</integer>"));
         assert!(plist.contains("<key>SuccessfulExit</key><false/>"));
         let linux = plan_install(Platform::Linux, &root, Path::new("/x/alice"), &home(), 1);

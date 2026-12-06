@@ -3138,6 +3138,16 @@ fn service_install_writes_only_under_the_target_dir_and_dry_run_writes_nothing()
     let unit = std::fs::read_to_string(&installed).unwrap();
     assert!(unit.contains(&env.home.display().to_string()), "{unit}");
     assert!(unit.contains("daemon") && unit.contains("run"), "{unit}");
+    // launchd throttles the I/O of a job without a ProcessType (Alula T-612); an install over
+    // an installed unit writes it again with the key, once.
+    if cfg!(target_os = "macos") {
+        let interactive = "<key>ProcessType</key><string>Interactive</string>";
+        assert!(unit.contains(interactive), "{unit}");
+        env.ok(&["service", "install", "--target-dir", t]);
+        let again = std::fs::read_to_string(&installed).unwrap();
+        assert_eq!(again.matches("ProcessType").count(), 1, "{again}");
+        assert!(again.contains(interactive), "{again}");
+    }
     // No secret, no token, no address of the owner's.
     for word in ["token", "secret", "@"] {
         assert!(!unit.to_ascii_lowercase().contains(word), "{word}: {unit}");

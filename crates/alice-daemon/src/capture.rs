@@ -1207,52 +1207,31 @@ fn distill_state(s: &Settings) -> &'static str {
     }
 }
 
-/// The capture line of the health; `None` while capture never ran. `rollouts`: what the local
-/// worker counted (zeros on a tenant).
+/// The capture line of the health from the counted capture state (`counts`, over the last 24
+/// hours); `None` while capture never ran. `rollouts`: what the local worker counted (zeros on
+/// a tenant).
 pub(crate) fn health(
-    conn: &Connection,
+    counts: &crate::health_scan::CaptureCounts,
     settings: &Settings,
     unrecognised_lines_7d: u64,
     bookkeeping_lines_7d: u64,
     rollouts: LocalCaptureCounts,
-) -> Result<Option<Box<CaptureHealth>>> {
-    let count = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<u64> {
-        Ok(conn.query_row(sql, p, |r| r.get::<_, i64>(0))? as u64)
-    };
-    let sources = count("SELECT count(*) FROM capture_state", &[])?;
-    if sources == 0
+) -> Option<Box<CaptureHealth>> {
+    if counts.sources == 0
         && unrecognised_lines_7d == 0
         && rollouts.rollouts_not_found == 0
         && rollouts.rollouts_compressed == 0
     {
-        return Ok(None);
+        return None;
     }
-    let since = (chrono::Utc::now() - chrono::Duration::hours(24))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    // A chunk stored in the last day belongs to a source that captured in the last day, so
-    // only those sources' chunks are looked at.
-    Ok(Some(Box::new(CaptureHealth {
-        sessions_24h: count(
-            "SELECT count(*) FROM capture_state WHERE last_capture_at >= ?1",
-            &[&since],
-        )?,
-        chunks_24h: count(
-            "SELECT count(*) FROM capture_state c JOIN chunks ch ON ch.source_id = c.source_id
-             WHERE c.last_capture_at >= ?1 AND ch.created_at >= ?1",
-            &[&since],
-        )?,
-        last_capture_at: conn.query_row(
-            "SELECT max(last_capture_at) FROM capture_state",
-            [],
-            |r| r.get(0),
-        )?,
-        open_sessions: count("SELECT count(*) FROM capture_state WHERE ended = 0", &[])?,
+    Some(Box::new(CaptureHealth {
+        sessions_24h: counts.sessions_24h,
+        chunks_24h: counts.chunks_24h,
+        last_capture_at: counts.last_capture_at.clone(),
+        open_sessions: counts.open_sessions,
         distill_provider: distill_provider(settings).into(),
         distill_state: distill_state(settings).into(),
-        distill_due: count(
-            "SELECT count(*) FROM capture_state WHERE distill_state = 'due'",
-            &[],
-        )?,
+        distill_due: counts.distill_due,
         distilled_24h: 0,
         distill_dropped_24h: 0,
         distill_warning: None,
@@ -1260,7 +1239,7 @@ pub(crate) fn health(
         bookkeeping_lines_7d,
         rollouts_not_found: rollouts.rollouts_not_found,
         rollouts_compressed: rollouts.rollouts_compressed,
-    })))
+    }))
 }
 
 /// `GET /api/v1/capture/status`: the 50 sessions captured most recently.

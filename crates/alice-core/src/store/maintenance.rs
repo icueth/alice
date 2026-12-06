@@ -230,6 +230,13 @@ pub fn fts_merge(conn: &Connection, table: &str, pages: i64) -> Result<bool> {
     Ok(conn.total_changes() - before > 1)
 }
 
+/// The events [`prune_events`] deletes in one slice (`?1` the bound, `?2` the limit).
+const PRUNE_EVENTS_PICK: &str = "SELECT e.rowid, e.group_id FROM events e
+     WHERE e.ts < ?1
+       AND (e.group_id IS NULL
+            OR NOT EXISTS (SELECT 1 FROM events g WHERE g.group_id = e.group_id AND g.ts >= ?1))
+     ORDER BY e.ts, e.rowid LIMIT ?2";
+
 /// Delete events older than `before_ts`: up to `limit` eligible events, and, for every group
 /// among them, the rest of that group too (a group may be larger than `limit`: it goes whole,
 /// never split across slices). Eligible: an ungrouped event, or one whose group has no member at
@@ -238,14 +245,12 @@ pub fn fts_merge(conn: &Connection, table: &str, pages: i64) -> Result<bool> {
 /// `project.merge` event names their merge any more, and so do the carried rules of a project
 /// merged away that no such event names. Returns the events deleted.
 pub fn prune_events(conn: &Connection, before_ts: &str, limit: usize) -> Result<usize> {
+    // Oldest first by `ts`, so SQLite walks `events_ts` from its start and stops at `before_ts`.
+    // In rowid order it read the whole table instead, and the job's last slice (the one that
+    // finds nothing left) did that on the writer every day (Alula T-612: 17.8 s on 66k events
+    // while the disk was busy).
     let picked: Vec<(i64, Option<String>)> = {
-        let mut stmt = conn.prepare_cached(
-            "SELECT e.rowid, e.group_id FROM events e
-             WHERE e.ts < ?1
-               AND (e.group_id IS NULL
-                    OR NOT EXISTS (SELECT 1 FROM events g WHERE g.group_id = e.group_id AND g.ts >= ?1))
-             ORDER BY e.rowid LIMIT ?2",
-        )?;
+        let mut stmt = conn.prepare_cached(PRUNE_EVENTS_PICK)?;
         stmt.query_map(params![before_ts, limit as i64], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?
@@ -712,6 +717,72 @@ mod tests {
             .map(|r| r.unwrap())
             .collect();
         assert_eq!(left, vec!["B1", "B2"]);
+    }
+
+    /// Pruning reads the events through their time index: a slice with nothing to delete (the
+    /// job's last, every day) reads no row of the table however many events are newer, and
+    /// slices of any size still take every eligible event, whatever order they were written in
+    /// (Alula T-612: the rowid-ordered pick read all 66k events on the writer).
+    #[test]
+    fn pruning_events_walks_the_time_index_and_slices_take_every_old_event() {
+        let (_d, c, _p) = setup();
+        let ev = |id: &str, ts: &str, group: Option<&str>| {
+            c.execute(
+                "INSERT INTO events (id, ts, hlc, actor, action, target_type, target_id, group_id) VALUES (?1, ?2, 'h', 'user', 'memory.edit', 'memory', 'X', ?3)",
+                params![id, ts, group],
+            )
+            .unwrap();
+        };
+        for i in 0..2_000 {
+            ev(&format!("N{i:04}"), "2026-06-01T00:00:00.000Z", None);
+        }
+        let cutoff = "2025-01-01T00:00:00.000Z";
+        let mut pick = c.prepare(PRUNE_EVENTS_PICK).unwrap();
+        assert_eq!(
+            pick.query_map(params![cutoff, 500], |_| Ok(()))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(pick.get_status(rusqlite::StatementStatus::FullscanStep), 0);
+        let steps = pick.get_status(rusqlite::StatementStatus::VmStep);
+        assert!(steps < 50, "{steps} VM steps for nothing to delete");
+        drop(pick);
+        // Old events written out of time order, a whole old group, and one straddling the cutoff.
+        ev("O3", "2020-03-01T00:00:00.000Z", None);
+        ev("O1", "2020-01-01T00:00:00.000Z", None);
+        ev("G1a", "2020-02-01T00:00:00.000Z", Some("G1"));
+        ev("O2", "2020-02-15T00:00:00.000Z", None);
+        ev("G1b", "2020-04-01T00:00:00.000Z", Some("G1"));
+        ev("S1", "2020-01-15T00:00:00.000Z", Some("S"));
+        ev("S2", "2026-06-02T00:00:00.000Z", Some("S"));
+        let mut slices = Vec::new();
+        loop {
+            let n = prune_events(&c, cutoff, 2).unwrap();
+            if n == 0 {
+                break;
+            }
+            slices.push(n);
+        }
+        assert_eq!(slices.iter().sum::<usize>(), 5, "{slices:?}");
+        let old_left: Vec<String> = c
+            .prepare("SELECT id FROM events WHERE id NOT LIKE 'N%' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            old_left,
+            vec!["S1", "S2"],
+            "a group with a new member stays whole"
+        );
+        let new: i64 = c
+            .query_row("SELECT count(*) FROM events WHERE id LIKE 'N%'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(new, 2_000);
     }
 
     /// F-7: the rows a project merge recorded for its undo go with its event: once the event is

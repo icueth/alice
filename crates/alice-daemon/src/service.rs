@@ -915,6 +915,9 @@ pub struct Service {
     resolver: ProjectResolver,
     /// The health every event-stream client sends: read at most once per `health_tick`.
     stream_health: tokio::sync::Mutex<Option<(Instant, Health)>>,
+    /// The health's table counts, kept while the writer writes nothing that changes them
+    /// (shared with the maintenance thread, which reads them again once writes settle).
+    health_scan: Arc<crate::health_scan::HealthScan>,
     /// Live settings: read per request, never copied into the service.
     settings: Arc<SettingsHandle>,
     /// Compiled secret redactors, global and per project (rebuilt when the rules change).
@@ -1500,6 +1503,7 @@ impl Service {
             applies: opts.judge_applies,
         });
         let activity = Activity::new();
+        let health_scan = Arc::new(crate::health_scan::HealthScan::default());
         let scheduler = Arc::new(Scheduler::new(MaintenanceCtx {
             home: home.clone(),
             readers: readers.clone(),
@@ -1511,6 +1515,7 @@ impl Service {
             judge_wake: judge_wake_tx.clone(),
             stop: stop.clone(),
             free_space: Arc::new(|p: &Path| backup::free_space(p)),
+            health: health_scan.clone(),
         }));
         let maintenance_thread = scheduler.clone().spawn(stop.clone());
         let (embedding_ctl, embedding_rx) = EmbeddingCtl::new(
@@ -1655,6 +1660,7 @@ impl Service {
             })),
             resolver,
             stream_health: tokio::sync::Mutex::new(None),
+            health_scan,
             settings,
             redactors,
             started_with,
@@ -6419,10 +6425,11 @@ impl Service {
     /// counts, the backlogs and the capture, backup and settings state follow what happens in
     /// projects out of its reach.
     pub async fn health_for(&self, aud: &Audience) -> Result<Health> {
-        let h = self.health().await?;
         if !aud.bounds.bounded() {
-            return Ok(h);
+            return self.health().await;
         }
+        // Nothing of the store is read for it: what it is not given is not counted either.
+        let h = self.health_reading(false).await?;
         Ok(Health {
             memories: 0,
             chunks: 0,
@@ -6447,6 +6454,12 @@ impl Service {
     }
 
     pub async fn health(&self) -> Result<Health> {
+        self.health_reading(true).await
+    }
+
+    /// The health; `counted`: with what is counted over the store (the table counts, the
+    /// backlogs, the capture line), else those are zero and the store is not read.
+    async fn health_reading(&self, counted: bool) -> Result<Health> {
         #[cfg(test)]
         self.health_reads
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -6477,6 +6490,43 @@ impl Service {
         let capture_counts = self.capture_counts();
         let capture_settings = self.settings();
         let tenant = self.opts.tenant;
+        if !counted {
+            return Ok(Health {
+                read_gate: Some(ReadGate {
+                    mode: gate_mode.as_str().into(),
+                    levels: crate::gate::LEVELS.iter().map(|l| l.to_string()).collect(),
+                }),
+                service: "alice".into(),
+                instance,
+                version: env!("CARGO_PKG_VERSION").into(),
+                pid: std::process::id(),
+                memories: 0,
+                chunks: 0,
+                projects: 0,
+                embed_backlog: 0,
+                judge_backlog: 0,
+                judge_provider,
+                judge_warning,
+                embedding_model,
+                reembed,
+                embedding_error,
+                embed_skipped_cloud: 0,
+                maintenance_warning: None,
+                read_only,
+                reviews_open: 0,
+                model_loaded,
+                spool_pending: 0,
+                last_backup: None,
+                memory_bytes,
+                index_ready,
+                settings_warnings,
+                settings_errors,
+                config_degraded,
+                team_warning,
+                capture: None,
+                tenant,
+            });
+        }
         // Read the backup directory, the spool and the database: off the runtime's threads.
         let scheduler = self.scheduler.clone();
         let backup_dir = backup::backup_dir(&self.home, &self.settings().backup);
@@ -6492,10 +6542,18 @@ impl Service {
             })
             .await
             .map_err(join_err)?;
+        // The generation before the reading: a write that lands while it reads makes the next
+        // health read again.
+        let generation = self.writer.generation();
+        let bound = (chrono::Utc::now() - chrono::Duration::hours(24))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let scan = self.health_scan.clone();
         self.read(move |c| {
             let count = |sql: &str| -> Result<u64> {
                 Ok(c.query_row(sql, [], |r| r.get::<_, i64>(0))? as u64)
             };
+            // What scans tables comes from the kept reading; the rest goes through an index.
+            let scanned = scan.counts(c, generation, &bound)?;
             Ok(Health {
                 read_gate: Some(ReadGate {
                     mode: gate_mode.as_str().into(),
@@ -6505,8 +6563,8 @@ impl Service {
                 instance,
                 version: env!("CARGO_PKG_VERSION").into(),
                 pid: std::process::id(),
-                memories: count("SELECT count(*) FROM memories WHERE status <> 'trashed'")?,
-                chunks: count("SELECT count(*) FROM chunks")?,
+                memories: scanned.memories,
+                chunks: scanned.chunks,
                 projects: count("SELECT count(*) FROM projects")?,
                 embed_backlog: embeddings::backlog(c)? as u64,
                 judge_backlog: alice_core::store::judge::judge_backlog(c)?,
@@ -6531,12 +6589,14 @@ impl Service {
                 capture: distill.fill_health(
                     c,
                     crate::capture::health(
-                        c,
+                        &scanned.capture,
                         &capture_settings,
                         unrecognised_lines,
                         bookkeeping_lines,
                         capture_counts,
-                    )?,
+                    ),
+                    scanned.distilled_24h,
+                    scanned.dropped_24h,
                 )?,
                 tenant,
             })
@@ -8156,6 +8216,91 @@ mod tests {
             "310 s > 300 s"
         );
         assert_eq!(s.health_reads(), 2);
+    }
+
+    /// The health's table counts are read once and kept while nothing they count is written
+    /// (Alula T-612: each `alice daemon status` scanned the store, 1-18 s cold). Reads (a
+    /// recall's access counts, a list's read log) leave the reading; a write is in the very next
+    /// health; a bounded session's health reads none of it; and once writes settle the
+    /// maintenance thread reads them again, so the health after a quiet spell reads nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn health_keeps_its_counts_until_a_write() {
+        let (d, s) = svc().await;
+        let cwd = repo(&d, "proj");
+        let remember = |content: &str| RememberRequest {
+            content: content.into(),
+            cwd: cwd.clone(),
+            ..Default::default()
+        };
+        s.remember(remember("the first counted memory"))
+            .await
+            .unwrap();
+        wait_settled(&s).await;
+        assert_eq!(s.health().await.unwrap().memories, 1);
+        let read = s.health_scan.reads();
+        s.recall(RecallRequest {
+            query: "counted memory".into(),
+            cwd: cwd.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let q = alice_core::store::browse::ListQuery {
+            filter: alice_core::store::browse::MemoryFilter {
+                topic: Some("nothing-here".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        s.list_memories_for(q, &Audience::internal()).await.unwrap();
+        for _ in 0..3 {
+            assert_eq!(s.health().await.unwrap().memories, 1);
+        }
+        assert_eq!(s.health_scan.reads(), read, "reads leave the kept counts");
+        // A write: its caller's next health counts it.
+        s.remember(remember("the second counted memory"))
+            .await
+            .unwrap();
+        assert_eq!(s.health().await.unwrap().memories, 2);
+        wait_settled(&s).await;
+        let read = s.health_scan.reads();
+        // A bounded session's health counts nothing and reads nothing.
+        let bounded = Audience {
+            bounds: crate::gate::Bounds {
+                read: crate::gate::ReadScope::Project,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let h = s.health_for(&bounded).await.unwrap();
+        assert_eq!((h.memories, h.chunks, h.projects), (0, 0, 0));
+        assert!(h.capture.is_none());
+        assert_eq!(s.health_scan.reads(), read);
+        // The maintenance thread: a generation seen a tick ago and newer than the reading is
+        // read there (by this call or by the thread itself), and the health after it reads
+        // nothing.
+        s.writer
+            .submit(WriteOp::RecordEvent {
+                actor: Actor::User,
+                action: "test.mark".into(),
+                target_type: "test".into(),
+                target_id: "x".into(),
+                before: None,
+                after: None,
+            })
+            .await
+            .unwrap();
+        let g = s.writer.generation();
+        assert!(s.health_scan.stale(g), "a write the health has not read");
+        assert_eq!(s.scheduler.refresh_health(Some(g)), g);
+        assert!(!s.health_scan.stale(g));
+        let read = s.health_scan.reads();
+        assert_eq!(s.health().await.unwrap().memories, 2);
+        assert_eq!(
+            s.health_scan.reads(),
+            read,
+            "the health after it reads nothing"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
