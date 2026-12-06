@@ -347,10 +347,13 @@ impl MemoryFilter {
                 let topic = normalize_topic(&t).ok_or_else(|| {
                     AliceError::invalid(format!("topic \"{t}\" has no letters or digits"))
                 })?;
+                // `IN`, not a correlated `EXISTS`: SQLite then starts from the topic's rows
+                // (`memory_topics_topic`) and looks each memory up by id. `EXISTS` made it read
+                // every memory and ask its topics row by row, the whole table on each list and
+                // count (Alula T-612: 0.9-1.3 s cold on 18k memories, 3-9 ms this way).
                 clauses.push(Clause {
                     dim: Dim::Topic,
-                    sql: "EXISTS (SELECT 1 FROM memory_topics t WHERE t.memory_id = m.id AND t.topic = ?)"
-                        .into(),
+                    sql: "m.id IN (SELECT memory_id FROM memory_topics WHERE topic = ?)".into(),
                     params: vec![Value::Text(topic)],
                 });
             }
@@ -699,6 +702,126 @@ mod tests {
             },
         );
         assert_eq!(by_author.count(&c).unwrap(), 1);
+    }
+
+    /// A topic filter finds the same memories, counts and pages as reading every memory and its
+    /// topics would (one topic, several, with a project, with every status, with a project's
+    /// topics hidden), and SQLite starts from the topic index instead of scanning the memories
+    /// (Alula T-612: the scan read the whole table on each list).
+    #[test]
+    fn a_topic_filter_matches_a_full_read_and_starts_from_the_topic_index() {
+        let (_d, c) = db();
+        let topics = ["red", "green", "blue", "x"];
+        for i in 0..40usize {
+            let mine: Vec<&str> = topics
+                .iter()
+                .enumerate()
+                .filter(|(t, _)| (i >> t) & 1 == 1)
+                .map(|(_, t)| *t)
+                .collect();
+            let project = if i % 3 == 0 { "b" } else { "a" };
+            let id = add(&c, project, &format!("note {i}"), Kind::Fact, &mine, "a");
+            if i % 7 == 0 {
+                let seq = memories::seq_of(&c, &id).unwrap().unwrap();
+                memories::set_status_by_seq(&c, seq, Status::Trashed).unwrap();
+            }
+        }
+        // Every memory with its project, status and topics, newest first.
+        type Row = (String, String, String, Vec<String>);
+        let rows: Vec<Row> = c
+            .prepare(
+                "SELECT m.id, p.slug, m.status FROM memories m JOIN projects p ON p.id = m.project_id
+                 ORDER BY m.created_at DESC, m.seq DESC",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, Vec::new())))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .map(|(id, p, s, _): Row| {
+                let t = c
+                    .prepare("SELECT topic FROM memory_topics WHERE memory_id = ?1")
+                    .unwrap()
+                    .query_map([&id], |r| r.get(0))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect();
+                (id, p, s, t)
+            })
+            .collect();
+        let cases: [(MemoryFilter, Option<Vec<String>>); 6] = [
+            (filter_topics("red", None, None), Some(Vec::new())),
+            (filter_topics("red,green", None, None), Some(Vec::new())),
+            (filter_topics("green,blue,x", None, None), Some(Vec::new())),
+            (filter_topics("blue", Some("a"), None), Some(Vec::new())),
+            (filter_topics("x", None, Some("all")), Some(Vec::new())),
+            (
+                filter_topics("red", None, Some("all")),
+                Some(vec!["b".into()]),
+            ),
+        ];
+        for (filter, hidden) in cases {
+            let matching = |any_status: bool| -> Vec<&String> {
+                rows.iter()
+                    .filter(|(_, p, s, t)| {
+                        let wanted = filter.topic.as_deref().unwrap().split(',');
+                        let all = any_status || filter.status.as_deref() == Some("all");
+                        wanted.into_iter().all(|w| t.iter().any(|x| x == w))
+                            && filter.project.as_deref().is_none_or(|fp| fp == p)
+                            && (all || s == "active")
+                            && hidden.as_ref().is_none_or(|h| !h.contains(p))
+                    })
+                    .map(|(id, ..)| id)
+                    .collect()
+            };
+            let want = matching(false);
+            assert!(!want.is_empty(), "{filter:?}");
+            let mut compiled = f(&c, filter.clone());
+            compiled.hide_topics_of(hidden.as_deref());
+            assert_eq!(compiled.count(&c).unwrap(), want.len() as u64, "{filter:?}");
+            let mut seen = Vec::new();
+            let mut cursor = None;
+            loop {
+                let (page, next) = compiled.page(&c, cursor.as_deref(), 3).unwrap();
+                seen.extend(page.into_iter().map(|m| m.id));
+                match next {
+                    Some(n) => cursor = Some(n),
+                    None => break,
+                }
+            }
+            assert_eq!(seen.iter().collect::<Vec<_>>(), want, "{filter:?}");
+            // The status counts leave the status filter out, and keep the topic one.
+            let facets = compiled.facets(&c, hidden.as_deref()).unwrap();
+            let by_status: u64 = facets.status.iter().map(|s| s.count).sum();
+            assert_eq!(by_status, matching(true).len() as u64, "{filter:?}");
+            // The plan: from the topic's index rows to each memory by id, no scan of memories.
+            let (w, p) = compiled.where_sql(None);
+            for sql in [
+                format!("SELECT COUNT(*) FROM memories m {w}"),
+                format!(
+                    "SELECT m.seq FROM memories m {w} ORDER BY m.created_at DESC, m.seq DESC LIMIT 4"
+                ),
+            ] {
+                let plan: Vec<String> = c
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .unwrap()
+                    .query_map(params_from_iter(p.iter()), |r| r.get::<_, String>(3))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect();
+                let plan = plan.join("; ");
+                assert!(plan.contains("memory_topics_topic"), "{plan}");
+                assert!(!plan.contains("SCAN m"), "{plan}");
+            }
+        }
+    }
+
+    fn filter_topics(topic: &str, project: Option<&str>, status: Option<&str>) -> MemoryFilter {
+        MemoryFilter {
+            topic: Some(topic.into()),
+            project: project.map(Into::into),
+            status: status.map(Into::into),
+            ..Default::default()
+        }
     }
 
     #[test]
