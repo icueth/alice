@@ -16,6 +16,7 @@ pub mod distill;
 pub mod doctor;
 pub mod embedding;
 pub mod gate;
+mod health_scan;
 pub mod http;
 pub mod importer;
 pub mod judge_http;

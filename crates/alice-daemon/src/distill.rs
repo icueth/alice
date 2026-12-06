@@ -1259,11 +1259,14 @@ impl DistillCtl {
         Ok(DistillView::plain("ready"))
     }
 
-    /// The capture line of the health with the distiller's part filled in (spec §8.4).
+    /// The capture line of the health with the distiller's part filled in (spec §8.4):
+    /// `distilled` and `dropped` over the last 24 hours, as [`distilled_since`] counts them.
     pub(crate) fn fill_health(
         &self,
         conn: &Connection,
         health: Option<Box<alice_core::api::CaptureHealth>>,
+        distilled: u64,
+        dropped: u64,
     ) -> Result<Option<Box<alice_core::api::CaptureHealth>>> {
         let Some(mut h) = health else {
             return Ok(None);
@@ -1271,8 +1274,6 @@ impl DistillCtl {
         let v = self.view(conn)?;
         h.distill_state = v.state.into();
         h.distill_warning = v.warning;
-        let since = stamp(Utc::now() - chrono::Duration::hours(24));
-        let (distilled, dropped) = distilled_since(conn, &since)?;
         h.distilled_24h = distilled;
         h.distill_dropped_24h = dropped;
         Ok(Some(h))

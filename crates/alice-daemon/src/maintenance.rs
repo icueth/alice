@@ -261,6 +261,8 @@ pub struct MaintenanceCtx {
     pub stop: Arc<AtomicBool>,
     /// Free bytes where a backup would go (`backup::free_space`; tests replace it).
     pub free_space: FreeSpace,
+    /// The health's table counts, read again here once writes settle.
+    pub(crate) health: Arc<crate::health_scan::HealthScan>,
 }
 
 pub struct Scheduler {
@@ -1310,14 +1312,17 @@ impl Scheduler {
         Ok(Step::More)
     }
 
-    /// Every 5 s: when idle long enough, run the due jobs one after another. Takes the shared
-    /// `Arc` so `Service::run_job` can run jobs on demand on the same scheduler.
+    /// Every 5 s: read the health's counts again once writes have settled, and when idle long
+    /// enough, run the due jobs one after another. Takes the shared `Arc` so `Service::run_job`
+    /// can run jobs on demand on the same scheduler.
     pub fn spawn(self: Arc<Self>, stop: Arc<AtomicBool>) -> JoinHandle<()> {
         std::thread::Builder::new()
             .name("alice-maintenance".into())
             .spawn(move || {
                 lower_priority();
+                let mut seen = None;
                 while !stop.load(Ordering::Relaxed) {
+                    seen = Some(self.refresh_health(seen));
                     let settings = self.ctx.settings.get();
                     if self.idle_enough(&settings.maintenance)
                         && self.ctx.writer.read_only.reason().is_none()
@@ -1347,6 +1352,29 @@ impl Scheduler {
                 }
             })
             .expect("spawn maintenance thread")
+    }
+}
+
+impl Scheduler {
+    /// Reads the health's counts again when the writer's generation is the one seen a tick ago
+    /// (`seen`: no write for a whole tick) and moved on since the last reading, here at the
+    /// utility QoS instead of in the next `alice daemon status`, which then answers from it
+    /// (Alula T-612: a status after a quiet spell spent 1-18 s counting). Returns the generation
+    /// it looked at.
+    pub(crate) fn refresh_health(&self, seen: Option<u64>) -> u64 {
+        let generation = self.ctx.writer.generation();
+        if seen == Some(generation) && self.ctx.health.stale(generation) {
+            let bound = (Utc::now() - chrono::Duration::hours(24))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            if let Err(e) = self
+                .ctx
+                .readers
+                .with(|c| self.ctx.health.refresh(c, generation, &bound))
+            {
+                tracing::warn!(error = %e, "reading the health's counts failed; the next health reads them");
+            }
+        }
+        generation
     }
 }
 
@@ -1487,6 +1515,7 @@ mod tests {
             judge_wake: judge_tx,
             stop: stop.clone(),
             free_space: Arc::new(|_| None),
+            health: Arc::new(crate::health_scan::HealthScan::default()),
         };
         tweak(&mut ctx);
         let sched = Arc::new(Scheduler::new(ctx));
