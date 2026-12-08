@@ -263,6 +263,8 @@ pub struct MaintenanceCtx {
     pub free_space: FreeSpace,
     /// The health's table counts, read again here once writes settle.
     pub(crate) health: Arc<crate::health_scan::HealthScan>,
+    /// The judge that decides merges of distilled memories (T-24).
+    pub judge: Arc<dyn crate::judge_worker::JudgeSource>,
 }
 
 pub struct Scheduler {
@@ -295,6 +297,40 @@ const MERGE_PAGE: i64 = 200;
 const MERGE_OPEN_MAX: u64 = 50;
 /// The most memories one `merge` item groups.
 const MERGE_GROUP_MAX: usize = 5;
+/// Judge calls one slice of the merge job makes for distilled memories (T-24): a call can take
+/// the judge's whole timeout, and a pause or a stop is seen only between slices.
+const MERGE_JUDGE_PER_STEP: usize = 1;
+/// Pairs the judge called no duplicate that the merge job keeps, the newest.
+const MERGE_NOT_DUP_MAX: usize = 4000;
+/// Meta keys of the merge job's cycle (T-24): where the walk is, how many memories its merges
+/// of distilled memories folded and how many judge calls they made since the walk began (both
+/// reset when it starts again from 0), and the pairs the judge called no duplicate.
+const MERGE_CURSOR: &str = "maint.merge.cursor";
+const MERGE_MERGED: &str = "maint.merge.merged";
+const MERGE_JUDGED: &str = "maint.merge.judged";
+const MERGE_NOT_DUP: &str = "maint.merge.not_dup";
+
+/// The key of a pair the judge called no duplicate: the two content hashes' prefixes, in order,
+/// so either text changing makes it a new pair.
+fn not_dup_key(a: &str, b: &str) -> String {
+    let (a, b) = (&a[..a.len().min(16)], &b[..b.len().min(16)]);
+    if a <= b {
+        format!("{a}:{b}")
+    } else {
+        format!("{b}:{a}")
+    }
+}
+
+/// What one judged group of distilled memories gave (see `Scheduler::merge_distilled`).
+#[derive(Default)]
+struct DistillMerge {
+    /// The merged group's ids, survivor included; empty when nothing merged.
+    ids: Vec<String>,
+    /// The judge was called (whatever it answered, or if it failed).
+    asked: bool,
+    /// [`not_dup_key`]s of the pairs it called no duplicate.
+    not_dup: Vec<String>,
+}
 
 /// Two memories are only suggested as duplicates when their words agree this much.
 const MERGE_TEXT_JACCARD: f64 = 0.6;
@@ -400,6 +436,64 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
     let norm = |v: &[f32]| v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
     let d = norm(a) * norm(b);
     if d == 0.0 { 0.0 } else { dot / d }
+}
+
+/// What the merge job reads of a memory.
+struct MergeRow {
+    seq: i64,
+    id: String,
+    project_id: String,
+    kind: String,
+    title: String,
+    body: String,
+    origin: String,
+    author_agent: Option<String>,
+    idempotency_key: Option<String>,
+    created_at: String,
+    importance: u8,
+    content_hash: String,
+}
+
+const MERGE_COLS: &str = "m.seq, m.id, m.project_id, m.kind, m.title, m.body, m.origin, \
+     m.author_agent, m.idempotency_key, m.created_at, m.importance, COALESCE(m.content_hash, '')";
+
+fn merge_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MergeRow> {
+    Ok(MergeRow {
+        seq: r.get(0)?,
+        id: r.get(1)?,
+        project_id: r.get(2)?,
+        kind: r.get(3)?,
+        title: r.get(4)?,
+        body: r.get(5)?,
+        origin: r.get(6)?,
+        author_agent: r.get(7)?,
+        idempotency_key: r.get(8)?,
+        created_at: r.get(9)?,
+        importance: r.get(10)?,
+        content_hash: r.get(11)?,
+    })
+}
+
+/// Which member of a merged group survives (T-24), lowest first: the curated one, that is an
+/// agent's or a person's own memory (or an import) before one Alula's board wrote (no author,
+/// or a `handoff:alula` / `lesson:alula` key) before a distilled one; then the fuller passage
+/// (without distillation's `Context:` line); then the newer.
+fn survivor_rank(r: &MergeRow) -> (u8, std::cmp::Reverse<usize>, std::cmp::Reverse<String>) {
+    let alula = r.author_agent.is_none()
+        || r.idempotency_key
+            .as_deref()
+            .is_some_and(|k| k.starts_with("handoff:alula") || k.starts_with("lesson:alula"));
+    let tier = match r.origin.as_str() {
+        "distill" => 2,
+        "agent" if alula => 1,
+        _ => 0,
+    };
+    let fuller = alice_core::distill::passage_of(&r.body).chars().count();
+    (
+        tier,
+        std::cmp::Reverse(fuller),
+        std::cmp::Reverse(r.created_at.clone()),
+    )
 }
 
 enum Step {
@@ -797,7 +891,7 @@ impl Scheduler {
             Job::IndexCheck => self.index_check(),
             Job::ModelPurge => self.model_purge(sc),
             Job::Backup => self.backup(now),
-            Job::MergeSuggestions => self.merge_suggestions(s.judge.cluster_similarity),
+            Job::MergeSuggestions => self.merge_suggestions(&s),
             Job::CaptureRetention => {
                 self.raw_retention(now, sc, s.capture.raw_retention, RawScope::Capture)
             }
@@ -1106,10 +1200,28 @@ impl Scheduler {
         )))
     }
 
-    /// Weekly: groups of live memories of one kind in one project whose vectors are at least
-    /// `judge.cluster_similarity` alike and whose texts agree (token Jaccard 0.6) become one
-    /// `merge` review item (asked once), with `p` the group's lowest pairwise cosine.
-    fn merge_suggestions(&self, threshold: f64) -> Result<Step> {
+    /// Weekly: groups of live memories in one project that are near duplicates.
+    ///
+    /// - Explicit memories only (agents, people, imports): one kind, vectors at least
+    ///   `judge.cluster_similarity` alike and texts that agree (token Jaccard 0.6) become one
+    ///   `merge` review item (asked once), with `p` the group's lowest pairwise cosine.
+    /// - A group holding a distilled memory (T-24; distilled memories are the judge's alone, SP2
+    ///   spec §6.6, so nobody is asked): vectors at least `judge.distill_merge_similarity` alike
+    ///   whatever their words or kinds (a Thai passage and an English decision), numbers that
+    ///   agree (one's numbers are among the other's: a changed value is no duplicate). The judge
+    ///   compares the seed with the rest; those it calls a duplicate at
+    ///   `judge.auto_apply_threshold` are merged into the curated member ([`survivor_rank`])
+    ///   without asking, one undoable merge each. Such a group holds at most one memory that is
+    ///   not distilled: two explicit memories are a person's call (the item above), never the
+    ///   judge's alone. A cycle (the walk from the first memory to the last, across the pauses
+    ///   of its runs) folds at most `judge.distill_merge_per_run` memories and makes at most
+    ///   `judge.distill_merge_judge_calls` judge calls, one per slice; a pair the judge called
+    ///   no duplicate is not asked again while both texts stay the same. A stand-in judge, one
+    ///   the cloud policy denies for the project, or one that fails merges nothing; the
+    ///   heuristic judge merges only texts that are the same.
+    fn merge_suggestions(&self, s: &alice_core::settings::Settings) -> Result<Step> {
+        let threshold = s.judge.cluster_similarity;
+        let dthreshold = s.judge.distill_merge_similarity;
         let (active, idx) = snapshot(&self.ctx.active, &self.ctx.index);
         let Some(idx) = idx.filter(|i| i.model() == active.model) else {
             return Ok(Step::Skipped("index not ready".into()));
@@ -1119,36 +1231,51 @@ impl Scheduler {
             .ctx
             .readers
             .with(|c| reviews::count_open_of(c, reviews::ReviewType::Merge))?;
+        // A full inbox stops the whole job, the judge's merges too: the job resumes where it
+        // stopped once a person answers one.
         if open >= MERGE_OPEN_MAX {
             return Ok(Step::Skipped(format!(
                 "skipped: {MERGE_OPEN_MAX} merge reviews already open"
             )));
         }
         let room = (MERGE_OPEN_MAX - open) as usize;
+        let count =
+            |key: &str| -> usize { self.meta(key).and_then(|v| v.parse().ok()).unwrap_or(0) };
         let cursor: i64 = self
-            .meta("maint.merge.cursor")
+            .meta(MERGE_CURSOR)
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
+        // The cycle's totals so far, kept in meta: a paused run's next slice goes on counting.
+        let mut merged = count(MERGE_MERGED);
+        let mut judged = count(MERGE_JUDGED);
         // Diaries are session logs and status notes time-stamped snapshots: they share a format
         // by design, so their vectors sit close without being duplicates. Never clustered.
-        // Distilled memories are the judge's alone (SP2 spec §6.6): never put to a person.
-        let rows: Vec<(i64, String, String)> = self.ctx.readers.with(|c| {
-            let mut stmt = c.prepare(
-                "SELECT seq, id, project_id FROM memories
-                 WHERE seq > ?1 AND status IN ('active','pending') AND kind NOT IN ('diary','status')
-                   AND origin <> 'distill'
-                 ORDER BY seq LIMIT ?2",
-            )?;
+        let rows: Vec<MergeRow> = self.ctx.readers.with(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {MERGE_COLS} FROM memories m
+                 WHERE m.seq > ?1 AND m.status IN ('active','pending') AND m.kind NOT IN ('diary','status')
+                 ORDER BY m.seq LIMIT ?2"
+            ))?;
             Ok(stmt
-                .query_map(rusqlite::params![cursor, MERGE_PAGE], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })?
+                .query_map(rusqlite::params![cursor, MERGE_PAGE], merge_row)?
                 .collect::<std::result::Result<_, _>>()?)
         })?;
         if rows.is_empty() {
-            self.set_meta("maint.merge.cursor", "0");
-            return Ok(Step::Finished("merge suggestions done".into()));
+            self.set_meta(MERGE_CURSOR, "0");
+            self.set_meta(MERGE_MERGED, "0");
+            self.set_meta(MERGE_JUDGED, "0");
+            return Ok(Step::Finished(format!(
+                "merge suggestions done; {merged} distilled memories merged ({judged} judge calls)"
+            )));
         }
+        let mut not_dup: Vec<String> = self
+            .meta(MERGE_NOT_DUP)
+            .map(|v| v.lines().map(str::to_string).collect())
+            .unwrap_or_default();
+        let mut not_dup_set: std::collections::HashSet<String> = not_dup.iter().cloned().collect();
+        let per_run = s.judge.distill_merge_per_run;
+        let calls = s.judge.distill_merge_judge_calls;
+        let mut judged_here = 0;
         // A memory already in an open merge item is not put in another.
         let mut claimed: std::collections::HashSet<String> = self.ctx.readers.with(|c| {
             let mut stmt = c.prepare(
@@ -1170,37 +1297,27 @@ impl Scheduler {
             }
             Ok(ids)
         })?;
+        let floor = threshold.min(dthreshold);
         let mut made = 0;
         let mut last = cursor;
-        for (seq, id, project) in &rows {
-            if made >= room {
+        for seed in &rows {
+            // A judge call can take its whole timeout: the slice ends after one, so a pause or a
+            // stop is seen between calls. This seed is next slice's first.
+            if judged_here >= MERGE_JUDGE_PER_STEP {
                 break;
             }
-            last = *seq;
-            if claimed.contains(id) {
+            if made >= room && (merged >= per_run || judged >= calls) {
+                break;
+            }
+            last = seed.seq;
+            if claimed.contains(&seed.id) {
                 continue;
             }
             let Some((_, v)) = self
                 .ctx
                 .readers
-                .with(|c| embeddings::get_many(c, &model, &[VecKey::Memory(*seq)]))?
+                .with(|c| embeddings::get_many(c, &model, &[VecKey::Memory(seed.seq)]))?
                 .pop()
-            else {
-                continue;
-            };
-            let Some((seed_kind, seed_text)) = self.ctx.readers.with(|c| {
-                Ok(c.query_row(
-                    "SELECT kind, title, body FROM memories WHERE seq = ?1",
-                    [seq],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            merge_text(&r.get::<_, String>(1)?, &r.get::<_, String>(2)?),
-                        ))
-                    },
-                )
-                .optional()?)
-            })?
             else {
                 continue;
             };
@@ -1208,108 +1325,309 @@ impl Scheduler {
                 .search(&v, 10, alice_core::vector::KeyFilter::Memories)?
                 .into_iter()
                 .filter_map(|(k, sim)| match k {
-                    VecKey::Memory(o) if o != *seq && f64::from(sim) >= threshold => Some(o),
+                    VecKey::Memory(o) if o != seed.seq && f64::from(sim) >= floor => Some(o),
                     _ => None,
                 })
                 .collect();
             if near.is_empty() {
                 continue;
             }
-            // Live, same project, not a diary, not distilled, not in an open item: (seq, id,
-            // vector).
-            let candidates: Vec<(String, Vec<f32>, MergeText)> = self.ctx.readers.with(|c| {
+            // Live, same project, not a diary, not in an open item, with a vector; nearest first.
+            let candidates: Vec<(MergeRow, Vec<f32>)> = self.ctx.readers.with(|c| {
+                let mut stmt = c.prepare_cached(&format!(
+                    "SELECT {MERGE_COLS} FROM memories m
+                     WHERE m.seq = ?1 AND m.status IN ('active','pending') AND m.kind NOT IN ('diary','status')"
+                ))?;
                 let mut out = Vec::new();
                 for o in &near {
-                    let Some((oid, oproject, okind, otitle, obody)) = c
-                        .query_row(
-                            "SELECT id, project_id, kind, title, body FROM memories
-                             WHERE seq = ?1 AND status IN ('active','pending') AND kind NOT IN ('diary','status')
-                               AND origin <> 'distill'",
-                            [o],
-                            |r| {
-                                Ok((
-                                    r.get::<_, String>(0)?,
-                                    r.get::<_, String>(1)?,
-                                    r.get::<_, String>(2)?,
-                                    r.get::<_, String>(3)?,
-                                    r.get::<_, String>(4)?,
-                                ))
-                            },
-                        )
-                        .optional()?
-                    else {
+                    let Some(row) = stmt.query_row([o], merge_row).optional()? else {
                         continue;
                     };
-                    if &oproject != project || okind != seed_kind || claimed.contains(&oid) {
+                    if row.project_id != seed.project_id || claimed.contains(&row.id) {
                         continue;
                     }
                     if let Some((_, ov)) =
                         embeddings::get_many(c, &model, &[VecKey::Memory(*o)])?.pop()
                     {
-                        out.push((oid, ov, merge_text(&otitle, &obody)));
+                        out.push((row, ov));
                     }
                 }
                 Ok(out)
             })?;
-            // Complete linkage: a candidate joins only when it is alike every member so far, not
-            // just the seed (a chain A~B, B~C is not a group), in vectors and in words, and has
-            // the same numbers (a changed port, version, amount or date is an update, not a
-            // duplicate), up to `MERGE_GROUP_MAX`. `lowest` is the least pairwise cosine.
-            let mut members: Vec<(&str, &[f32], &MergeText)> =
-                vec![(id.as_str(), v.as_slice(), &seed_text)];
-            let mut lowest = f64::INFINITY;
-            for (cid, cv, ctext) in &candidates {
-                if members.len() >= MERGE_GROUP_MAX {
-                    break;
+            let distilled_pair =
+                |a: &MergeRow, b: &MergeRow| a.origin == "distill" || b.origin == "distill";
+            if seed.origin != "distill" && made < room {
+                let explicit: Vec<&(MergeRow, Vec<f32>)> = candidates
+                    .iter()
+                    .filter(|(r, _)| !distilled_pair(seed, r))
+                    .collect();
+                if let Some((n, group)) = self.suggest(seed, &v, &explicit, threshold)? {
+                    made += n;
+                    if n > 0 {
+                        claimed.extend(group);
+                    }
                 }
-                let sims: Vec<f64> = members.iter().map(|(_, mv, _)| cosine(mv, cv)).collect();
-                if sims.iter().all(|s| *s >= threshold)
-                    && members.iter().all(|(_, _, mt)| {
-                        mt.numbers == ctext.numbers
-                            && jaccard(&mt.words, &ctext.words) >= MERGE_TEXT_JACCARD
+            }
+            if merged < per_run && judged < calls && !claimed.contains(&seed.id) {
+                let pairs: Vec<&(MergeRow, Vec<f32>)> = candidates
+                    .iter()
+                    .filter(|(r, _)| {
+                        distilled_pair(seed, r)
+                            && !claimed.contains(&r.id)
+                            && !not_dup_set
+                                .contains(&not_dup_key(&seed.content_hash, &r.content_hash))
                     })
-                {
-                    lowest = sims.into_iter().fold(lowest, f64::min);
-                    members.push((cid.as_str(), cv.as_slice(), ctext));
+                    .collect();
+                let got =
+                    self.merge_distilled(s, seed, &v, &pairs, dthreshold, per_run - merged)?;
+                if got.asked {
+                    judged += 1;
+                    judged_here += 1;
+                    self.set_meta(MERGE_JUDGED, &judged.to_string());
                 }
-            }
-            let mut group: Vec<String> = members.iter().map(|(i, _, _)| (*i).to_string()).collect();
-            if group.len() < 2 {
-                continue;
-            }
-            group.sort();
-            group.dedup();
-            let key = format!("merge:{}", group.join(":"));
-            if self.ctx.readers.with(|c| reviews::was_rejected(c, &key))? {
-                continue;
-            }
-            // The survivor: the oldest (smallest id, ULIDs sort by time).
-            let survivor = group[0].clone();
-            let others: Vec<String> = group[1..].to_vec();
-            if let WriteOutcome::Count(n) =
-                self.ctx
-                    .writer
-                    .submit_blocking(WriteOp::CreateReview(reviews::NewReview {
-                        kind: reviews::ReviewType::Merge,
-                        payload: serde_json::json!({
-                            "survivor": survivor,
-                            "others": others,
-                            "p": lowest,
-                            "provider": "cluster",
-                        }),
-                        confidence: Some(lowest),
-                        dedupe_key: Some(key),
-                    }))?
-            {
-                made += n;
-                if n > 0 {
-                    claimed.extend(group.iter().cloned());
+                if !got.not_dup.is_empty() {
+                    for k in got.not_dup {
+                        if not_dup_set.insert(k.clone()) {
+                            not_dup.push(k);
+                        }
+                    }
+                    let over = not_dup.len().saturating_sub(MERGE_NOT_DUP_MAX);
+                    for k in not_dup.drain(..over) {
+                        not_dup_set.remove(&k);
+                    }
+                    self.set_meta(MERGE_NOT_DUP, &not_dup.join("\n"));
+                }
+                if !got.ids.is_empty() {
+                    // The group's ids, survivor included: one fewer were folded.
+                    merged += got.ids.len() - 1;
+                    self.set_meta(MERGE_MERGED, &merged.to_string());
+                    claimed.extend(got.ids);
                 }
             }
         }
-        self.set_meta("maint.merge.cursor", &last.to_string());
-        tracing::debug!(suggested = made, up_to_seq = last, "merge suggestions");
+        self.set_meta(MERGE_CURSOR, &last.to_string());
+        tracing::debug!(
+            suggested = made,
+            merged,
+            judged,
+            up_to_seq = last,
+            "merge suggestions"
+        );
         Ok(Step::More)
+    }
+
+    /// The `merge` review item of explicit memories: `seed` and the `candidates` of its kind
+    /// alike every member so far (complete linkage: a chain A~B, B~C is not a group), in vectors
+    /// (`threshold`) and in words, with the same numbers (a changed port, version, amount or date
+    /// is an update, not a duplicate), up to `MERGE_GROUP_MAX`. `p` is the least pairwise
+    /// cosine; the survivor is the oldest. Returns the items made (0 or 1) and the group's ids;
+    /// `None`: no group, or a person rejected it before.
+    fn suggest(
+        &self,
+        seed: &MergeRow,
+        v: &[f32],
+        candidates: &[&(MergeRow, Vec<f32>)],
+        threshold: f64,
+    ) -> Result<Option<(usize, Vec<String>)>> {
+        let seed_text = merge_text(&seed.title, &seed.body);
+        let texts: Vec<MergeText> = candidates
+            .iter()
+            .map(|(r, _)| merge_text(&r.title, &r.body))
+            .collect();
+        let mut members: Vec<(&str, &[f32], &MergeText)> = vec![(seed.id.as_str(), v, &seed_text)];
+        let mut lowest = f64::INFINITY;
+        for ((row, cv), ctext) in candidates.iter().map(|c| (&c.0, &c.1)).zip(&texts) {
+            if members.len() >= MERGE_GROUP_MAX {
+                break;
+            }
+            if row.kind != seed.kind {
+                continue;
+            }
+            let sims: Vec<f64> = members.iter().map(|(_, mv, _)| cosine(mv, cv)).collect();
+            if sims.iter().all(|s| *s >= threshold)
+                && members.iter().all(|(_, _, mt)| {
+                    mt.numbers == ctext.numbers
+                        && jaccard(&mt.words, &ctext.words) >= MERGE_TEXT_JACCARD
+                })
+            {
+                lowest = sims.into_iter().fold(lowest, f64::min);
+                members.push((row.id.as_str(), cv.as_slice(), ctext));
+            }
+        }
+        let mut group: Vec<String> = members.iter().map(|(i, _, _)| (*i).to_string()).collect();
+        if group.len() < 2 {
+            return Ok(None);
+        }
+        group.sort();
+        group.dedup();
+        let key = format!("merge:{}", group.join(":"));
+        if self.ctx.readers.with(|c| reviews::was_rejected(c, &key))? {
+            return Ok(None);
+        }
+        // The survivor: the oldest (smallest id, ULIDs sort by time).
+        let survivor = group[0].clone();
+        let others: Vec<String> = group[1..].to_vec();
+        let made =
+            match self
+                .ctx
+                .writer
+                .submit_blocking(WriteOp::CreateReview(reviews::NewReview {
+                    kind: reviews::ReviewType::Merge,
+                    payload: serde_json::json!({
+                        "survivor": survivor,
+                        "others": others,
+                        "p": lowest,
+                        "provider": "cluster",
+                    }),
+                    confidence: Some(lowest),
+                    dedupe_key: Some(key),
+                }))? {
+                WriteOutcome::Count(n) => n,
+                _ => 0,
+            };
+        Ok(Some((made, group)))
+    }
+
+    /// Merges the near duplicates of a group holding a distilled memory, as the judge decides
+    /// (see [`Self::merge_suggestions`]). `pairs` are the seed's candidates that make a pair with
+    /// a distilled memory; at most `room` memories are folded, and the group holds at most one
+    /// memory that is not distilled.
+    fn merge_distilled(
+        &self,
+        s: &alice_core::settings::Settings,
+        seed: &MergeRow,
+        v: &[f32],
+        pairs: &[&(MergeRow, Vec<f32>)],
+        threshold: f64,
+        room: usize,
+    ) -> Result<DistillMerge> {
+        let mut out = DistillMerge::default();
+        // Complete linkage by vector, and numbers that agree with every member.
+        let numbers = |r: &MergeRow| {
+            alice_core::distill::number_set(&format!(
+                "{}\n{}",
+                r.title,
+                alice_core::distill::passage_of(&r.body)
+            ))
+        };
+        let mut members: Vec<(&MergeRow, &[f32], std::collections::BTreeSet<String>, f64)> =
+            vec![(seed, v, numbers(seed), 1.0)];
+        let mut explicit = usize::from(seed.origin != "distill");
+        for (row, cv) in pairs.iter().map(|p| (&p.0, &p.1)) {
+            if members.len() > room.min(MERGE_GROUP_MAX - 1) {
+                break;
+            }
+            // Two explicit memories alike are a person's call: one per group.
+            if row.origin != "distill" && explicit > 0 {
+                continue;
+            }
+            let n = numbers(row);
+            if members.iter().all(|(_, mv, mn, _)| {
+                cosine(mv, cv) >= threshold && (n.is_subset(mn) || mn.is_subset(&n))
+            }) {
+                explicit += usize::from(row.origin != "distill");
+                members.push((row, cv.as_slice(), n, cosine(v, cv)));
+            }
+        }
+        if members.len() < 2 {
+            return Ok(out);
+        }
+        let source = &self.ctx.judge;
+        if source.stand_in() {
+            return Ok(out);
+        }
+        let judge = source.current();
+        let provider = judge.provider().to_string();
+        let slug = self
+            .ctx
+            .readers
+            .with(|c| alice_core::store::projects::get_by_id(c, &seed.project_id))?
+            .slug;
+        if provider != "heuristic" && !source.cloud_allowed(&slug) {
+            return Ok(out);
+        }
+        let as_judged = |r: &MergeRow, sim: Option<f32>| alice_core::judge::JudgeMemory {
+            id: r.id.clone(),
+            project: slug.clone(),
+            kind: alice_core::model::Kind::parse(&r.kind).unwrap_or(alice_core::model::Kind::Note),
+            title: r.title.clone(),
+            body: r.body.clone(),
+            importance: r.importance,
+            created_at: r.created_at.clone(),
+            similarity: sim,
+            raw: false,
+            status: None,
+            origin: alice_core::model::Origin::parse(&r.origin)
+                .unwrap_or(alice_core::model::Origin::Agent),
+        };
+        let others: Vec<alice_core::judge::JudgeMemory> = members[1..]
+            .iter()
+            .map(|(r, _, _, sim)| as_judged(r, Some(*sim as f32)))
+            .collect();
+        out.asked = true;
+        let relations = match judge.compare(&as_judged(seed, None), &others) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::info!(error = %e, "merge suggestions: the judge could not compare a group of distilled memories; it is asked again next run");
+                return Ok(out);
+            }
+        };
+        let auto = s.judge.auto_apply_threshold;
+        let heuristic = provider == "heuristic";
+        let mut group: Vec<&MergeRow> = vec![seed];
+        for r in &relations {
+            let p = r.probs.p("duplicate");
+            let best = r.probs.best().is_some_and(|(k, _)| k == "duplicate");
+            let Some((row, ..)) = members.iter().find(|(m, ..)| m.id == r.existing_id) else {
+                continue;
+            };
+            if best && p >= auto && (!heuristic || r.agreement == Some(true)) {
+                group.push(row);
+            } else if !best && !seed.content_hash.is_empty() && !row.content_hash.is_empty() {
+                // No duplicate in the judge's eyes: not asked again while both texts stay.
+                out.not_dup
+                    .push(not_dup_key(&seed.content_hash, &row.content_hash));
+            }
+        }
+        if group.len() < 2 {
+            return Ok(out);
+        }
+        let mut ids: Vec<String> = group.iter().map(|r| r.id.clone()).collect();
+        ids.sort();
+        if self
+            .ctx
+            .readers
+            .with(|c| reviews::was_rejected(c, &format!("merge:{}", ids.join(":"))))?
+        {
+            return Ok(out);
+        }
+        let survivor = group
+            .iter()
+            .min_by_key(|r| survivor_rank(r))
+            .map(|r| r.id.clone())
+            .expect("a group has members");
+        let others: Vec<String> = ids.iter().filter(|i| **i != survivor).cloned().collect();
+        match self.ctx.writer.submit_blocking(WriteOp::Merge {
+            survivor: survivor.clone(),
+            others: others.clone(),
+            actor: alice_core::store::events::Actor::Judge(provider),
+        }) {
+            Ok(_) => {
+                tracing::info!(
+                    survivor,
+                    merged = others.len(),
+                    "merged near-duplicate distilled memories"
+                );
+                out.ids = ids;
+                Ok(out)
+            }
+            // Gone or trashed since it was read: nothing merged, the run goes on.
+            Err(e @ (AliceError::NotFound(_) | AliceError::Invalid(_))) => {
+                tracing::info!(error = %e, "merge suggestions: a group of distilled memories changed before its merge");
+                Ok(out)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Every 5 s: read the health's counts again once writes have settled, and when idle long
@@ -1462,6 +1780,88 @@ mod tests {
         sched: Arc<Scheduler>,
         stop: Arc<AtomicBool>,
         judge_woken: crossbeam_channel::Receiver<()>,
+        judge: Arc<TestSource>,
+    }
+
+    /// The rig's judge (T-24): a model judge that calls every compared memory a duplicate at
+    /// `p`, but one whose title starts with `unrelated`.
+    struct Says {
+        p: parking_lot::Mutex<f64>,
+        /// Memories it was asked about.
+        asked: AtomicUsize,
+        /// Compare calls.
+        calls: AtomicUsize,
+        /// When set, every compare call is also a request arriving (a busy daemon), so a run
+        /// that is not forced pauses after the slice that made it.
+        busy: Option<Arc<Activity>>,
+    }
+
+    impl alice_core::judge::Judge for Says {
+        fn provider(&self) -> &str {
+            "jev"
+        }
+        fn classify(
+            &self,
+            _: &str,
+            _: &[alice_core::judge::Choice],
+        ) -> alice_core::judge::JudgeResult<alice_core::judge::Distribution> {
+            Err(alice_core::judge::JudgeError::Denied)
+        }
+        fn score(
+            &self,
+            _: &str,
+            _: &alice_core::judge::Rubric,
+        ) -> alice_core::judge::JudgeResult<alice_core::judge::Score> {
+            Err(alice_core::judge::JudgeError::Denied)
+        }
+        fn compare(
+            &self,
+            _: &alice_core::judge::JudgeMemory,
+            existing: &[alice_core::judge::JudgeMemory],
+        ) -> alice_core::judge::JudgeResult<Vec<alice_core::judge::Relation>> {
+            self.asked.fetch_add(existing.len(), Ordering::SeqCst);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(a) = &self.busy {
+                std::thread::sleep(Duration::from_millis(3));
+                drop(a.enter());
+            }
+            let p = *self.p.lock();
+            Ok(existing
+                .iter()
+                .map(|e| alice_core::judge::Relation {
+                    existing_id: e.id.clone(),
+                    probs: if e.title.starts_with("unrelated") {
+                        alice_core::judge::Distribution::certain("unrelated")
+                    } else {
+                        alice_core::judge::Distribution::from_pairs([
+                            ("duplicate".to_string(), p),
+                            ("unrelated".to_string(), 1.0 - p),
+                        ])
+                    },
+                    agreement: Some(true),
+                    existing_origin: Default::default(),
+                    existing_body: String::new(),
+                })
+                .collect())
+        }
+    }
+
+    struct TestSource {
+        says: Arc<Says>,
+        stand_in: AtomicBool,
+        denied: AtomicBool,
+    }
+
+    impl crate::judge_worker::JudgeSource for TestSource {
+        fn current(&self) -> Arc<dyn alice_core::judge::Judge> {
+            self.says.clone()
+        }
+        fn cloud_allowed(&self, _: &str) -> bool {
+            !self.denied.load(Ordering::SeqCst)
+        }
+        fn stand_in(&self) -> bool {
+            self.stand_in.load(Ordering::SeqCst)
+        }
     }
 
     impl Drop for Rig {
@@ -1474,14 +1874,28 @@ mod tests {
         rig_with("")
     }
 
+    /// The id [`Rig::raw_memory`] gives memory `n`.
+    fn mem_id(n: usize) -> String {
+        format!("M{n:025}")
+    }
+
     /// A rig whose `config.toml` holds `config`.
     fn rig_with(config: &str) -> Rig {
         rig_custom(config, |_| {})
     }
 
+    /// [`rig_with`] whose judge's every call is a request arriving (see [`Says::busy`]).
+    fn busy_rig_with(config: &str) -> Rig {
+        rig_built(config, true, |_| {})
+    }
+
     /// [`rig_with`], letting the test change the scheduler's context (the model, the free-space
     /// probe) before it is built.
     fn rig_custom(config: &str, tweak: impl FnOnce(&mut MaintenanceCtx)) -> Rig {
+        rig_built(config, false, tweak)
+    }
+
+    fn rig_built(config: &str, busy: bool, tweak: impl FnOnce(&mut MaintenanceCtx)) -> Rig {
         let dir = tempfile::tempdir().unwrap();
         let home = AliceHome::new(dir.path().to_path_buf());
         home.ensure_dirs().unwrap();
@@ -1500,6 +1914,16 @@ mod tests {
         let activity = Activity::new();
         let stop = Arc::new(AtomicBool::new(false));
         let (judge_tx, judge_rx) = crossbeam_channel::bounded(1);
+        let judge = Arc::new(TestSource {
+            says: Arc::new(Says {
+                p: parking_lot::Mutex::new(0.0),
+                asked: AtomicUsize::new(0),
+                calls: AtomicUsize::new(0),
+                busy: busy.then(|| activity.clone()),
+            }),
+            stand_in: AtomicBool::new(false),
+            denied: AtomicBool::new(false),
+        });
         let mut ctx = MaintenanceCtx {
             home: home.clone(),
             readers,
@@ -1516,6 +1940,7 @@ mod tests {
             stop: stop.clone(),
             free_space: Arc::new(|_| None),
             health: Arc::new(crate::health_scan::HealthScan::default()),
+            judge: judge.clone(),
         };
         tweak(&mut ctx);
         let sched = Arc::new(Scheduler::new(ctx));
@@ -1529,6 +1954,7 @@ mod tests {
             sched,
             stop,
             judge_woken: judge_rx,
+            judge,
         }
     }
 
@@ -1652,6 +2078,36 @@ mod tests {
                 idx.upsert(VecKey::Memory(seq), v).unwrap();
             }
             tx.commit().unwrap();
+        }
+
+        /// Sets a rig memory's origin, author, key and text (title and body), by insert order.
+        fn shape(
+            &self,
+            n: usize,
+            origin: &str,
+            author: Option<&str>,
+            key: Option<&str>,
+            text: &str,
+        ) {
+            self.sql()
+                .execute(
+                    "UPDATE memories SET origin = ?2, author_agent = ?3, idempotency_key = ?4,
+                       title = ?5, body = ?5 WHERE id = ?1",
+                    params![mem_id(n), origin, author, key, text],
+                )
+                .unwrap();
+        }
+
+        /// The ids of the memories matching `cond`, in id order.
+        fn ids_where(&self, cond: &str) -> Vec<String> {
+            let c = self.sql();
+            let mut stmt = c
+                .prepare(&format!("SELECT id FROM memories WHERE {cond} ORDER BY id"))
+                .unwrap();
+            stmt.query_map([], |row| row.get(0))
+                .unwrap()
+                .map(|x| x.unwrap())
+                .collect()
         }
 
         fn index_len(&self) -> Option<usize> {
@@ -2757,8 +3213,10 @@ mod tests {
 
     /// SP2 spec §6.6: distilled memories are left to the judge, as diaries are left out: never
     /// put in a merge suggestion.
+    /// T-24: distilled memories are merged by the judge, never put to a person; an explicit
+    /// pair beside them is still suggested as before.
     #[test]
-    fn merge_suggestions_skip_distilled_memories() {
+    fn merge_suggestions_never_ask_a_person_about_distilled_memories() {
         let r = rig_with(NEAR);
         r.insert_memories_with_vectors(&fan(4, 0.1));
         r.sql()
@@ -2768,27 +3226,429 @@ mod tests {
                 [],
             )
             .unwrap();
+        // The judge finds no duplicate: nothing is merged.
         r.sched
             .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
-        // The two distilled memories are alike, and alike the other two; only those two pair.
         let groups = open_groups(&r);
         assert_eq!(groups.len(), 1, "{groups:?}");
-        let distilled: Vec<String> = {
-            let c = r.sql();
-            let mut stmt = c
-                .prepare("SELECT id FROM memories WHERE origin = 'distill'")
-                .unwrap();
-            stmt.query_map([], |row| row.get(0))
-                .unwrap()
-                .map(|x| x.unwrap())
-                .collect()
-        };
+        let distilled = r.ids_where("origin = 'distill'");
         assert_eq!(distilled.len(), 2);
         assert_eq!(groups[0].len(), 2, "{groups:?}");
         assert!(
             groups[0].iter().all(|id| !distilled.contains(id)),
             "{groups:?} {distilled:?}"
         );
+        assert!(
+            r.judge.says.asked.load(Ordering::SeqCst) > 0,
+            "the judge was asked"
+        );
+        assert_eq!(
+            r.count("SELECT count(*) FROM memories WHERE status = 'trashed'"),
+            0
+        );
+    }
+
+    /// Three near vectors: an agent's decision and two distilled passages of it, in other
+    /// words and another language (token Jaccard near 0).
+    fn distilled_twins(r: &Rig) {
+        r.insert_memories_with_vectors(&fan(3, 0.5));
+        r.shape(
+            0,
+            "agent",
+            Some("claude-code"),
+            None,
+            "Use WAL mode so readers never block the writer",
+        );
+        r.shape(
+            1,
+            "distill",
+            Some("claude-code"),
+            Some("distill:a"),
+            "ใช้โหมด WAL เพื่อไม่ให้ผู้อ่านขวางผู้เขียน",
+        );
+        r.shape(
+            2,
+            "distill",
+            Some("claude-code"),
+            Some("distill:b"),
+            "Readers must not wait on the single writer: WAL",
+        );
+    }
+
+    #[test]
+    fn merge_suggestions_merge_distilled_duplicates_the_judge_confirms() {
+        let r = rig();
+        distilled_twins(&r);
+        *r.judge.says.p.lock() = 0.9;
+        r.sched
+            .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+        let agent = mem_id(0);
+        assert_eq!(r.ids_where("status = 'trashed'"), [mem_id(1), mem_id(2)]);
+        assert_eq!(
+            r.ids_where("status = 'active'"),
+            std::slice::from_ref(&agent)
+        );
+        assert_eq!(
+            r.count(&format!(
+                "SELECT count(*) FROM links WHERE type = 'duplicate_of' AND to_id = '{agent}'"
+            )),
+            2
+        );
+        assert_eq!(
+            r.count(
+                "SELECT count(*) FROM events WHERE action = 'memory.merge' AND actor = 'judge:jev'"
+            ),
+            2
+        );
+        assert_eq!(
+            r.count("SELECT count(*) FROM review_items"),
+            0,
+            "nobody is asked"
+        );
+        // One undo brings the whole merge back.
+        let event: String = r
+            .sql()
+            .query_row(
+                "SELECT id FROM events WHERE action = 'memory.merge' LIMIT 1",
+                [],
+                |x| x.get(0),
+            )
+            .unwrap();
+        r.writer
+            .submit_blocking(WriteOp::Undo {
+                event_id: event,
+                actor: alice_core::store::events::Actor::User,
+            })
+            .unwrap();
+        assert_eq!(
+            r.count("SELECT count(*) FROM memories WHERE status = 'active'"),
+            3
+        );
+    }
+
+    #[test]
+    fn merge_suggestions_leave_distilled_pairs_the_judge_doubts_or_cannot_judge() {
+        for case in ["doubts", "stand-in", "denied", "off"] {
+            let r = rig_with(if case == "off" {
+                "[judge]\ndistill_merge_per_run = 0\n"
+            } else {
+                ""
+            });
+            distilled_twins(&r);
+            *r.judge.says.p.lock() = if case == "doubts" { 0.6 } else { 0.99 };
+            r.judge.stand_in.store(case == "stand-in", Ordering::SeqCst);
+            r.judge.denied.store(case == "denied", Ordering::SeqCst);
+            r.sched
+                .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+            assert_eq!(
+                r.count("SELECT count(*) FROM memories WHERE status = 'active'"),
+                3,
+                "{case}"
+            );
+            assert_eq!(r.count("SELECT count(*) FROM review_items"), 0, "{case}");
+            let asked = r.judge.says.asked.load(Ordering::SeqCst);
+            assert_eq!(asked > 0, case == "doubts", "{case}: asked {asked}");
+        }
+    }
+
+    #[test]
+    fn merge_of_distilled_memories_needs_their_numbers_to_agree() {
+        let r = rig();
+        r.insert_memories_with_vectors(&fan(2, 0.5));
+        r.shape(
+            0,
+            "distill",
+            Some("claude-code"),
+            Some("distill:a"),
+            "shot s14 is 3.1 seconds, under the 3 to 7 range",
+        );
+        r.shape(
+            1,
+            "distill",
+            Some("claude-code"),
+            Some("distill:b"),
+            "shot s17 is 2.8 seconds, under the 3 to 7 range",
+        );
+        *r.judge.says.p.lock() = 0.99;
+        r.sched
+            .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+        assert_eq!(r.judge.says.asked.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            r.count("SELECT count(*) FROM memories WHERE status = 'active'"),
+            2
+        );
+    }
+
+    #[test]
+    fn the_curated_member_survives_a_merge_then_the_fuller() {
+        let r = rig();
+        // Two groups far apart: [agent, Alula's handoff, distilled] and [two distilled].
+        let a = |deg: f32| {
+            let x = deg.to_radians();
+            [x.cos(), x.sin(), 0.0]
+        };
+        let b = |deg: f32| {
+            let x = deg.to_radians();
+            [0.0, x.cos(), x.sin()]
+        };
+        r.insert_memories_with_vectors(&[
+            ("g", a(0.0)),
+            ("g", a(0.3)),
+            ("g", b(0.0)),
+            ("g", b(0.3)),
+        ]);
+        let long = "A long distilled passage that says far more than its twin does, in many words";
+        r.shape(0, "distill", Some("claude-code"), Some("distill:a"), long);
+        r.shape(
+            1,
+            "agent",
+            Some("codex"),
+            None,
+            "the same thing, said by the agent",
+        );
+        r.shape(
+            2,
+            "distill",
+            Some("claude-code"),
+            Some("distill:c"),
+            "short twin",
+        );
+        r.shape(3, "distill", Some("claude-code"), Some("distill:d"), long);
+        *r.judge.says.p.lock() = 0.95;
+        r.sched
+            .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+        assert_eq!(r.ids_where("status = 'active'"), [mem_id(1), mem_id(3)]);
+        // The Alula handoff beats a distilled passage when no agent's memory is in the group.
+        let r = rig();
+        r.insert_memories_with_vectors(&fan(2, 0.5));
+        r.shape(0, "distill", Some("claude-code"), Some("distill:a"), long);
+        r.shape(1, "agent", None, Some("handoff:alula:T-1"), "T-1 handoff");
+        *r.judge.says.p.lock() = 0.95;
+        r.sched
+            .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+        assert_eq!(r.ids_where("status = 'active'"), [mem_id(1)]);
+    }
+
+    #[test]
+    fn merges_of_distilled_memories_are_bounded_per_run() {
+        let r = rig_with("[judge]\ndistill_merge_per_run = 1\n");
+        let at = |x: [f32; 3]| x;
+        r.insert_memories_with_vectors(&[
+            ("g", at([1.0, 0.0, 0.0])),
+            ("g", at([0.9999, 0.0141, 0.0])),
+            ("g", at([0.0, 1.0, 0.0])),
+            ("g", at([0.0, 0.9999, 0.0141])),
+        ]);
+        for (n, text) in ["one", "one again", "two", "two again"].iter().enumerate() {
+            r.shape(
+                n,
+                "distill",
+                Some("claude-code"),
+                Some(&format!("distill:{n}")),
+                text,
+            );
+        }
+        *r.judge.says.p.lock() = 0.95;
+        r.sched
+            .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+        assert_eq!(
+            r.count("SELECT count(*) FROM memories WHERE status = 'trashed'"),
+            1
+        );
+        r.sched
+            .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+        assert_eq!(
+            r.count("SELECT count(*) FROM memories WHERE status = 'trashed'"),
+            2
+        );
+    }
+
+    /// Two distilled pairs far apart (`[1,0,0]` and `[0,1,0]`), each pair 0.9999 alike.
+    fn two_distilled_pairs(r: &Rig) {
+        r.insert_memories_with_vectors(&[
+            ("g", [1.0, 0.0, 0.0]),
+            ("g", [0.9999, 0.0141, 0.0]),
+            ("g", [0.0, 1.0, 0.0]),
+            ("g", [0.0, 0.9999, 0.0141]),
+        ]);
+        for (n, text) in ["one", "one again", "two", "two again"].iter().enumerate() {
+            r.shape(
+                n,
+                "distill",
+                Some("claude-code"),
+                Some(&format!("distill:{n}")),
+                text,
+            );
+        }
+    }
+
+    /// Review B1 (T-26): the bound is the cycle's, not a slice's. A busy daemon pauses the job
+    /// after every judge call; the next run goes on counting from meta, and a new cycle starts
+    /// again from 0.
+    #[test]
+    fn the_merge_bound_holds_across_paused_runs() {
+        let r = busy_rig_with("[judge]\ndistill_merge_per_run = 1\n");
+        two_distilled_pairs(&r);
+        *r.judge.says.p.lock() = 0.95;
+        let mut paused = 0;
+        let detail = loop {
+            let calls = r.judge.says.calls.load(Ordering::SeqCst);
+            let rep = r
+                .sched
+                .run_job(Job::MergeSuggestions, chrono::Utc::now(), false);
+            let made = r.judge.says.calls.load(Ordering::SeqCst) - calls;
+            assert!(
+                made <= MERGE_JUDGE_PER_STEP,
+                "{made} judge calls in one slice"
+            );
+            match rep.outcome {
+                JobOutcome::Paused => paused += 1,
+                JobOutcome::Done => break rep.detail,
+                other => panic!("{other:?}: {}", rep.detail),
+            }
+            assert!(paused < 50, "the cycle never ends");
+        };
+        assert!(paused >= 1, "the busy judge paused the run");
+        assert_eq!(
+            r.count("SELECT count(*) FROM memories WHERE status = 'trashed'"),
+            1,
+            "one merge in the whole cycle, pauses or not"
+        );
+        assert!(detail.contains("1 distilled memories merged"), "{detail}");
+        assert_eq!(r.judge.says.calls.load(Ordering::SeqCst), 1, "{detail}");
+        for key in [MERGE_CURSOR, MERGE_MERGED, MERGE_JUDGED] {
+            assert_eq!(r.sched.meta(key).as_deref(), Some("0"), "{key}");
+        }
+        // The next cycle has its own bound: the other pair is merged.
+        r.sched
+            .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+        assert_eq!(
+            r.count("SELECT count(*) FROM memories WHERE status = 'trashed'"),
+            2
+        );
+    }
+
+    /// Review S2 (T-26): judge calls are bounded per cycle too.
+    #[test]
+    fn judge_calls_of_the_merge_job_are_bounded_per_cycle() {
+        let r = rig_with("[judge]\ndistill_merge_judge_calls = 1\n");
+        two_distilled_pairs(&r);
+        *r.judge.says.p.lock() = 0.6;
+        let rep = r
+            .sched
+            .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+        assert_eq!(rep.outcome, JobOutcome::Done, "{}", rep.detail);
+        assert_eq!(r.judge.says.calls.load(Ordering::SeqCst), 1);
+        let r = rig_with("[judge]\ndistill_merge_judge_calls = 0\n");
+        two_distilled_pairs(&r);
+        *r.judge.says.p.lock() = 0.99;
+        r.sched
+            .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+        assert_eq!(r.judge.says.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            r.count("SELECT count(*) FROM memories WHERE status = 'trashed'"),
+            0
+        );
+    }
+
+    /// Review S2 (T-26): a pair the judge called no duplicate is not paid for again, until one
+    /// of its texts changes.
+    #[test]
+    fn a_pair_the_judge_called_no_duplicate_is_not_asked_again() {
+        let r = rig();
+        r.insert_memories_with_vectors(&fan(2, 0.5));
+        r.shape(
+            0,
+            "distill",
+            Some("claude-code"),
+            Some("distill:a"),
+            "unrelated one",
+        );
+        r.shape(
+            1,
+            "distill",
+            Some("claude-code"),
+            Some("distill:b"),
+            "unrelated two",
+        );
+        *r.judge.says.p.lock() = 0.99;
+        r.sched
+            .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+        assert_eq!(r.judge.says.calls.load(Ordering::SeqCst), 1);
+        r.sched
+            .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+        assert_eq!(
+            r.judge.says.calls.load(Ordering::SeqCst),
+            1,
+            "the answer is remembered across cycles"
+        );
+        assert!(r.sched.meta(MERGE_NOT_DUP).is_some_and(|v| !v.is_empty()));
+        r.sql()
+            .execute(
+                "UPDATE memories SET content_hash = 'edited1' WHERE id = ?1",
+                [mem_id(1)],
+            )
+            .unwrap();
+        r.sched
+            .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+        assert_eq!(
+            r.judge.says.calls.load(Ordering::SeqCst),
+            2,
+            "a changed text is a new pair"
+        );
+        assert_eq!(
+            r.count("SELECT count(*) FROM memories WHERE status = 'active'"),
+            2
+        );
+    }
+
+    /// Review S1 (T-26): a distilled memory D alike two explicit memories A1 and A2 is merged
+    /// into one of them; A1 and A2 are never merged into each other by the judge alone.
+    #[test]
+    fn an_auto_merge_group_holds_at_most_one_explicit_memory() {
+        for d_first in [true, false] {
+            let r = rig();
+            r.insert_memories_with_vectors(&fan(3, 0.3));
+            let (d, a1, a2) = if d_first { (0, 1, 2) } else { (1, 0, 2) };
+            r.shape(
+                d,
+                "distill",
+                Some("claude-code"),
+                Some("distill:d"),
+                "WAL so readers never block",
+            );
+            r.shape(
+                a1,
+                "agent",
+                Some("codex"),
+                None,
+                "Use WAL mode for the store",
+            );
+            r.shape(
+                a2,
+                "agent",
+                Some("claude-code"),
+                None,
+                "Readers must not wait on the single writer",
+            );
+            *r.judge.says.p.lock() = 0.99;
+            r.sched
+                .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+            assert_eq!(
+                r.ids_where("status = 'trashed'"),
+                [mem_id(d)],
+                "d first: {d_first}"
+            );
+            assert_eq!(
+                r.ids_where("status = 'active' AND origin = 'agent'"),
+                {
+                    let mut v = vec![mem_id(a1), mem_id(a2)];
+                    v.sort();
+                    v
+                },
+                "d first: {d_first}"
+            );
+        }
     }
 
     #[test]

@@ -66,7 +66,9 @@ use std::time::{Duration, Instant};
 const FAKE_KEY: &str = concat!("ts_", "replay_distill_eval_key_0001");
 /// The test home: Jev judges and distils, the whole $1 day is this run's (spec §11.3 asks for less
 /// than $0.10), and a request may take a minute, so a 40-question request is not cut short.
-const CONFIG: &str = "[judge]\nprovider = \"jev\"\ndaily_budget_usd = 1.0\ntimeout_ms = 60000\n\n[distill]\nprovider = \"jev\"\nbudget_share = 1.0\n";
+/// `[summary]` blocks are distilled as when the sets were recorded (T-24 turned them off by
+/// default), so the recorded answers still match what is sent.
+const CONFIG: &str = "[judge]\nprovider = \"jev\"\ndaily_budget_usd = 1.0\ntimeout_ms = 60000\n\n[distill]\nprovider = \"jev\"\nbudget_share = 1.0\nsummaries = true\n";
 /// A live run stops once its spend passes this, unless [`STOP_ENV`] says otherwise; it is also
 /// §11.3's spend threshold.
 const SPEND_STOP_USD: f64 = 0.10;

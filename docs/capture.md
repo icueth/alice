@@ -384,6 +384,19 @@ policy again, for every project a request covers, and redacts the text with each
   `Context: <your prompt's first sentence>` when it needs one to stand on its own. Importance `distill.importance`
   (default 2), no topics, the session as author, and provenance links to the chunks it came from. It is written through
   the normal `remember` path: redacted, deduplicated and judged.
+- **Tool notices and summaries are not memories.** A turn opened by a board notice (`[alula] …`, `[agentspace] …`), a
+  line Alula relays from another pane or from itself (`[from #1] …`, `[from Alula] …`) or a topic lead's line
+  (`[topic 1 · name] …`) gives no passage and no `Context:` line; the reply to it can still be a passage, without
+  context. The person's own words relayed by Alula Chat (`[alula chat · R-3] …`, `[from Alula Chat] …`) are a prompt as
+  any other. A reply that is a compaction summary (it opens as Claude Code's do, or has three of their section heads as
+  heads: at the start of a line, numbered, `#` or bold, not in a sentence) gives no passage, nor do `[summary]` blocks
+  unless `distill.summaries` is on.
+- **What the project holds already is not stored again.** Before it is stored, a kept passage is compared with the live
+  memories of its project from the last `distill.dedupe_days` (default 14), whoever wrote them: an agent's `remember`,
+  an Alula handoff, another session's distillation. One whose vector is at least `distill.dedupe_similarity` (default
+  0.97) alike one of them is not stored, unless it states a number that memory does not (a new value). The passage
+  stays in the raw capture. The 0.97 line was measured on a real store with `multilingual-e5-small`: 13 of 15 sampled
+  pairs above it were the same knowledge, 5 of 15 between 0.95 and 0.97.
 
 ### `(auto)`, and why it never asks you
 
@@ -461,6 +474,9 @@ max_per_subagent_run = 2    # 0-50: subagent reports kept in one run
 idle_minutes = 15           # 1-1,440
 importance = 2              # 1-3
 budget_share = 0.5          # 0.05-1.0 of judge.daily_budget_usd
+summaries = false           # compaction summaries' sections are distilled too (they retell turns distilled already)
+dedupe_similarity = 0.97    # 0.5-1: a kept passage this alike a recent memory of its project is not stored
+dedupe_days = 14            # 0-365: how far back that check looks; 0 turns it off
 ```
 
 Every key can be read and changed with `alice config get | set`, and set from the environment

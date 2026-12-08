@@ -184,6 +184,9 @@ pub struct DistillCtx {
     pub settings: Arc<SettingsHandle>,
     pub redactors: Arc<Redactors>,
     pub judge: Arc<JudgeHub>,
+    /// The embedding model in force and its embedder: a kept passage is compared with its
+    /// project's recent memories before it is stored (T-24).
+    pub vectors: Arc<crate::service::ActiveSlot>,
 }
 
 /// How a [`DistillCtl`] is made.
@@ -213,6 +216,9 @@ pub struct RunReport {
     /// Kept passages not stored: the session's set is full, and every member they may replace is
     /// protected (a handoff, or one a person or an agent touched) or none of them is weaker.
     pub capped: usize,
+    /// Kept passages not stored: they repeat a recent memory of their project, of any origin
+    /// (`distill.dedupe_similarity`, T-24).
+    pub deduped: usize,
     /// When the run ended (RFC 3339).
     pub at: String,
 }
@@ -228,6 +234,7 @@ impl RunReport {
             duplicates: 0,
             refused: 0,
             capped: 0,
+            deduped: 0,
             at: String::new(),
         }
     }
@@ -704,6 +711,7 @@ impl DistillCtl {
                         Some("session-end" | "pre-compact")
                     )),
             chunks: std::mem::take(&mut loaded.chunks),
+            summaries: s.distill.summaries,
         };
         let prepared = distill::prepare(&input).within(&cfg);
         let mut report = report;
@@ -764,6 +772,33 @@ impl DistillCtl {
                 }
             }
         };
+        // What its project holds already, from any source, is not stored again (T-24).
+        let global = if memories.iter().any(|m| m.to_global) {
+            match self
+                .ctx
+                .readers
+                .with(|c| projects::resolve_slug(c, "global"))
+            {
+                Ok(g) => g.map(|g| g.id),
+                Err(e) => return self.read_failed(src, report, &e),
+            }
+        } else {
+            None
+        };
+        let project_of = |m: &DistilledMemory| -> String {
+            if m.to_global
+                && let Some(g) = &global
+            {
+                return g.clone();
+            }
+            m.chunk_ids
+                .iter()
+                .find_map(|id| loaded.owner.get(id))
+                .map_or(&src.project_id, |&i| &included[i].0.project_id)
+                .clone()
+        };
+        let (memories, deduped) = self.dedupe(&s, memories, project_of);
+        report.deduped = deduped;
         // The session's best set (Task 12c): what is kept takes a free slot, or the place of a
         // weaker held memory, or is not stored.
         let placements = if memories.is_empty() {
@@ -839,6 +874,45 @@ impl DistillCtl {
             rest(DistillState::Done)
         };
         self.leave(src, report, state, next, 0)
+    }
+
+    /// The kept memories that repeat a memory of their project (T-24): one whose vector is at
+    /// least `distill.dedupe_similarity` alike a live memory of the project created in the last
+    /// `distill.dedupe_days`, of any origin (an agent's `remember`, an Alula handoff, another
+    /// session's distillation), and that states no number that memory does not
+    /// ([`distill::number_set`]: a new value is not a repeat), is dropped. A memory with the
+    /// same idempotency key is the writer's to find (it comes back a duplicate). The passage
+    /// stays in the raw capture. When the embedder or the read fails, nothing is dropped.
+    /// Returns the rest, in order, and how many were dropped.
+    fn dedupe(
+        &self,
+        s: &Settings,
+        memories: Vec<DistilledMemory>,
+        project_of: impl Fn(&DistilledMemory) -> String,
+    ) -> (Vec<DistilledMemory>, usize) {
+        let d = &s.distill;
+        if d.dedupe_days == 0 || memories.is_empty() {
+            return (memories, 0);
+        }
+        let active = self.ctx.vectors.read().clone();
+        let texts: Vec<String> = memories
+            .iter()
+            .map(|m| alice_core::embed::memory_embed_text(&m.title, &m.body))
+            .collect();
+        let embedded = active.embedder.embed_passages(&texts);
+        let since = (Utc::now() - chrono::Duration::days(i64::from(d.dedupe_days)))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        dedupe_against(
+            d.dedupe_similarity,
+            memories,
+            embedded,
+            project_of,
+            |project| {
+                self.ctx
+                    .readers
+                    .with(|c| recent_memories(c, project, &active.model, &since))
+            },
+        )
     }
 
     /// What `src`'s own project rules say: the client's `no_distill`, the project's exclusion
@@ -1345,6 +1419,106 @@ pub(crate) fn distilled_since(conn: &Connection, since: &str) -> Result<(u64, u6
     ))
 }
 
+/// The repeat check of [`DistillWorker::dedupe`], given the kept passages' vectors (`embedded`)
+/// and how to read a project's recent memories: a passage at least `similarity` alike one of
+/// them, with no number it does not state and another idempotency key, is dropped. When the
+/// vectors are missing (an embed error, a short answer) or a project's read fails, the passages
+/// concerned are kept: the check never loses a passage. Returns the rest, in order, and how
+/// many were dropped.
+fn dedupe_against(
+    similarity: f64,
+    memories: Vec<DistilledMemory>,
+    embedded: Result<Vec<Vec<f32>>>,
+    project_of: impl Fn(&DistilledMemory) -> String,
+    mut read: impl FnMut(&str) -> Result<Vec<Recent>>,
+) -> (Vec<DistilledMemory>, usize) {
+    let vectors = match embedded {
+        Ok(v) if v.len() == memories.len() => v,
+        Ok(_) => return (memories, 0),
+        Err(e) => {
+            tracing::info!(error = %e, "distillation could not embed its kept passages; they are stored without the repeat check");
+            return (memories, 0);
+        }
+    };
+    let mut recent: HashMap<String, Vec<Recent>> = HashMap::new();
+    let mut kept = Vec::with_capacity(memories.len());
+    let mut dropped = 0;
+    for (m, v) in memories.into_iter().zip(vectors) {
+        let project = project_of(&m);
+        if !recent.contains_key(&project) {
+            match read(&project) {
+                Ok(r) => {
+                    recent.insert(project.clone(), r);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "distillation could not read its project's recent memories; the passage is stored without the repeat check");
+                    kept.push(m);
+                    continue;
+                }
+            }
+        }
+        let mine = distill::number_set(&format!("{}\n{}", m.title, distill::passage_of(&m.body)));
+        let hit = recent[&project]
+            .iter()
+            .filter(|r| {
+                r.idempotency_key.as_deref() != Some(m.idempotency_key.as_str())
+                    && mine.is_subset(&r.numbers)
+            })
+            .map(|r| (r, f64::from(alice_core::embed::cosine(&v, &r.vector))))
+            .filter(|(_, sim)| *sim >= similarity)
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        match hit {
+            Some((r, sim)) => {
+                tracing::info!(
+                    memory = r.id,
+                    similarity = sim,
+                    "a distilled passage repeats a recent memory of its project; it is not stored"
+                );
+                dropped += 1;
+            }
+            None => kept.push(m),
+        }
+    }
+    (kept, dropped)
+}
+
+/// Recent memories at most this many per project are compared with a kept passage (T-24).
+const DEDUPE_RECENT_MAX: i64 = 5_000;
+
+/// A live memory a kept passage is compared with (T-24).
+struct Recent {
+    id: String,
+    idempotency_key: Option<String>,
+    vector: Vec<f32>,
+    /// [`distill::number_set`] of its title and passage.
+    numbers: std::collections::BTreeSet<String>,
+}
+
+/// The live memories of `project` created since `since` that have a vector of `model`, newest
+/// first, at most [`DEDUPE_RECENT_MAX`].
+fn recent_memories(c: &Connection, project: &str, model: &str, since: &str) -> Result<Vec<Recent>> {
+    let mut stmt = c.prepare_cached(
+        "SELECT m.id, m.idempotency_key, m.title, m.body, e.vector FROM memories m
+           JOIN embeddings e ON e.owner_type = 'memory' AND e.owner_seq = m.seq AND e.model = ?3
+          WHERE m.project_id = ?1 AND m.status IN ('active','pending') AND m.created_at >= ?2
+          ORDER BY m.created_at DESC LIMIT ?4",
+    )?;
+    let rows = stmt.query_map(
+        rusqlite::params![project, since, model, DEDUPE_RECENT_MAX],
+        |r| {
+            let title: String = r.get(2)?;
+            let body: String = r.get(3)?;
+            Ok(Recent {
+                id: r.get(0)?,
+                idempotency_key: r.get(1)?,
+                numbers: distill::number_set(&format!("{title}\n{}", distill::passage_of(&body))),
+                vector: alice_core::store::embeddings::decode_f16(&r.get::<_, Vec<u8>>(4)?),
+            })
+        },
+    )?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
 /// Writes one distilled memory (spec §6.5) on the calling thread: the title and body redacted
 /// with the rules of the source's project (a project whose rules cannot be read is screened
 /// closed), then `remember` with `origin = distill`, its chunks as provenance, its idempotency
@@ -1514,6 +1688,66 @@ fn next_utc_midnight() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn passage(text: &str, key: &str) -> DistilledMemory {
+        DistilledMemory {
+            kind: alice_core::model::Kind::Decision,
+            to_global: false,
+            title: text.into(),
+            body: text.into(),
+            chunk_ids: Vec::new(),
+            idempotency_key: key.into(),
+            p: 0.9,
+            subagent: false,
+        }
+    }
+
+    fn known(id: &str, v: Vec<f32>) -> Recent {
+        Recent {
+            id: id.into(),
+            idempotency_key: None,
+            vector: v,
+            numbers: Default::default(),
+        }
+    }
+
+    /// Review nit (T-26): the repeat check drops a passage its project holds, and when the
+    /// embedder or the read fails, or the vectors come back short, every passage is kept.
+    #[test]
+    fn the_repeat_check_keeps_every_passage_when_it_cannot_check() {
+        let ms = || {
+            vec![
+                passage("Use pnpm workspaces", "distill:a"),
+                passage("Pin the runner image", "distill:b"),
+            ]
+        };
+        let same = || Ok(vec![vec![1.0, 0.0], vec![0.0, 1.0]]);
+        let project = |_: &DistilledMemory| "shop".to_string();
+        // The check works: the first repeats a known memory, the second does not.
+        let (kept, dropped) = dedupe_against(0.97, ms(), same(), project, |_| {
+            Ok(vec![known("M1", vec![1.0, 0.0])])
+        });
+        assert_eq!((kept.len(), dropped), (1, 1));
+        assert_eq!(kept[0].idempotency_key, "distill:b");
+        // The embedder fails, or answers short: all kept, nothing read.
+        for embedded in [
+            Err(AliceError::Unavailable("the model is loading".into())),
+            Ok(vec![vec![1.0, 0.0]]),
+        ] {
+            let (kept, dropped) = dedupe_against(0.97, ms(), embedded, project, |_| {
+                panic!("nothing is read without vectors")
+            });
+            assert_eq!((kept.len(), dropped), (2, 0));
+        }
+        // The read fails: all kept; each passage tries it again (the next may find it back).
+        let mut reads = 0;
+        let (kept, dropped) = dedupe_against(0.97, ms(), same(), project, |_| {
+            reads += 1;
+            Err(AliceError::Other("database is locked".into()))
+        });
+        assert_eq!((kept.len(), dropped), (2, 0));
+        assert_eq!(reads, 2);
+    }
 
     /// Spec §6.7: three failures in a row open the breaker for 15 minutes; after an opening,
     /// one more failure reopens it for twice as long, up to 6 h; a success closes it and

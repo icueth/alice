@@ -181,6 +181,10 @@ pub struct RunInput {
     pub chunks: Vec<RunChunk>,
     /// The run ends with the session or a compaction, so `handoff` may be offered.
     pub closes_session: bool,
+    /// A compaction summary's sections are candidates (`distill.summaries`, off by default: a
+    /// summary retells turns that were distilled already, and its sections made hundreds of
+    /// fragment memories, T-24).
+    pub summaries: bool,
 }
 
 /// Where a candidate comes from, in priority order (spec §6.3).
@@ -567,10 +571,10 @@ pub fn prepare(input: &RunInput) -> Prepared {
     let mut drafts = Vec::new();
     for (i, turn) in main_turns.iter().enumerate() {
         let handoff_ok = handoff_from.is_some_and(|from| i >= from);
-        turn_drafts(turn, false, handoff_ok, &mut drafts);
+        turn_drafts(turn, false, handoff_ok, input.summaries, &mut drafts);
     }
     for turn in &sub_turns {
-        turn_drafts(turn, true, false, &mut drafts);
+        turn_drafts(turn, true, false, input.summaries, &mut drafts);
     }
 
     let candidates: Vec<Candidate> = select(drafts, &already_saved)
@@ -1070,9 +1074,11 @@ fn covered(main: &[&RunChunk]) -> usize {
 }
 
 /// The turn's prompt: the first `[user]` block of real text among those it starts with (not a
-/// command line, a task notification, a media placeholder or withheld text). The first block of
-/// a flagged turn is the prompt record's text even when it looks like a command
-/// (`/health returns 503`); a stream that starts in the middle of a turn has no prompt.
+/// command line, a task notification, a tool's notice ([`is_notice`]), a media placeholder or
+/// withheld text). The first block of a flagged turn is the prompt record's text even when it
+/// looks like a command (`/health returns 503`); a stream that starts in the middle of a turn
+/// has no prompt. A turn opened by a notice alone has none: its reply's passages get no
+/// `Context:` line (T-24).
 fn prompt_block(turn: &Turn) -> Option<&Block> {
     if turn.start == Start::Headless {
         return None;
@@ -1089,6 +1095,7 @@ fn prompt_block(turn: &Turn) -> Option<&Block> {
                 && !b.withheld()
                 && (typed || !is_command(t))
                 && !t.starts_with("(task notification)")
+                && !is_notice(t)
                 && !PLACEHOLDERS.contains(&t)
         })
         .map(|(_, b)| b)
@@ -1149,6 +1156,114 @@ fn reports(turn: &Turn) -> Vec<&Block> {
     out
 }
 
+/// Text a tool sent into the session as a user line (T-24): an Alula or AgentSpace board notice
+/// (`[alula] T-4 is yours …`, `[agentspace] #1 answered on T-2: …`), a line Alula relays from
+/// another pane (`[from #1] …`) or from itself (`[from Alula] …`), or a topic lead's line
+/// (`[topic 2 · memory tidy] …`). It is never a passage nor a `Context:` line: the board keeps
+/// it, and as a memory it was boilerplate. The person's own words relayed by Alula Chat
+/// (`[alula chat · R-3] …`, `[from Alula Chat] …`) are not notices.
+pub fn is_notice(text: &str) -> bool {
+    let t = text.trim_start();
+    let digits = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    // `#<digits>]`, after the `#`.
+    let pane = |rest: &str| rest.split_once(']').is_some_and(|(n, _)| digits(n));
+    // `<digits> · <name>]`, after `[topic `.
+    let topic = |rest: &str| {
+        rest.split_once(" · ")
+            .is_some_and(|(n, name)| digits(n) && name.contains(']'))
+    };
+    t.starts_with("[alula]")
+        || t.starts_with("[agentspace]")
+        || t.starts_with("[from Alula]")
+        || t.strip_prefix("[from #").is_some_and(pane)
+        || t.strip_prefix("[topic ").is_some_and(topic)
+}
+
+/// The numbers of a text as written (T-24): runs of digits, joined across `.`, `,`, `:`, `/` and
+/// `-` between digits, anywhere (a shot `s14` gives `14`, a version `1.4.2` one token, a date
+/// one token). Two passages alike in words whose numbers differ say different things (a shot
+/// of 2.3 seconds, another of 2.8): distillation's dedupe and the merge job never fold them.
+pub fn number_set(text: &str) -> BTreeSet<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = BTreeSet::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_numeric() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len()
+            && (chars[i].is_numeric()
+                || (i > start
+                    && matches!(chars[i], '.' | ',' | ':' | '/' | '-')
+                    && chars.get(i + 1).is_some_and(|c| c.is_numeric())))
+        {
+            i += 1;
+        }
+        out.insert(chars[start..i].iter().collect());
+    }
+    out
+}
+
+/// A distilled body without its `Context:` line: the passage as written.
+pub fn passage_of(body: &str) -> &str {
+    body.rfind("\n\nContext: ").map_or(body, |i| &body[..i])
+}
+
+/// The section heads of Claude Code's compaction summary, lower-cased.
+const SUMMARY_HEADS: &[&str] = &[
+    "primary request and intent",
+    "key technical concepts",
+    "files and code sections",
+    "errors and fixes",
+    "problem solving",
+    "all user messages",
+    "pending tasks",
+    "current work",
+    "optional next step",
+];
+
+/// Assistant text that is a compaction summary (T-24): it opens as Claude Code's summaries do
+/// ([`PREAMBLE`]), or has at least three of their section heads as heads. It retells the
+/// session, so its sections are not passages (a `[summary]` block follows `distill.summaries`).
+pub fn is_compaction_summary(text: &str) -> bool {
+    if text.trim_start().starts_with(PREAMBLE) {
+        return true;
+    }
+    let heads: BTreeSet<&str> = text.lines().filter_map(summary_head).collect();
+    heads.len() >= 3
+}
+
+/// The [`SUMMARY_HEADS`] entry a line is the head of: the head opens the line, after list,
+/// heading or emphasis marks and a section number (`2. **Key Technical Concepts:**`, `## Current
+/// Work`). A marked head (a number, `#` or emphasis before it) may have text after its colon;
+/// a bare one only a colon. A sentence that mentions "the current work" or "pending tasks" is
+/// no head (review S3, T-26).
+fn summary_head(line: &str) -> Option<&'static str> {
+    let marks = |c: char| c.is_whitespace() || matches!(c, '#' | '*' | '_' | '-' | '>' | '`');
+    let trimmed = line.trim_start();
+    let mut t = trimmed.trim_start_matches(marks);
+    // A list dash alone is no mark: `- Pending tasks: docs` is a bullet of a sentence.
+    let mut marked = trimmed[..trimmed.len() - t.len()].contains(['#', '*', '_']);
+    let digits = t.len() - t.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if digits > 0 && t[digits..].starts_with(['.', ')']) {
+        t = t[digits + 1..].trim_start_matches(marks);
+        marked = true;
+    }
+    let lower = t.to_lowercase();
+    SUMMARY_HEADS.iter().copied().find(|h| {
+        let Some(rest) = lower.strip_prefix(h) else {
+            return false;
+        };
+        let rest = rest.trim_start_matches(marks);
+        match rest.strip_prefix(':') {
+            Some(after) => marked || after.trim_matches(marks).is_empty(),
+            None => rest.is_empty(),
+        }
+    })
+}
+
 /// The title a memory tool's line saved: `[tool alice remember] Use pnpm, not npm`.
 fn saved_title(block: &Block) -> Option<String> {
     let Tag::Tool(name) = &block.tag else {
@@ -1178,11 +1293,18 @@ struct Draft {
     pos: usize,
 }
 
-/// The drafts of one turn: its prompt as a statement, its summaries, its subagent reports and
-/// its conclusion. A subagent source's turn gives only reports: its prompt is the parent
-/// agent's, not the user's, and its last assistant block is its final report. A subagent report
-/// is never offered `handoff`, whatever `handoff_ok` says of the turn.
-fn turn_drafts(turn: &Turn, from_subagent: bool, handoff_ok: bool, out: &mut Vec<Draft>) {
+/// The drafts of one turn: its prompt as a statement, its summaries (with `summaries`), its
+/// subagent reports and its conclusion. A subagent source's turn gives only reports: its prompt
+/// is the parent agent's, not the user's, and its last assistant block is its final report. A
+/// subagent report is never offered `handoff`, whatever `handoff_ok` says of the turn. A
+/// conclusion or report that is a compaction summary ([`is_compaction_summary`]) gives none.
+fn turn_drafts(
+    turn: &Turn,
+    from_subagent: bool,
+    handoff_ok: bool,
+    summaries: bool,
+    out: &mut Vec<Draft>,
+) {
     let prompt_block = prompt_block(turn);
     let prompt = prompt_block.and_then(|b| prompt_sentence(&b.text()));
     let prompt_chunks = prompt_block.map(Block::chunks).unwrap_or_default();
@@ -1205,18 +1327,27 @@ fn turn_drafts(turn: &Turn, from_subagent: bool, handoff_ok: bool, out: &mut Vec
                 push(CandidateSource::UserStatement, text, None);
             }
         }
-        for block in turn.blocks.iter().filter(|b| b.tag == Tag::Summary) {
+        for block in turn
+            .blocks
+            .iter()
+            .filter(|b| summaries && b.tag == Tag::Summary)
+        {
             for text in summary_passages(&block.lines) {
                 push(CandidateSource::Summary, text, None);
             }
         }
     }
     for block in reports(turn) {
+        if is_compaction_summary(&block.text()) {
+            continue;
+        }
         for text in passages(&block.lines) {
             push(CandidateSource::SubagentReport, text, prompt.clone());
         }
     }
-    if let Some(lines) = conclusion_lines(turn) {
+    if let Some(lines) = conclusion_lines(turn)
+        && !is_compaction_summary(&lines_text(&lines).s)
+    {
         let source = if from_subagent {
             CandidateSource::SubagentReport
         } else {
@@ -1236,7 +1367,7 @@ fn select(drafts: Vec<Draft>, saved: &[String]) -> Vec<Draft> {
     let saved: Vec<Grams> = saved.iter().map(|s| trigrams(s)).collect();
     let mut pool: Vec<(Draft, Grams)> = drafts
         .into_iter()
-        .filter(|d| !d.text.contains(WITHHELD) && !tool_like(&d.text))
+        .filter(|d| !d.text.contains(WITHHELD) && !tool_like(&d.text) && !is_notice(&d.text))
         .map(|d| {
             let grams = trigrams(&d.text);
             (d, grams)
@@ -2433,6 +2564,8 @@ mod tests {
             project_names: Vec::new(),
             chunks,
             closes_session,
+            // The tests of summary passages predate T-24's default; the off switch has its own.
+            summaries: true,
         }
     }
 
@@ -2492,6 +2625,7 @@ mod tests {
             project_names: Vec::new(),
             chunks,
             closes_session: false,
+            summaries: true,
         }
     }
 
@@ -5087,6 +5221,211 @@ mod tests {
             got.iter().all(|t| t.starts_with("## Key decisions")),
             "{got:#?}"
         );
+    }
+
+    // T-24: tool notices and compaction summaries are not memories.
+
+    /// Notices as Alula, AgentSpace and a relayed lead line write them (real shapes).
+    const NOTICES: &[&str] = &[
+        "[alula] T-24 is yours (you are pane #7): Tidy steps 2+3 (Alice code): distill stops notice/summary fragments, dedupes across sources; merge job covers distill. Run task_get T-24 for done-when, deps and branch; task_done T-24 when finished.",
+        "[alula] #1 answered on T-1: Go with your default: leave both Mac tests and Mac behaviour unchanged, and don't gate take_fresh.",
+        "[agentspace] #3 codex needs input on T-3: Should tools.txt also list the non-task tools (list_panes, read_pane, etc.), or only task_* tools?",
+        "[from #1] จาก lead: T-37 มีขอบเขตเพิ่มจาก review T-33 อ่าน note ล่าสุดด้วย task_get T-37 ก่อนทำต่อ",
+        "[from Alula] the board restarted; your task T-24 is still yours.",
+        "[topic 1 · จัดระเบียบ Alice ในเครื่อง] Continue T-24: put your scripts under scratch/ and carry on with the done_when items.",
+    ];
+
+    #[test]
+    fn notices_are_recognised_and_look_alikes_are_not() {
+        for n in NOTICES {
+            assert!(is_notice(n), "{n}");
+            assert!(is_notice(&format!("  {n}")), "{n}");
+        }
+        for not in [
+            "[alula-memory] is the server's folder name, not a notice",
+            "[from #x] is not a pane",
+            "[from #] neither",
+            "Please read the [alula] notice above and summarise it.",
+            "[leader] is a word, not a tag",
+            // No tool writes these: a person's prompt that starts so keeps its context.
+            "[lead] new policy: compile with --no-run first",
+            "[lead #1] Continue T-24",
+            "[topic x · name] not a number",
+            "[topic 3] no name",
+        ] {
+            assert!(!is_notice(not), "{not}");
+        }
+    }
+
+    /// Alula Chat relays the person's own request as `[alula chat · R-<n>] …`: that is the
+    /// user speaking, not a board notice, so it stays a prompt (a `Context:` line and a
+    /// statement), though it starts with `[alula` too.
+    #[test]
+    fn an_alula_chat_request_is_the_persons_prompt_not_a_notice() {
+        let asks = [
+            "[alula chat · R-1] เป้าหมาย: ตรวจสุขภาพเครื่อง Mac นี้แบบอ่านอย่างเดียว",
+            "[alula chat · R-12] keep the staging database, move the backups to the new disk",
+            "(alula chat · R-3] otter please check the docs",
+            "[from Alula Chat] keep the staging database, move the backups to the new disk",
+        ];
+        for ask in asks {
+            assert!(!is_notice(ask), "{ask}");
+        }
+        let reply = "The backups now go to /Volumes/Archive/alice: the daily job writes there and the old folder is kept for a week.";
+        for ask in [asks[1], asks[3]] {
+            let main = render(&[User(ask), Say(reply)]);
+            let p = prepare(&run(main, vec![], true));
+            assert!(
+                !of(&p, S::UserStatement).is_empty(),
+                "{ask}: the request is a statement: {p:#?}"
+            );
+            let conclusions = of(&p, S::Conclusion);
+            assert_eq!(conclusions.len(), 1, "{ask}: {conclusions:#?}");
+            assert_eq!(conclusions[0].prompt.as_deref(), Some(ask));
+            let kept = decide(
+                &p,
+                &all_answer(&p, "decision", 0.9),
+                URI,
+                &DistillConfig::default(),
+            );
+            assert!(
+                kept.iter()
+                    .any(|m| m.body.ends_with(&format!("\n\nContext: {ask}"))),
+                "{ask}: the request stays the context line: {kept:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_notice_is_never_a_context_line_or_a_passage() {
+        let reply = "The fix: the board now drops an unsent start line once its task is no longer in progress with that pane, so a cancelled task never wakes a worker again.";
+        for notice in NOTICES {
+            let main = render(&[User(notice), Say(reply)]);
+            let p = prepare(&run(main, vec![], true));
+            assert!(of(&p, S::UserStatement).is_empty(), "{notice}: {p:#?}");
+            let conclusions = of(&p, S::Conclusion);
+            assert_eq!(conclusions.len(), 1, "{notice}: {conclusions:#?}");
+            assert_eq!(conclusions[0].prompt, None, "{notice}");
+            assert!(!p.state.contains(notice), "{notice}: the state quotes it");
+            let kept = decide(
+                &p,
+                &all_answer(&p, "bugfix", 0.9),
+                URI,
+                &DistillConfig::default(),
+            );
+            assert_eq!(kept.len(), 1);
+            assert!(!kept[0].body.contains("Context:"), "{}", kept[0].body);
+            assert!(!kept[0].body.contains(notice), "{}", kept[0].body);
+        }
+        // The control: the person's own prompt still becomes the context line.
+        let main = render(&[
+            User("Why does a cancelled task still wake its worker on the board?"),
+            Say(reply),
+        ]);
+        let p = prepare(&run(main, vec![], true));
+        let kept = decide(
+            &p,
+            &all_answer(&p, "bugfix", 0.9),
+            URI,
+            &DistillConfig::default(),
+        );
+        assert!(
+            kept.iter()
+                .any(|m| m.body.contains("\n\nContext: Why does")),
+            "{kept:#?}"
+        );
+    }
+
+    #[test]
+    fn a_reply_that_quotes_a_notice_is_not_a_passage() {
+        let reply = "[alula] #4 claude noted on T-1: alice-readguard tests 10/10 + clippy clean; baseline written to docs. Waiting on full crate test, then commit.";
+        let main = render(&[
+            User("What did the board say about the read guard task today?"),
+            Say(reply),
+        ]);
+        let p = prepare(&run(main, vec![], false));
+        assert!(of(&p, S::Conclusion).is_empty(), "{p:#?}");
+    }
+
+    /// A compaction summary in Claude Code's shape, as assistant text.
+    const SUMMARY_REPLY: &str = "Summary:\n1. **Primary Request and Intent:**\n   The user asked to make the merge job cover distilled memories and to stop notice fragments at the source.\n\n2. **Key Technical Concepts:**\n   - e5 embeddings run high, so a cosine of 0.95 is the realistic line for near duplicates.\n   - The judge settles each merge of distilled memories, nobody is asked.\n\n3. **Files and Code Sections:**\n   - crates/alice-daemon/src/maintenance.rs: merge_suggestions, now with a judge.\n\n4. **Pending Tasks:**\n   - Measure the dedupe threshold on a copy of the store.\n\n5. **Current Work:**\n   Writing tests for the notice filter in the distill module.";
+
+    /// Review S3 (T-26): the heads count only as heads. A wrap-up whose sentences mention the
+    /// current work, the pending tasks, problem solving and errors and fixes keeps its passage.
+    #[test]
+    fn a_wrap_up_that_mentions_the_heads_in_sentences_keeps_its_passage() {
+        let wrap_up = "Done for today. The current work on the lease loop is merged; the pending tasks are the docs and a soak test. Most of the problem solving went into the renewal window: errors and fixes are in the ticket, and the grace period now stays apart from the renewal window, so a late renewal never revives an expired lease.";
+        assert!(!is_compaction_summary(wrap_up));
+        let main = render(&[
+            User("Can you wrap up where the lease work stands before I log off?"),
+            Say(wrap_up),
+        ]);
+        let p = prepare(&run(main, vec![], true));
+        assert_eq!(of(&p, S::Conclusion).len(), 1, "{p:#?}");
+        // Heads as heads, in the shapes summaries use, still count.
+        for heads in [
+            "## Current Work\nthe lease loop\n## Pending Tasks\n- docs\n## Problem Solving\nnone",
+            "Errors and fixes:\n- none\nPending tasks:\n- docs\nCurrent work:\nthe loop",
+            "1. Primary Request and Intent: fix the lease\n2) **Current Work:** the loop\n- **Pending Tasks:** docs",
+        ] {
+            assert!(is_compaction_summary(heads), "{heads}");
+        }
+        // A bare head line with text after its colon is a sentence, not a head.
+        assert!(!is_compaction_summary(
+            "Current work: the loop.\nPending tasks: docs.\nProblem solving: done."
+        ));
+    }
+
+    #[test]
+    fn a_compaction_summary_written_as_assistant_text_gives_no_passage() {
+        assert!(is_compaction_summary(SUMMARY_REPLY));
+        assert!(is_compaction_summary(
+            "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion."
+        ));
+        assert!(!is_compaction_summary(
+            "Current work: the lease loop. Pending tasks: none. The renewal window stays apart from the grace period."
+        ));
+        let main = render(&[
+            User("Where does the merge job stand after the compaction?"),
+            Say(SUMMARY_REPLY),
+        ]);
+        let p = prepare(&run(main, vec![], true));
+        assert!(of(&p, S::Conclusion).is_empty(), "{p:#?}");
+        // A subagent's report of that shape is not one either.
+        let sub = render(&[User("Summarise the session so far."), Say(SUMMARY_REPLY)]);
+        let p = prepare(&run(vec![], sub, false));
+        assert!(of(&p, S::SubagentReport).is_empty(), "{p:#?}");
+    }
+
+    #[test]
+    fn a_summary_block_gives_passages_only_when_summaries_are_on() {
+        let summary = "Summary of the earlier work:\n\n## Key decisions\n- We chose SQLite WAL mode for the store, because readers must never block the single writer thread.\n\n## Errors and fixes\n- The lease test was flaky: the renewal raced the real clock, so the test now injects a fake clock and the race is gone.";
+        let main = render(&[Compact(summary)]);
+        let on = prepare(&run(main.clone(), vec![], false));
+        assert_eq!(of(&on, S::Summary).len(), 2, "{on:#?}");
+        let off = prepare(&RunInput {
+            summaries: false,
+            ..run(main, vec![], false)
+        });
+        assert!(off.candidates.is_empty(), "{off:#?}");
+        assert_eq!(
+            RunInput::default().summaries,
+            DistillSettings::default().summaries,
+            "off by default"
+        );
+        assert!(!DistillSettings::default().summaries);
+    }
+
+    #[test]
+    fn number_sets_keep_every_number_as_written() {
+        let got = number_set("shot s14 is 3.1 s; v1.4.2 on 2026-10-16 at 21:30, port 5432, ๓");
+        let want: BTreeSet<String> = ["14", "3.1", "1.4.2", "2026-10-16", "21:30", "5432", "๓"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!(passage_of("the fix\n\nContext: why T-24?"), "the fix");
+        assert_eq!(passage_of("no context"), "no context");
     }
 
     /// Task 12b review, M5: the title moves past a first sentence that still says too little
