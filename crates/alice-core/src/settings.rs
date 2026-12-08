@@ -604,6 +604,13 @@ pub struct JudgeSettings {
     pub timeout_ms: u64,
     /// Cosine similarity at which the weekly job suggests merging memories (0.5 to 1).
     pub cluster_similarity: f64,
+    /// Cosine similarity from which the weekly merge job takes a pair holding a distilled
+    /// memory, whatever its words (0.5 to 1). The judge must call the pair a duplicate at
+    /// `auto_apply_threshold`; then it is merged without asking (T-24: 0.95 measured on e5).
+    pub distill_merge_similarity: f64,
+    /// Most merges of distilled memories one run of the weekly job applies (0 to 1000; 0
+    /// turns them off). The rest wait for the next run.
+    pub distill_merge_per_run: usize,
     /// TypeSafe Jev.
     pub jev: JevSettings,
 }
@@ -617,6 +624,8 @@ impl Default for JudgeSettings {
             daily_budget_usd: 1.0,
             timeout_ms: 10_000,
             cluster_similarity: 0.92,
+            distill_merge_similarity: 0.95,
+            distill_merge_per_run: 100,
             jev: JevSettings::default(),
         }
     }
@@ -660,6 +669,15 @@ pub struct DistillSettings {
     pub importance: u8,
     /// Share of the judge's daily budget distillation may use (0.05 to 1).
     pub budget_share: f64,
+    /// A compaction summary's sections are distilled too (off: a summary retells turns that
+    /// were distilled already).
+    pub summaries: bool,
+    /// A kept passage whose vector is at least this alike a memory of its project from the
+    /// last `dedupe_days` (any origin), and that states no number the memory does not, is not
+    /// stored (0.5 to 1; T-24: 0.97 measured on e5).
+    pub dedupe_similarity: f64,
+    /// How many days back that check looks (0 to 365; 0 turns it off).
+    pub dedupe_days: u32,
 }
 
 impl Default for DistillSettings {
@@ -675,6 +693,9 @@ impl Default for DistillSettings {
             idle_minutes: 15,
             importance: 2,
             budget_share: 0.5,
+            summaries: false,
+            dedupe_similarity: 0.97,
+            dedupe_days: 14,
         }
     }
 }
@@ -1655,6 +1676,16 @@ impl Settings {
             (0.05..=1.0).contains(&d.budget_share),
             "must be 0.05 to 1",
         );
+        range(
+            "distill.dedupe_similarity",
+            (0.5..=1.0).contains(&d.dedupe_similarity),
+            "must be 0.5 to 1",
+        );
+        range(
+            "distill.dedupe_days",
+            d.dedupe_days <= 365,
+            "must be 0 to 365",
+        );
 
         let j = &self.judge;
         unit(&mut e, "judge.auto_apply_threshold", j.auto_apply_threshold);
@@ -1679,6 +1710,15 @@ impl Settings {
         }
         if !(0.5..=1.0).contains(&j.cluster_similarity) {
             e.push(err("judge.cluster_similarity", "must be between 0.5 and 1"));
+        }
+        if !(0.5..=1.0).contains(&j.distill_merge_similarity) {
+            e.push(err(
+                "judge.distill_merge_similarity",
+                "must be between 0.5 and 1",
+            ));
+        }
+        if j.distill_merge_per_run > 1000 {
+            e.push(err("judge.distill_merge_per_run", "must be 0 to 1000"));
         }
         if !(j.jev.rate_per_sec > 0.0 && j.jev.rate_per_sec <= 10.0) {
             e.push(err(

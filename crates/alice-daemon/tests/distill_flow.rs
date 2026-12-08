@@ -4763,3 +4763,65 @@ async fn a_session_bound_to_its_project_distills_nothing_into_global() {
     }
     d.shutdown();
 }
+
+/// T-24: a kept passage that repeats a recent memory of its project, saved by any source (here
+/// an agent's `remember` in another session), is not stored; one that states a number the
+/// memory does not is a new value and is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_passage_its_project_already_holds_is_not_stored_again() {
+    const LOOSE: &str = "[judge]\nprovider = \"jev\"\n\n[distill]\nprovider = \"jev\"\ndedupe_similarity = 0.8\n";
+    // (case, the passage distilled, memories stored)
+    for (case, passage, stored) in [
+        ("same", DECISION.to_string(), 0),
+        ("number", DECISION.replace("twice", "3 times"), 1),
+    ] {
+        let d = Daemon::start(
+            Opts {
+                config: LOOSE,
+                ..Opts::jev()
+            },
+            DistillScript::new(ANSWERS),
+        );
+        d.svc
+            .remember(RememberRequest {
+                content: DECISION.into(),
+                title: Some("Use pnpm workspaces for every package".into()),
+                kind: Some(alice_core::model::Kind::Decision),
+                cwd: Some(d.repo("shop").to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        until("the agent's memory has its vector", || {
+            d.db()
+                .query_row(
+                    "SELECT count(*) FROM memories WHERE embed_state = 'done'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+                == 1
+        })
+        .await;
+        let mut t = Transcript::default();
+        t.prompt("dd-p1", DECISION_PROMPT).reply("dd-a1", &passage);
+        d.send("shop", &format!("dd-{case}"), &t, 0, "session-end").await;
+        until("the session is distilled", || {
+            d.state(&uri(&format!("dd-{case}"))).state == "done"
+        })
+        .await;
+        let report = d
+            .svc
+            .distill_runs()
+            .into_iter()
+            .find(|r| r.uri == uri(&format!("dd-{case}")))
+            .unwrap();
+        assert_eq!(
+            (report.stored, report.deduped),
+            (stored, 1 - stored),
+            "{case}: {report:?}"
+        );
+        assert_eq!(d.distilled().len(), stored, "{case}");
+        d.shutdown();
+    }
+}

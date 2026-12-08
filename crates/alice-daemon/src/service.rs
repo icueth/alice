@@ -1516,6 +1516,7 @@ impl Service {
             stop: stop.clone(),
             free_space: Arc::new(|p: &Path| backup::free_space(p)),
             health: health_scan.clone(),
+            judge: judge.clone(),
         }));
         let maintenance_thread = scheduler.clone().spawn(stop.clone());
         let (embedding_ctl, embedding_rx) = EmbeddingCtl::new(
@@ -1564,6 +1565,7 @@ impl Service {
                 settings: settings.clone(),
                 redactors: redactors.clone(),
                 judge: judge.clone(),
+                vectors: active.clone(),
             },
             tick: opts.distill_tick,
             idle_override: opts.distill_idle_override,
