@@ -608,9 +608,12 @@ pub struct JudgeSettings {
     /// memory, whatever its words (0.5 to 1). The judge must call the pair a duplicate at
     /// `auto_apply_threshold`; then it is merged without asking (T-24: 0.95 measured on e5).
     pub distill_merge_similarity: f64,
-    /// Most merges of distilled memories one run of the weekly job applies (0 to 1000; 0
-    /// turns them off). The rest wait for the next run.
+    /// Most memories the weekly job's merges of distilled memories fold in one cycle (0 to
+    /// 1000; 0 turns them off), across the pauses of a run: the rest wait for next week.
     pub distill_merge_per_run: usize,
+    /// Most judge calls those merges make in one cycle (0 to 10000), across pauses; a pair the
+    /// judge called no duplicate is not asked again while both texts stay the same.
+    pub distill_merge_judge_calls: usize,
     /// TypeSafe Jev.
     pub jev: JevSettings,
 }
@@ -626,6 +629,7 @@ impl Default for JudgeSettings {
             cluster_similarity: 0.92,
             distill_merge_similarity: 0.95,
             distill_merge_per_run: 100,
+            distill_merge_judge_calls: 200,
             jev: JevSettings::default(),
         }
     }
@@ -1719,6 +1723,9 @@ impl Settings {
         }
         if j.distill_merge_per_run > 1000 {
             e.push(err("judge.distill_merge_per_run", "must be 0 to 1000"));
+        }
+        if j.distill_merge_judge_calls > 10_000 {
+            e.push(err("judge.distill_merge_judge_calls", "must be 0 to 10000"));
         }
         if !(j.jev.rate_per_sec > 0.0 && j.jev.rate_per_sec <= 10.0) {
             e.push(err(
@@ -3466,6 +3473,23 @@ mod tests {
             get_key(&s, "judge.cluster_similarity"),
             Some(serde_json::json!(0.92))
         );
+        // T-24: the tidy keys need no config edit.
+        assert_eq!(
+            (
+                s.judge.distill_merge_similarity,
+                s.judge.distill_merge_per_run,
+                s.judge.distill_merge_judge_calls
+            ),
+            (0.95, 100, 200)
+        );
+        assert_eq!(
+            (
+                s.distill.dedupe_similarity,
+                s.distill.dedupe_days,
+                s.distill.summaries
+            ),
+            (0.97, 14, false)
+        );
     }
 
     /// The variables the service commands read are known, not typos: no warning.
@@ -3543,6 +3567,27 @@ mod tests {
                 "privacy.custom_patterns",
             ),
             ("[judge\n", &[], "config.toml"),
+            (
+                "[judge]\ndistill_merge_similarity = 0.3\n",
+                &[],
+                "judge.distill_merge_similarity",
+            ),
+            (
+                "[judge]\ndistill_merge_per_run = 1001\n",
+                &[],
+                "judge.distill_merge_per_run",
+            ),
+            (
+                "[judge]\ndistill_merge_judge_calls = 10001\n",
+                &[],
+                "judge.distill_merge_judge_calls",
+            ),
+            (
+                "[distill]\ndedupe_similarity = 0.2\n",
+                &[],
+                "distill.dedupe_similarity",
+            ),
+            ("[distill]\ndedupe_days = 400\n", &[], "distill.dedupe_days"),
             (
                 "",
                 &[("ALICE_SEARCH_RELEVANCE_FLOOR", "very")],

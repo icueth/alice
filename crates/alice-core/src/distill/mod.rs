@@ -1158,20 +1158,25 @@ fn reports(turn: &Turn) -> Vec<&Block> {
 
 /// Text a tool sent into the session as a user line (T-24): an Alula or AgentSpace board notice
 /// (`[alula] T-4 is yours …`, `[agentspace] #1 answered on T-2: …`), a line Alula relays from
-/// another pane (`[from #1] …`) or a lead's tagged line (`[lead] …`, `[lead #1] …`). It is never
-/// a passage nor a `Context:` line: the board keeps it, and as a memory it was boilerplate.
+/// another pane (`[from #1] …`) or from itself (`[from Alula] …`), or a topic lead's line
+/// (`[topic 2 · memory tidy] …`). It is never a passage nor a `Context:` line: the board keeps
+/// it, and as a memory it was boilerplate. The person's own words relayed by Alula Chat
+/// (`[alula chat · R-3] …`, `[from Alula Chat] …`) are not notices.
 pub fn is_notice(text: &str) -> bool {
     let t = text.trim_start();
+    let digits = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
     // `#<digits>]`, after the `#`.
-    let pane = |rest: &str| {
-        rest.split_once(']')
-            .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    let pane = |rest: &str| rest.split_once(']').is_some_and(|(n, _)| digits(n));
+    // `<digits> · <name>]`, after `[topic `.
+    let topic = |rest: &str| {
+        rest.split_once(" · ")
+            .is_some_and(|(n, name)| digits(n) && name.contains(']'))
     };
     t.starts_with("[alula]")
         || t.starts_with("[agentspace]")
-        || t.starts_with("[lead]")
+        || t.starts_with("[from Alula]")
         || t.strip_prefix("[from #").is_some_and(pane)
-        || t.strip_prefix("[lead #").is_some_and(pane)
+        || t.strip_prefix("[topic ").is_some_and(topic)
 }
 
 /// The numbers of a text as written (T-24): runs of digits, joined across `.`, `,`, `:`, `/` and
@@ -1220,14 +1225,43 @@ const SUMMARY_HEADS: &[&str] = &[
 ];
 
 /// Assistant text that is a compaction summary (T-24): it opens as Claude Code's summaries do
-/// ([`PREAMBLE`]), or names at least three of their section heads. It retells the session, so
-/// its sections are not passages (a `[summary]` block follows `distill.summaries`).
+/// ([`PREAMBLE`]), or has at least three of their section heads as heads. It retells the
+/// session, so its sections are not passages (a `[summary]` block follows `distill.summaries`).
 pub fn is_compaction_summary(text: &str) -> bool {
     if text.trim_start().starts_with(PREAMBLE) {
         return true;
     }
-    let lower = text.to_lowercase();
-    SUMMARY_HEADS.iter().filter(|h| lower.contains(*h)).count() >= 3
+    let heads: BTreeSet<&str> = text.lines().filter_map(summary_head).collect();
+    heads.len() >= 3
+}
+
+/// The [`SUMMARY_HEADS`] entry a line is the head of: the head opens the line, after list,
+/// heading or emphasis marks and a section number (`2. **Key Technical Concepts:**`, `## Current
+/// Work`). A marked head (a number, `#` or emphasis before it) may have text after its colon;
+/// a bare one only a colon. A sentence that mentions "the current work" or "pending tasks" is
+/// no head (review S3, T-26).
+fn summary_head(line: &str) -> Option<&'static str> {
+    let marks = |c: char| c.is_whitespace() || matches!(c, '#' | '*' | '_' | '-' | '>' | '`');
+    let trimmed = line.trim_start();
+    let mut t = trimmed.trim_start_matches(marks);
+    // A list dash alone is no mark: `- Pending tasks: docs` is a bullet of a sentence.
+    let mut marked = trimmed[..trimmed.len() - t.len()].contains(['#', '*', '_']);
+    let digits = t.len() - t.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if digits > 0 && t[digits..].starts_with(['.', ')']) {
+        t = t[digits + 1..].trim_start_matches(marks);
+        marked = true;
+    }
+    let lower = t.to_lowercase();
+    SUMMARY_HEADS.iter().copied().find(|h| {
+        let Some(rest) = lower.strip_prefix(h) else {
+            return false;
+        };
+        let rest = rest.trim_start_matches(marks);
+        match rest.strip_prefix(':') {
+            Some(after) => marked || after.trim_matches(marks).is_empty(),
+            None => rest.is_empty(),
+        }
+    })
 }
 
 /// The title a memory tool's line saved: `[tool alice remember] Use pnpm, not npm`.
@@ -5197,7 +5231,8 @@ mod tests {
         "[alula] #1 answered on T-1: Go with your default: leave both Mac tests and Mac behaviour unchanged, and don't gate take_fresh.",
         "[agentspace] #3 codex needs input on T-3: Should tools.txt also list the non-task tools (list_panes, read_pane, etc.), or only task_* tools?",
         "[from #1] จาก lead: T-37 มีขอบเขตเพิ่มจาก review T-33 อ่าน note ล่าสุดด้วย task_get T-37 ก่อนทำต่อ",
-        "[lead #1] Continue T-24: put your scripts under scratch/ and carry on with the done_when items.",
+        "[from Alula] the board restarted; your task T-24 is still yours.",
+        "[topic 1 · จัดระเบียบ Alice ในเครื่อง] Continue T-24: put your scripts under scratch/ and carry on with the done_when items.",
     ];
 
     #[test]
@@ -5212,10 +5247,14 @@ mod tests {
             "[from #] neither",
             "Please read the [alula] notice above and summarise it.",
             "[leader] is a word, not a tag",
+            // No tool writes these: a person's prompt that starts so keeps its context.
+            "[lead] new policy: compile with --no-run first",
+            "[lead #1] Continue T-24",
+            "[topic x · name] not a number",
+            "[topic 3] no name",
         ] {
             assert!(!is_notice(not), "{not}");
         }
-        assert!(is_notice("[lead] new policy: compile with --no-run first"));
     }
 
     /// Alula Chat relays the person's own request as `[alula chat · R-<n>] …`: that is the
@@ -5227,31 +5266,34 @@ mod tests {
             "[alula chat · R-1] เป้าหมาย: ตรวจสุขภาพเครื่อง Mac นี้แบบอ่านอย่างเดียว",
             "[alula chat · R-12] keep the staging database, move the backups to the new disk",
             "(alula chat · R-3] otter please check the docs",
+            "[from Alula Chat] keep the staging database, move the backups to the new disk",
         ];
         for ask in asks {
             assert!(!is_notice(ask), "{ask}");
         }
         let reply = "The backups now go to /Volumes/Archive/alice: the daily job writes there and the old folder is kept for a week.";
-        let main = render(&[User(asks[1]), Say(reply)]);
-        let p = prepare(&run(main, vec![], true));
-        assert!(
-            !of(&p, S::UserStatement).is_empty(),
-            "the request is a statement: {p:#?}"
-        );
-        let conclusions = of(&p, S::Conclusion);
-        assert_eq!(conclusions.len(), 1, "{conclusions:#?}");
-        assert_eq!(conclusions[0].prompt.as_deref(), Some(asks[1]));
-        let kept = decide(
-            &p,
-            &all_answer(&p, "decision", 0.9),
-            URI,
-            &DistillConfig::default(),
-        );
-        assert!(
-            kept.iter()
-                .any(|m| m.body.ends_with(&format!("\n\nContext: {}", asks[1]))),
-            "the request stays the context line: {kept:#?}"
-        );
+        for ask in [asks[1], asks[3]] {
+            let main = render(&[User(ask), Say(reply)]);
+            let p = prepare(&run(main, vec![], true));
+            assert!(
+                !of(&p, S::UserStatement).is_empty(),
+                "{ask}: the request is a statement: {p:#?}"
+            );
+            let conclusions = of(&p, S::Conclusion);
+            assert_eq!(conclusions.len(), 1, "{ask}: {conclusions:#?}");
+            assert_eq!(conclusions[0].prompt.as_deref(), Some(ask));
+            let kept = decide(
+                &p,
+                &all_answer(&p, "decision", 0.9),
+                URI,
+                &DistillConfig::default(),
+            );
+            assert!(
+                kept.iter()
+                    .any(|m| m.body.ends_with(&format!("\n\nContext: {ask}"))),
+                "{ask}: the request stays the context line: {kept:#?}"
+            );
+        }
     }
 
     #[test]
@@ -5307,6 +5349,32 @@ mod tests {
 
     /// A compaction summary in Claude Code's shape, as assistant text.
     const SUMMARY_REPLY: &str = "Summary:\n1. **Primary Request and Intent:**\n   The user asked to make the merge job cover distilled memories and to stop notice fragments at the source.\n\n2. **Key Technical Concepts:**\n   - e5 embeddings run high, so a cosine of 0.95 is the realistic line for near duplicates.\n   - The judge settles each merge of distilled memories, nobody is asked.\n\n3. **Files and Code Sections:**\n   - crates/alice-daemon/src/maintenance.rs: merge_suggestions, now with a judge.\n\n4. **Pending Tasks:**\n   - Measure the dedupe threshold on a copy of the store.\n\n5. **Current Work:**\n   Writing tests for the notice filter in the distill module.";
+
+    /// Review S3 (T-26): the heads count only as heads. A wrap-up whose sentences mention the
+    /// current work, the pending tasks, problem solving and errors and fixes keeps its passage.
+    #[test]
+    fn a_wrap_up_that_mentions_the_heads_in_sentences_keeps_its_passage() {
+        let wrap_up = "Done for today. The current work on the lease loop is merged; the pending tasks are the docs and a soak test. Most of the problem solving went into the renewal window: errors and fixes are in the ticket, and the grace period now stays apart from the renewal window, so a late renewal never revives an expired lease.";
+        assert!(!is_compaction_summary(wrap_up));
+        let main = render(&[
+            User("Can you wrap up where the lease work stands before I log off?"),
+            Say(wrap_up),
+        ]);
+        let p = prepare(&run(main, vec![], true));
+        assert_eq!(of(&p, S::Conclusion).len(), 1, "{p:#?}");
+        // Heads as heads, in the shapes summaries use, still count.
+        for heads in [
+            "## Current Work\nthe lease loop\n## Pending Tasks\n- docs\n## Problem Solving\nnone",
+            "Errors and fixes:\n- none\nPending tasks:\n- docs\nCurrent work:\nthe loop",
+            "1. Primary Request and Intent: fix the lease\n2) **Current Work:** the loop\n- **Pending Tasks:** docs",
+        ] {
+            assert!(is_compaction_summary(heads), "{heads}");
+        }
+        // A bare head line with text after its colon is a sentence, not a head.
+        assert!(!is_compaction_summary(
+            "Current work: the loop.\nPending tasks: docs.\nProblem solving: done."
+        ));
+    }
 
     #[test]
     fn a_compaction_summary_written_as_assistant_text_gives_no_passage() {

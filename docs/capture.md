@@ -385,10 +385,12 @@ policy again, for every project a request covers, and redacts the text with each
   (default 2), no topics, the session as author, and provenance links to the chunks it came from. It is written through
   the normal `remember` path: redacted, deduplicated and judged.
 - **Tool notices and summaries are not memories.** A turn opened by a board notice (`[alula] …`, `[agentspace] …`), a
-  line Alula relays from another pane (`[from #1] …`) or a lead's tagged line (`[lead] …`) gives no passage and no
-  `Context:` line; the reply to it can still be a passage, without context. A reply that is a compaction summary (it
-  opens as Claude Code's do, or names three of their section heads) gives no passage, nor do `[summary]` blocks unless
-  `distill.summaries` is on.
+  line Alula relays from another pane or from itself (`[from #1] …`, `[from Alula] …`) or a topic lead's line
+  (`[topic 1 · name] …`) gives no passage and no `Context:` line; the reply to it can still be a passage, without
+  context. The person's own words relayed by Alula Chat (`[alula chat · R-3] …`, `[from Alula Chat] …`) are a prompt as
+  any other. A reply that is a compaction summary (it opens as Claude Code's do, or has three of their section heads as
+  heads: at the start of a line, numbered, `#` or bold, not in a sentence) gives no passage, nor do `[summary]` blocks
+  unless `distill.summaries` is on.
 - **What the project holds already is not stored again.** Before it is stored, a kept passage is compared with the live
   memories of its project from the last `distill.dedupe_days` (default 14), whoever wrote them: an agent's `remember`,
   an Alula handoff, another session's distillation. One whose vector is at least `distill.dedupe_similarity` (default

@@ -297,6 +297,40 @@ const MERGE_PAGE: i64 = 200;
 const MERGE_OPEN_MAX: u64 = 50;
 /// The most memories one `merge` item groups.
 const MERGE_GROUP_MAX: usize = 5;
+/// Judge calls one slice of the merge job makes for distilled memories (T-24): a call can take
+/// the judge's whole timeout, and a pause or a stop is seen only between slices.
+const MERGE_JUDGE_PER_STEP: usize = 1;
+/// Pairs the judge called no duplicate that the merge job keeps, the newest.
+const MERGE_NOT_DUP_MAX: usize = 4000;
+/// Meta keys of the merge job's cycle (T-24): where the walk is, how many memories its merges
+/// of distilled memories folded and how many judge calls they made since the walk began (both
+/// reset when it starts again from 0), and the pairs the judge called no duplicate.
+const MERGE_CURSOR: &str = "maint.merge.cursor";
+const MERGE_MERGED: &str = "maint.merge.merged";
+const MERGE_JUDGED: &str = "maint.merge.judged";
+const MERGE_NOT_DUP: &str = "maint.merge.not_dup";
+
+/// The key of a pair the judge called no duplicate: the two content hashes' prefixes, in order,
+/// so either text changing makes it a new pair.
+fn not_dup_key(a: &str, b: &str) -> String {
+    let (a, b) = (&a[..a.len().min(16)], &b[..b.len().min(16)]);
+    if a <= b {
+        format!("{a}:{b}")
+    } else {
+        format!("{b}:{a}")
+    }
+}
+
+/// What one judged group of distilled memories gave (see `Scheduler::merge_distilled`).
+#[derive(Default)]
+struct DistillMerge {
+    /// The merged group's ids, survivor included; empty when nothing merged.
+    ids: Vec<String>,
+    /// The judge was called (whatever it answered, or if it failed).
+    asked: bool,
+    /// [`not_dup_key`]s of the pairs it called no duplicate.
+    not_dup: Vec<String>,
+}
 
 /// Two memories are only suggested as duplicates when their words agree this much.
 const MERGE_TEXT_JACCARD: f64 = 0.6;
@@ -417,10 +451,11 @@ struct MergeRow {
     idempotency_key: Option<String>,
     created_at: String,
     importance: u8,
+    content_hash: String,
 }
 
 const MERGE_COLS: &str = "m.seq, m.id, m.project_id, m.kind, m.title, m.body, m.origin, \
-     m.author_agent, m.idempotency_key, m.created_at, m.importance";
+     m.author_agent, m.idempotency_key, m.created_at, m.importance, COALESCE(m.content_hash, '')";
 
 fn merge_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MergeRow> {
     Ok(MergeRow {
@@ -435,6 +470,7 @@ fn merge_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MergeRow> {
         idempotency_key: r.get(8)?,
         created_at: r.get(9)?,
         importance: r.get(10)?,
+        content_hash: r.get(11)?,
     })
 }
 
@@ -481,8 +517,6 @@ struct Scratch {
     /// Raw and capture retention: the setting that applied, for the run's event
     /// (`RawScope::reason`).
     reason: String,
-    /// Merge suggestions: memories folded by the judge's merges of distilled memories this run.
-    merged: usize,
 }
 
 /// The chunks a raw retention job ages out.
@@ -857,7 +891,7 @@ impl Scheduler {
             Job::IndexCheck => self.index_check(),
             Job::ModelPurge => self.model_purge(sc),
             Job::Backup => self.backup(now),
-            Job::MergeSuggestions => self.merge_suggestions(&s, sc),
+            Job::MergeSuggestions => self.merge_suggestions(&s),
             Job::CaptureRetention => {
                 self.raw_retention(now, sc, s.capture.raw_retention, RawScope::Capture)
             }
@@ -1177,14 +1211,15 @@ impl Scheduler {
     ///   agree (one's numbers are among the other's: a changed value is no duplicate). The judge
     ///   compares the seed with the rest; those it calls a duplicate at
     ///   `judge.auto_apply_threshold` are merged into the curated member ([`survivor_rank`])
-    ///   without asking, one undoable merge each. At most `judge.distill_merge_per_run` merges
-    ///   per run, each its own short write; a stand-in judge, one the cloud policy denies for
-    ///   the project, or one that fails merges nothing.
-    fn merge_suggestions(
-        &self,
-        s: &alice_core::settings::Settings,
-        sc: &mut Scratch,
-    ) -> Result<Step> {
+    ///   without asking, one undoable merge each. Such a group holds at most one memory that is
+    ///   not distilled: two explicit memories are a person's call (the item above), never the
+    ///   judge's alone. A cycle (the walk from the first memory to the last, across the pauses
+    ///   of its runs) folds at most `judge.distill_merge_per_run` memories and makes at most
+    ///   `judge.distill_merge_judge_calls` judge calls, one per slice; a pair the judge called
+    ///   no duplicate is not asked again while both texts stay the same. A stand-in judge, one
+    ///   the cloud policy denies for the project, or one that fails merges nothing; the
+    ///   heuristic judge merges only texts that are the same.
+    fn merge_suggestions(&self, s: &alice_core::settings::Settings) -> Result<Step> {
         let threshold = s.judge.cluster_similarity;
         let dthreshold = s.judge.distill_merge_similarity;
         let (active, idx) = snapshot(&self.ctx.active, &self.ctx.index);
@@ -1204,10 +1239,15 @@ impl Scheduler {
             )));
         }
         let room = (MERGE_OPEN_MAX - open) as usize;
+        let count =
+            |key: &str| -> usize { self.meta(key).and_then(|v| v.parse().ok()).unwrap_or(0) };
         let cursor: i64 = self
-            .meta("maint.merge.cursor")
+            .meta(MERGE_CURSOR)
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
+        // The cycle's totals so far, kept in meta: a paused run's next slice goes on counting.
+        let mut merged = count(MERGE_MERGED);
+        let mut judged = count(MERGE_JUDGED);
         // Diaries are session logs and status notes time-stamped snapshots: they share a format
         // by design, so their vectors sit close without being duplicates. Never clustered.
         let rows: Vec<MergeRow> = self.ctx.readers.with(|c| {
@@ -1221,12 +1261,21 @@ impl Scheduler {
                 .collect::<std::result::Result<_, _>>()?)
         })?;
         if rows.is_empty() {
-            self.set_meta("maint.merge.cursor", "0");
+            self.set_meta(MERGE_CURSOR, "0");
+            self.set_meta(MERGE_MERGED, "0");
+            self.set_meta(MERGE_JUDGED, "0");
             return Ok(Step::Finished(format!(
-                "merge suggestions done; {} distilled memories merged",
-                sc.merged
+                "merge suggestions done; {merged} distilled memories merged ({judged} judge calls)"
             )));
         }
+        let mut not_dup: Vec<String> = self
+            .meta(MERGE_NOT_DUP)
+            .map(|v| v.lines().map(str::to_string).collect())
+            .unwrap_or_default();
+        let mut not_dup_set: std::collections::HashSet<String> = not_dup.iter().cloned().collect();
+        let per_run = s.judge.distill_merge_per_run;
+        let calls = s.judge.distill_merge_judge_calls;
+        let mut judged_here = 0;
         // A memory already in an open merge item is not put in another.
         let mut claimed: std::collections::HashSet<String> = self.ctx.readers.with(|c| {
             let mut stmt = c.prepare(
@@ -1252,7 +1301,12 @@ impl Scheduler {
         let mut made = 0;
         let mut last = cursor;
         for seed in &rows {
-            if made >= room && sc.merged >= s.judge.distill_merge_per_run {
+            // A judge call can take its whole timeout: the slice ends after one, so a pause or a
+            // stop is seen between calls. This seed is next slice's first.
+            if judged_here >= MERGE_JUDGE_PER_STEP {
+                break;
+            }
+            if made >= room && (merged >= per_run || judged >= calls) {
                 break;
             }
             last = seed.seq;
@@ -1314,22 +1368,48 @@ impl Scheduler {
                     }
                 }
             }
-            if sc.merged < s.judge.distill_merge_per_run && !claimed.contains(&seed.id) {
+            if merged < per_run && judged < calls && !claimed.contains(&seed.id) {
                 let pairs: Vec<&(MergeRow, Vec<f32>)> = candidates
                     .iter()
-                    .filter(|(r, _)| distilled_pair(seed, r) && !claimed.contains(&r.id))
+                    .filter(|(r, _)| {
+                        distilled_pair(seed, r)
+                            && !claimed.contains(&r.id)
+                            && !not_dup_set
+                                .contains(&not_dup_key(&seed.content_hash, &r.content_hash))
+                    })
                     .collect();
-                let room = s.judge.distill_merge_per_run - sc.merged;
-                let merged = self.merge_distilled(s, seed, &v, &pairs, dthreshold, room)?;
-                // The group's ids, survivor included: one fewer were folded.
-                sc.merged += merged.len().saturating_sub(1);
-                claimed.extend(merged);
+                let got =
+                    self.merge_distilled(s, seed, &v, &pairs, dthreshold, per_run - merged)?;
+                if got.asked {
+                    judged += 1;
+                    judged_here += 1;
+                    self.set_meta(MERGE_JUDGED, &judged.to_string());
+                }
+                if !got.not_dup.is_empty() {
+                    for k in got.not_dup {
+                        if not_dup_set.insert(k.clone()) {
+                            not_dup.push(k);
+                        }
+                    }
+                    let over = not_dup.len().saturating_sub(MERGE_NOT_DUP_MAX);
+                    for k in not_dup.drain(..over) {
+                        not_dup_set.remove(&k);
+                    }
+                    self.set_meta(MERGE_NOT_DUP, &not_dup.join("\n"));
+                }
+                if !got.ids.is_empty() {
+                    // The group's ids, survivor included: one fewer were folded.
+                    merged += got.ids.len() - 1;
+                    self.set_meta(MERGE_MERGED, &merged.to_string());
+                    claimed.extend(got.ids);
+                }
             }
         }
-        self.set_meta("maint.merge.cursor", &last.to_string());
+        self.set_meta(MERGE_CURSOR, &last.to_string());
         tracing::debug!(
             suggested = made,
-            merged = sc.merged,
+            merged,
+            judged,
             up_to_seq = last,
             "merge suggestions"
         );
@@ -1410,8 +1490,8 @@ impl Scheduler {
 
     /// Merges the near duplicates of a group holding a distilled memory, as the judge decides
     /// (see [`Self::merge_suggestions`]). `pairs` are the seed's candidates that make a pair with
-    /// a distilled memory; at most `room` memories are folded. Returns the ids of the group's
-    /// members (survivor included) when it merged, else nothing.
+    /// a distilled memory; at most `room` memories are folded, and the group holds at most one
+    /// memory that is not distilled.
     fn merge_distilled(
         &self,
         s: &alice_core::settings::Settings,
@@ -1420,7 +1500,8 @@ impl Scheduler {
         pairs: &[&(MergeRow, Vec<f32>)],
         threshold: f64,
         room: usize,
-    ) -> Result<Vec<String>> {
+    ) -> Result<DistillMerge> {
+        let mut out = DistillMerge::default();
         // Complete linkage by vector, and numbers that agree with every member.
         let numbers = |r: &MergeRow| {
             alice_core::distill::number_set(&format!(
@@ -1431,23 +1512,29 @@ impl Scheduler {
         };
         let mut members: Vec<(&MergeRow, &[f32], std::collections::BTreeSet<String>, f64)> =
             vec![(seed, v, numbers(seed), 1.0)];
+        let mut explicit = usize::from(seed.origin != "distill");
         for (row, cv) in pairs.iter().map(|p| (&p.0, &p.1)) {
             if members.len() > room.min(MERGE_GROUP_MAX - 1) {
                 break;
+            }
+            // Two explicit memories alike are a person's call: one per group.
+            if row.origin != "distill" && explicit > 0 {
+                continue;
             }
             let n = numbers(row);
             if members.iter().all(|(_, mv, mn, _)| {
                 cosine(mv, cv) >= threshold && (n.is_subset(mn) || mn.is_subset(&n))
             }) {
+                explicit += usize::from(row.origin != "distill");
                 members.push((row, cv.as_slice(), n, cosine(v, cv)));
             }
         }
         if members.len() < 2 {
-            return Ok(Vec::new());
+            return Ok(out);
         }
         let source = &self.ctx.judge;
         if source.stand_in() {
-            return Ok(Vec::new());
+            return Ok(out);
         }
         let judge = source.current();
         let provider = judge.provider().to_string();
@@ -1457,7 +1544,7 @@ impl Scheduler {
             .with(|c| alice_core::store::projects::get_by_id(c, &seed.project_id))?
             .slug;
         if provider != "heuristic" && !source.cloud_allowed(&slug) {
-            return Ok(Vec::new());
+            return Ok(out);
         }
         let as_judged = |r: &MergeRow, sim: Option<f32>| alice_core::judge::JudgeMemory {
             id: r.id.clone(),
@@ -1477,11 +1564,12 @@ impl Scheduler {
             .iter()
             .map(|(r, _, _, sim)| as_judged(r, Some(*sim as f32)))
             .collect();
+        out.asked = true;
         let relations = match judge.compare(&as_judged(seed, None), &others) {
             Ok(r) => r,
             Err(e) => {
                 tracing::info!(error = %e, "merge suggestions: the judge could not compare a group of distilled memories; it is asked again next run");
-                return Ok(Vec::new());
+                return Ok(out);
             }
         };
         let auto = s.judge.auto_apply_threshold;
@@ -1490,16 +1578,19 @@ impl Scheduler {
         for r in &relations {
             let p = r.probs.p("duplicate");
             let best = r.probs.best().is_some_and(|(k, _)| k == "duplicate");
-            if best
-                && p >= auto
-                && (!heuristic || r.agreement == Some(true))
-                && let Some((row, ..)) = members.iter().find(|(m, ..)| m.id == r.existing_id)
-            {
+            let Some((row, ..)) = members.iter().find(|(m, ..)| m.id == r.existing_id) else {
+                continue;
+            };
+            if best && p >= auto && (!heuristic || r.agreement == Some(true)) {
                 group.push(row);
+            } else if !best && !seed.content_hash.is_empty() && !row.content_hash.is_empty() {
+                // No duplicate in the judge's eyes: not asked again while both texts stay.
+                out.not_dup
+                    .push(not_dup_key(&seed.content_hash, &row.content_hash));
             }
         }
         if group.len() < 2 {
-            return Ok(Vec::new());
+            return Ok(out);
         }
         let mut ids: Vec<String> = group.iter().map(|r| r.id.clone()).collect();
         ids.sort();
@@ -1508,7 +1599,7 @@ impl Scheduler {
             .readers
             .with(|c| reviews::was_rejected(c, &format!("merge:{}", ids.join(":"))))?
         {
-            return Ok(Vec::new());
+            return Ok(out);
         }
         let survivor = group
             .iter()
@@ -1527,12 +1618,13 @@ impl Scheduler {
                     merged = others.len(),
                     "merged near-duplicate distilled memories"
                 );
-                Ok(ids)
+                out.ids = ids;
+                Ok(out)
             }
             // Gone or trashed since it was read: nothing merged, the run goes on.
             Err(e @ (AliceError::NotFound(_) | AliceError::Invalid(_))) => {
                 tracing::info!(error = %e, "merge suggestions: a group of distilled memories changed before its merge");
-                Ok(Vec::new())
+                Ok(out)
             }
             Err(e) => Err(e),
         }
@@ -1697,6 +1789,11 @@ mod tests {
         p: parking_lot::Mutex<f64>,
         /// Memories it was asked about.
         asked: AtomicUsize,
+        /// Compare calls.
+        calls: AtomicUsize,
+        /// When set, every compare call is also a request arriving (a busy daemon), so a run
+        /// that is not forced pauses after the slice that made it.
+        busy: Option<Arc<Activity>>,
     }
 
     impl alice_core::judge::Judge for Says {
@@ -1723,6 +1820,11 @@ mod tests {
             existing: &[alice_core::judge::JudgeMemory],
         ) -> alice_core::judge::JudgeResult<Vec<alice_core::judge::Relation>> {
             self.asked.fetch_add(existing.len(), Ordering::SeqCst);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(a) = &self.busy {
+                std::thread::sleep(Duration::from_millis(3));
+                drop(a.enter());
+            }
             let p = *self.p.lock();
             Ok(existing
                 .iter()
@@ -1782,9 +1884,18 @@ mod tests {
         rig_custom(config, |_| {})
     }
 
+    /// [`rig_with`] whose judge's every call is a request arriving (see [`Says::busy`]).
+    fn busy_rig_with(config: &str) -> Rig {
+        rig_built(config, true, |_| {})
+    }
+
     /// [`rig_with`], letting the test change the scheduler's context (the model, the free-space
     /// probe) before it is built.
     fn rig_custom(config: &str, tweak: impl FnOnce(&mut MaintenanceCtx)) -> Rig {
+        rig_built(config, false, tweak)
+    }
+
+    fn rig_built(config: &str, busy: bool, tweak: impl FnOnce(&mut MaintenanceCtx)) -> Rig {
         let dir = tempfile::tempdir().unwrap();
         let home = AliceHome::new(dir.path().to_path_buf());
         home.ensure_dirs().unwrap();
@@ -1807,6 +1918,8 @@ mod tests {
             says: Arc::new(Says {
                 p: parking_lot::Mutex::new(0.0),
                 asked: AtomicUsize::new(0),
+                calls: AtomicUsize::new(0),
+                busy: busy.then(|| activity.clone()),
             }),
             stand_in: AtomicBool::new(false),
             denied: AtomicBool::new(false),
@@ -3281,7 +3394,6 @@ mod tests {
         r.insert_memories_with_vectors(&[
             ("g", a(0.0)),
             ("g", a(0.3)),
-            ("g", a(0.6)),
             ("g", b(0.0)),
             ("g", b(0.3)),
         ]);
@@ -3290,29 +3402,22 @@ mod tests {
         r.shape(
             1,
             "agent",
-            None,
-            Some("handoff:alula:T-1"),
-            "T-1 handoff: the same thing",
-        );
-        r.shape(
-            2,
-            "agent",
             Some("codex"),
             None,
             "the same thing, said by the agent",
         );
         r.shape(
-            3,
+            2,
             "distill",
             Some("claude-code"),
             Some("distill:c"),
             "short twin",
         );
-        r.shape(4, "distill", Some("claude-code"), Some("distill:d"), long);
+        r.shape(3, "distill", Some("claude-code"), Some("distill:d"), long);
         *r.judge.says.p.lock() = 0.95;
         r.sched
             .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
-        assert_eq!(r.ids_where("status = 'active'"), [mem_id(2), mem_id(4)]);
+        assert_eq!(r.ids_where("status = 'active'"), [mem_id(1), mem_id(3)]);
         // The Alula handoff beats a distilled passage when no agent's memory is in the group.
         let r = rig();
         r.insert_memories_with_vectors(&fan(2, 0.5));
@@ -3356,6 +3461,194 @@ mod tests {
             r.count("SELECT count(*) FROM memories WHERE status = 'trashed'"),
             2
         );
+    }
+
+    /// Two distilled pairs far apart (`[1,0,0]` and `[0,1,0]`), each pair 0.9999 alike.
+    fn two_distilled_pairs(r: &Rig) {
+        r.insert_memories_with_vectors(&[
+            ("g", [1.0, 0.0, 0.0]),
+            ("g", [0.9999, 0.0141, 0.0]),
+            ("g", [0.0, 1.0, 0.0]),
+            ("g", [0.0, 0.9999, 0.0141]),
+        ]);
+        for (n, text) in ["one", "one again", "two", "two again"].iter().enumerate() {
+            r.shape(
+                n,
+                "distill",
+                Some("claude-code"),
+                Some(&format!("distill:{n}")),
+                text,
+            );
+        }
+    }
+
+    /// Review B1 (T-26): the bound is the cycle's, not a slice's. A busy daemon pauses the job
+    /// after every judge call; the next run goes on counting from meta, and a new cycle starts
+    /// again from 0.
+    #[test]
+    fn the_merge_bound_holds_across_paused_runs() {
+        let r = busy_rig_with("[judge]\ndistill_merge_per_run = 1\n");
+        two_distilled_pairs(&r);
+        *r.judge.says.p.lock() = 0.95;
+        let mut paused = 0;
+        let detail = loop {
+            let calls = r.judge.says.calls.load(Ordering::SeqCst);
+            let rep = r
+                .sched
+                .run_job(Job::MergeSuggestions, chrono::Utc::now(), false);
+            let made = r.judge.says.calls.load(Ordering::SeqCst) - calls;
+            assert!(
+                made <= MERGE_JUDGE_PER_STEP,
+                "{made} judge calls in one slice"
+            );
+            match rep.outcome {
+                JobOutcome::Paused => paused += 1,
+                JobOutcome::Done => break rep.detail,
+                other => panic!("{other:?}: {}", rep.detail),
+            }
+            assert!(paused < 50, "the cycle never ends");
+        };
+        assert!(paused >= 1, "the busy judge paused the run");
+        assert_eq!(
+            r.count("SELECT count(*) FROM memories WHERE status = 'trashed'"),
+            1,
+            "one merge in the whole cycle, pauses or not"
+        );
+        assert!(detail.contains("1 distilled memories merged"), "{detail}");
+        assert_eq!(r.judge.says.calls.load(Ordering::SeqCst), 1, "{detail}");
+        for key in [MERGE_CURSOR, MERGE_MERGED, MERGE_JUDGED] {
+            assert_eq!(r.sched.meta(key).as_deref(), Some("0"), "{key}");
+        }
+        // The next cycle has its own bound: the other pair is merged.
+        r.sched
+            .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+        assert_eq!(
+            r.count("SELECT count(*) FROM memories WHERE status = 'trashed'"),
+            2
+        );
+    }
+
+    /// Review S2 (T-26): judge calls are bounded per cycle too.
+    #[test]
+    fn judge_calls_of_the_merge_job_are_bounded_per_cycle() {
+        let r = rig_with("[judge]\ndistill_merge_judge_calls = 1\n");
+        two_distilled_pairs(&r);
+        *r.judge.says.p.lock() = 0.6;
+        let rep = r
+            .sched
+            .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+        assert_eq!(rep.outcome, JobOutcome::Done, "{}", rep.detail);
+        assert_eq!(r.judge.says.calls.load(Ordering::SeqCst), 1);
+        let r = rig_with("[judge]\ndistill_merge_judge_calls = 0\n");
+        two_distilled_pairs(&r);
+        *r.judge.says.p.lock() = 0.99;
+        r.sched
+            .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+        assert_eq!(r.judge.says.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            r.count("SELECT count(*) FROM memories WHERE status = 'trashed'"),
+            0
+        );
+    }
+
+    /// Review S2 (T-26): a pair the judge called no duplicate is not paid for again, until one
+    /// of its texts changes.
+    #[test]
+    fn a_pair_the_judge_called_no_duplicate_is_not_asked_again() {
+        let r = rig();
+        r.insert_memories_with_vectors(&fan(2, 0.5));
+        r.shape(
+            0,
+            "distill",
+            Some("claude-code"),
+            Some("distill:a"),
+            "unrelated one",
+        );
+        r.shape(
+            1,
+            "distill",
+            Some("claude-code"),
+            Some("distill:b"),
+            "unrelated two",
+        );
+        *r.judge.says.p.lock() = 0.99;
+        r.sched
+            .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+        assert_eq!(r.judge.says.calls.load(Ordering::SeqCst), 1);
+        r.sched
+            .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+        assert_eq!(
+            r.judge.says.calls.load(Ordering::SeqCst),
+            1,
+            "the answer is remembered across cycles"
+        );
+        assert!(r.sched.meta(MERGE_NOT_DUP).is_some_and(|v| !v.is_empty()));
+        r.sql()
+            .execute(
+                "UPDATE memories SET content_hash = 'edited1' WHERE id = ?1",
+                [mem_id(1)],
+            )
+            .unwrap();
+        r.sched
+            .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+        assert_eq!(
+            r.judge.says.calls.load(Ordering::SeqCst),
+            2,
+            "a changed text is a new pair"
+        );
+        assert_eq!(
+            r.count("SELECT count(*) FROM memories WHERE status = 'active'"),
+            2
+        );
+    }
+
+    /// Review S1 (T-26): a distilled memory D alike two explicit memories A1 and A2 is merged
+    /// into one of them; A1 and A2 are never merged into each other by the judge alone.
+    #[test]
+    fn an_auto_merge_group_holds_at_most_one_explicit_memory() {
+        for d_first in [true, false] {
+            let r = rig();
+            r.insert_memories_with_vectors(&fan(3, 0.3));
+            let (d, a1, a2) = if d_first { (0, 1, 2) } else { (1, 0, 2) };
+            r.shape(
+                d,
+                "distill",
+                Some("claude-code"),
+                Some("distill:d"),
+                "WAL so readers never block",
+            );
+            r.shape(
+                a1,
+                "agent",
+                Some("codex"),
+                None,
+                "Use WAL mode for the store",
+            );
+            r.shape(
+                a2,
+                "agent",
+                Some("claude-code"),
+                None,
+                "Readers must not wait on the single writer",
+            );
+            *r.judge.says.p.lock() = 0.99;
+            r.sched
+                .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+            assert_eq!(
+                r.ids_where("status = 'trashed'"),
+                [mem_id(d)],
+                "d first: {d_first}"
+            );
+            assert_eq!(
+                r.ids_where("status = 'active' AND origin = 'agent'"),
+                {
+                    let mut v = vec![mem_id(a1), mem_id(a2)];
+                    v.sort();
+                    v
+                },
+                "d first: {d_first}"
+            );
+        }
     }
 
     #[test]
