@@ -5218,6 +5218,42 @@ mod tests {
         assert!(is_notice("[lead] new policy: compile with --no-run first"));
     }
 
+    /// Alula Chat relays the person's own request as `[alula chat · R-<n>] …`: that is the
+    /// user speaking, not a board notice, so it stays a prompt (a `Context:` line and a
+    /// statement), though it starts with `[alula` too.
+    #[test]
+    fn an_alula_chat_request_is_the_persons_prompt_not_a_notice() {
+        let asks = [
+            "[alula chat · R-1] เป้าหมาย: ตรวจสุขภาพเครื่อง Mac นี้แบบอ่านอย่างเดียว",
+            "[alula chat · R-12] keep the staging database, move the backups to the new disk",
+            "(alula chat · R-3] otter please check the docs",
+        ];
+        for ask in asks {
+            assert!(!is_notice(ask), "{ask}");
+        }
+        let reply = "The backups now go to /Volumes/Archive/alice: the daily job writes there and the old folder is kept for a week.";
+        let main = render(&[User(asks[1]), Say(reply)]);
+        let p = prepare(&run(main, vec![], true));
+        assert!(
+            !of(&p, S::UserStatement).is_empty(),
+            "the request is a statement: {p:#?}"
+        );
+        let conclusions = of(&p, S::Conclusion);
+        assert_eq!(conclusions.len(), 1, "{conclusions:#?}");
+        assert_eq!(conclusions[0].prompt.as_deref(), Some(asks[1]));
+        let kept = decide(
+            &p,
+            &all_answer(&p, "decision", 0.9),
+            URI,
+            &DistillConfig::default(),
+        );
+        assert!(
+            kept.iter()
+                .any(|m| m.body.ends_with(&format!("\n\nContext: {}", asks[1]))),
+            "the request stays the context line: {kept:#?}"
+        );
+    }
+
     #[test]
     fn a_notice_is_never_a_context_line_or_a_passage() {
         let reply = "The fix: the board now drops an unsent start line once its task is no longer in progress with that pane, so a cancelled task never wakes a worker again.";
@@ -5229,7 +5265,12 @@ mod tests {
             assert_eq!(conclusions.len(), 1, "{notice}: {conclusions:#?}");
             assert_eq!(conclusions[0].prompt, None, "{notice}");
             assert!(!p.state.contains(notice), "{notice}: the state quotes it");
-            let kept = decide(&p, &all_answer(&p, "bugfix", 0.9), URI, &DistillConfig::default());
+            let kept = decide(
+                &p,
+                &all_answer(&p, "bugfix", 0.9),
+                URI,
+                &DistillConfig::default(),
+            );
             assert_eq!(kept.len(), 1);
             assert!(!kept[0].body.contains("Context:"), "{}", kept[0].body);
             assert!(!kept[0].body.contains(notice), "{}", kept[0].body);
@@ -5240,14 +5281,26 @@ mod tests {
             Say(reply),
         ]);
         let p = prepare(&run(main, vec![], true));
-        let kept = decide(&p, &all_answer(&p, "bugfix", 0.9), URI, &DistillConfig::default());
-        assert!(kept.iter().any(|m| m.body.contains("\n\nContext: Why does")), "{kept:#?}");
+        let kept = decide(
+            &p,
+            &all_answer(&p, "bugfix", 0.9),
+            URI,
+            &DistillConfig::default(),
+        );
+        assert!(
+            kept.iter()
+                .any(|m| m.body.contains("\n\nContext: Why does")),
+            "{kept:#?}"
+        );
     }
 
     #[test]
     fn a_reply_that_quotes_a_notice_is_not_a_passage() {
         let reply = "[alula] #4 claude noted on T-1: alice-readguard tests 10/10 + clippy clean; baseline written to docs. Waiting on full crate test, then commit.";
-        let main = render(&[User("What did the board say about the read guard task today?"), Say(reply)]);
+        let main = render(&[
+            User("What did the board say about the read guard task today?"),
+            Say(reply),
+        ]);
         let p = prepare(&run(main, vec![], false));
         assert!(of(&p, S::Conclusion).is_empty(), "{p:#?}");
     }
@@ -5264,7 +5317,10 @@ mod tests {
         assert!(!is_compaction_summary(
             "Current work: the lease loop. Pending tasks: none. The renewal window stays apart from the grace period."
         ));
-        let main = render(&[User("Where does the merge job stand after the compaction?"), Say(SUMMARY_REPLY)]);
+        let main = render(&[
+            User("Where does the merge job stand after the compaction?"),
+            Say(SUMMARY_REPLY),
+        ]);
         let p = prepare(&run(main, vec![], true));
         assert!(of(&p, S::Conclusion).is_empty(), "{p:#?}");
         // A subagent's report of that shape is not one either.

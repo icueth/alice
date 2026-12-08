@@ -272,6 +272,8 @@ Settings live in `~/.alice/config.toml`. Layers, later ones winning: built-in de
 [judge]
 provider = "jev"                    # heuristic (default) | jev
 auto_apply_threshold = 0.85         # act alone at or above this probability
+distill_merge_similarity = 0.95     # weekly: a distilled memory this alike another goes to the judge as a duplicate
+distill_merge_per_run = 100         # 0-1000 such merges per run; 0 turns them off
 review_threshold = 0.5              # ask a person at or above this, below the line above
 daily_budget_usd = 1.0              # a hard stop per UTC day
 timeout_ms = 10000
@@ -368,7 +370,7 @@ The daemon also makes a daily backup when it is idle, and keeps the newest of ea
 
 On a large database the daemon stays stopped for the length of two copies and a check (minutes at 2.8 GB). Agents' writes are spooled at once meanwhile, and applied afterwards.
 
-Maintenance runs on its own when the daemon has been idle for a minute and gives way as soon as a request arrives: daily backup, integrity check, vector index check, retention, trash purge and history pruning; weekly full-text index merging and merge suggestions (never diaries or status notes; one kind per group; every pair in a group is alike in vectors and in words, token overlap 0.6, and the same numbers as written, so a changed port, version, amount or date is never offered as a duplicate; no memory in two open items, at most 5 per group; the shown probability is the group's lowest pairwise similarity); hourly retry of judgements that failed. `alice maintenance status` shows when each job last ran, and `alice maintenance run <job>` runs one now.
+Maintenance runs on its own when the daemon has been idle for a minute and gives way as soon as a request arrives: daily backup, integrity check, vector index check, retention, trash purge and history pruning; weekly full-text index merging and merge suggestions (never diaries or status notes; one kind per group; every pair in a group is alike in vectors and in words, token overlap 0.6, and the same numbers as written, so a changed port, version, amount or date is never offered as a duplicate; no memory in two open items, at most 5 per group; the shown probability is the group's lowest pairwise similarity; a group holding a distilled memory is never put to you: its members at least `judge.distill_merge_similarity` alike (default 0.95, whatever their words or language) whose numbers agree go to the judge, and those it calls a duplicate at `judge.auto_apply_threshold` are merged into the curated one (yours or an agent's, then an Alula handoff, then a distilled passage; then the fuller, then the newer), one undoable merge each, at most `judge.distill_merge_per_run` (default 100) per run, and a stand-in judge or a cloud-denied project merges nothing); hourly retry of judgements that failed. `alice maintenance status` shows when each job last ran, and `alice maintenance run <job>` runs one now.
 
 ## Health, token and service
 

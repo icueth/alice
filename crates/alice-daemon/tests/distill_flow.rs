@@ -2235,7 +2235,8 @@ async fn a_run_reads_only_complete_turns() {
     d.shutdown();
 }
 
-/// One decision turn whose reply carries `marker` (so sessions differ in text).
+/// One decision turn whose reply carries `marker` (so sessions differ in text; a marker with no
+/// number of its own leaves the decision a duplicate of an earlier session's, T-24).
 fn decision_marked(s: &str, marker: &str) -> Transcript {
     let mut t = Transcript::default();
     t.prompt(&format!("{s}-p1"), DECISION_PROMPT).reply(
@@ -2250,8 +2251,15 @@ fn decision_marked(s: &str, marker: &str) -> Transcript {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_backlog_is_drained_newest_first_within_a_week() {
     let mut d = Daemon::start(Opts::jev(), DistillScript::new(ANSWERS));
-    for s in ["old1", "mid1", "new1"] {
-        d.send("shop", s, &decision_marked(s, s), 0, "stop").await;
+    // Each marker holds its own number: the same decision with another number is new knowledge
+    // to the cross-source dedupe (T-24), so all three are stored.
+    for (s, marker) in [
+        ("old1", "batch 101"),
+        ("mid1", "batch 202"),
+        ("new1", "batch 303"),
+    ] {
+        d.send("shop", s, &decision_marked(s, marker), 0, "stop")
+            .await;
     }
     d.restart_with(&format!(
         "UPDATE capture_state SET last_capture_at = '{}' WHERE session_id = 'old1';
@@ -4769,7 +4777,8 @@ async fn a_session_bound_to_its_project_distills_nothing_into_global() {
 /// memory does not is a new value and is stored.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_passage_its_project_already_holds_is_not_stored_again() {
-    const LOOSE: &str = "[judge]\nprovider = \"jev\"\n\n[distill]\nprovider = \"jev\"\ndedupe_similarity = 0.8\n";
+    const LOOSE: &str =
+        "[judge]\nprovider = \"jev\"\n\n[distill]\nprovider = \"jev\"\ndedupe_similarity = 0.8\n";
     // (case, the passage distilled, memories stored)
     for (case, passage, stored) in [
         ("same", DECISION.to_string(), 0),
@@ -4805,7 +4814,8 @@ async fn a_passage_its_project_already_holds_is_not_stored_again() {
         .await;
         let mut t = Transcript::default();
         t.prompt("dd-p1", DECISION_PROMPT).reply("dd-a1", &passage);
-        d.send("shop", &format!("dd-{case}"), &t, 0, "session-end").await;
+        d.send("shop", &format!("dd-{case}"), &t, 0, "session-end")
+            .await;
         until("the session is distilled", || {
             d.state(&uri(&format!("dd-{case}"))).state == "done"
         })
