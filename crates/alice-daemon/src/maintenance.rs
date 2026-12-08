@@ -444,8 +444,7 @@ fn merge_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MergeRow> {
 /// (without distillation's `Context:` line); then the newer.
 fn survivor_rank(r: &MergeRow) -> (u8, std::cmp::Reverse<usize>, std::cmp::Reverse<String>) {
     let alula = r.author_agent.is_none()
-        || r
-            .idempotency_key
+        || r.idempotency_key
             .as_deref()
             .is_some_and(|k| k.starts_with("handoff:alula") || k.starts_with("lesson:alula"));
     let tier = match r.origin.as_str() {
@@ -1388,23 +1387,24 @@ impl Scheduler {
         // The survivor: the oldest (smallest id, ULIDs sort by time).
         let survivor = group[0].clone();
         let others: Vec<String> = group[1..].to_vec();
-        let made = match self
-            .ctx
-            .writer
-            .submit_blocking(WriteOp::CreateReview(reviews::NewReview {
-                kind: reviews::ReviewType::Merge,
-                payload: serde_json::json!({
-                    "survivor": survivor,
-                    "others": others,
-                    "p": lowest,
-                    "provider": "cluster",
-                }),
-                confidence: Some(lowest),
-                dedupe_key: Some(key),
-            }))? {
-            WriteOutcome::Count(n) => n,
-            _ => 0,
-        };
+        let made =
+            match self
+                .ctx
+                .writer
+                .submit_blocking(WriteOp::CreateReview(reviews::NewReview {
+                    kind: reviews::ReviewType::Merge,
+                    payload: serde_json::json!({
+                        "survivor": survivor,
+                        "others": others,
+                        "p": lowest,
+                        "provider": "cluster",
+                    }),
+                    confidence: Some(lowest),
+                    dedupe_key: Some(key),
+                }))? {
+                WriteOutcome::Count(n) => n,
+                _ => 0,
+            };
         Ok(Some((made, group)))
     }
 
@@ -1489,11 +1489,10 @@ impl Scheduler {
         let mut group: Vec<&MergeRow> = vec![seed];
         for r in &relations {
             let p = r.probs.p("duplicate");
-            let best = r
-                .probs
-                .best()
-                .is_some_and(|(k, _)| k == "duplicate");
-            if best && p >= auto && (!heuristic || r.agreement == Some(true))
+            let best = r.probs.best().is_some_and(|(k, _)| k == "duplicate");
+            if best
+                && p >= auto
+                && (!heuristic || r.agreement == Some(true))
                 && let Some((row, ..)) = members.iter().find(|(m, ..)| m.id == r.existing_id)
             {
                 group.push(row);
@@ -1969,7 +1968,14 @@ mod tests {
         }
 
         /// Sets a rig memory's origin, author, key and text (title and body), by insert order.
-        fn shape(&self, n: usize, origin: &str, author: Option<&str>, key: Option<&str>, text: &str) {
+        fn shape(
+            &self,
+            n: usize,
+            origin: &str,
+            author: Option<&str>,
+            key: Option<&str>,
+            text: &str,
+        ) {
             self.sql()
                 .execute(
                     "UPDATE memories SET origin = ?2, author_agent = ?3, idempotency_key = ?4,
@@ -3119,17 +3125,41 @@ mod tests {
             groups[0].iter().all(|id| !distilled.contains(id)),
             "{groups:?} {distilled:?}"
         );
-        assert!(r.judge.says.asked.load(Ordering::SeqCst) > 0, "the judge was asked");
-        assert_eq!(r.count("SELECT count(*) FROM memories WHERE status = 'trashed'"), 0);
+        assert!(
+            r.judge.says.asked.load(Ordering::SeqCst) > 0,
+            "the judge was asked"
+        );
+        assert_eq!(
+            r.count("SELECT count(*) FROM memories WHERE status = 'trashed'"),
+            0
+        );
     }
 
     /// Three near vectors: an agent's decision and two distilled passages of it, in other
     /// words and another language (token Jaccard near 0).
     fn distilled_twins(r: &Rig) {
         r.insert_memories_with_vectors(&fan(3, 0.5));
-        r.shape(0, "agent", Some("claude-code"), None, "Use WAL mode so readers never block the writer");
-        r.shape(1, "distill", Some("claude-code"), Some("distill:a"), "ใช้โหมด WAL เพื่อไม่ให้ผู้อ่านขวางผู้เขียน");
-        r.shape(2, "distill", Some("claude-code"), Some("distill:b"), "Readers must not wait on the single writer: WAL");
+        r.shape(
+            0,
+            "agent",
+            Some("claude-code"),
+            None,
+            "Use WAL mode so readers never block the writer",
+        );
+        r.shape(
+            1,
+            "distill",
+            Some("claude-code"),
+            Some("distill:a"),
+            "ใช้โหมด WAL เพื่อไม่ให้ผู้อ่านขวางผู้เขียน",
+        );
+        r.shape(
+            2,
+            "distill",
+            Some("claude-code"),
+            Some("distill:b"),
+            "Readers must not wait on the single writer: WAL",
+        );
     }
 
     #[test]
@@ -3141,7 +3171,10 @@ mod tests {
             .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
         let agent = mem_id(0);
         assert_eq!(r.ids_where("status = 'trashed'"), [mem_id(1), mem_id(2)]);
-        assert_eq!(r.ids_where("status = 'active'"), std::slice::from_ref(&agent));
+        assert_eq!(
+            r.ids_where("status = 'active'"),
+            std::slice::from_ref(&agent)
+        );
         assert_eq!(
             r.count(&format!(
                 "SELECT count(*) FROM links WHERE type = 'duplicate_of' AND to_id = '{agent}'"
@@ -3149,10 +3182,16 @@ mod tests {
             2
         );
         assert_eq!(
-            r.count("SELECT count(*) FROM events WHERE action = 'memory.merge' AND actor = 'judge:jev'"),
+            r.count(
+                "SELECT count(*) FROM events WHERE action = 'memory.merge' AND actor = 'judge:jev'"
+            ),
             2
         );
-        assert_eq!(r.count("SELECT count(*) FROM review_items"), 0, "nobody is asked");
+        assert_eq!(
+            r.count("SELECT count(*) FROM review_items"),
+            0,
+            "nobody is asked"
+        );
         // One undo brings the whole merge back.
         let event: String = r
             .sql()
@@ -3168,7 +3207,10 @@ mod tests {
                 actor: alice_core::store::events::Actor::User,
             })
             .unwrap();
-        assert_eq!(r.count("SELECT count(*) FROM memories WHERE status = 'active'"), 3);
+        assert_eq!(
+            r.count("SELECT count(*) FROM memories WHERE status = 'active'"),
+            3
+        );
     }
 
     #[test]
@@ -3200,13 +3242,28 @@ mod tests {
     fn merge_of_distilled_memories_needs_their_numbers_to_agree() {
         let r = rig();
         r.insert_memories_with_vectors(&fan(2, 0.5));
-        r.shape(0, "distill", Some("claude-code"), Some("distill:a"), "shot s14 is 3.1 seconds, under the 3 to 7 range");
-        r.shape(1, "distill", Some("claude-code"), Some("distill:b"), "shot s17 is 2.8 seconds, under the 3 to 7 range");
+        r.shape(
+            0,
+            "distill",
+            Some("claude-code"),
+            Some("distill:a"),
+            "shot s14 is 3.1 seconds, under the 3 to 7 range",
+        );
+        r.shape(
+            1,
+            "distill",
+            Some("claude-code"),
+            Some("distill:b"),
+            "shot s17 is 2.8 seconds, under the 3 to 7 range",
+        );
         *r.judge.says.p.lock() = 0.99;
         r.sched
             .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
         assert_eq!(r.judge.says.asked.load(Ordering::SeqCst), 0);
-        assert_eq!(r.count("SELECT count(*) FROM memories WHERE status = 'active'"), 2);
+        assert_eq!(
+            r.count("SELECT count(*) FROM memories WHERE status = 'active'"),
+            2
+        );
     }
 
     #[test]
@@ -3230,9 +3287,27 @@ mod tests {
         ]);
         let long = "A long distilled passage that says far more than its twin does, in many words";
         r.shape(0, "distill", Some("claude-code"), Some("distill:a"), long);
-        r.shape(1, "agent", None, Some("handoff:alula:T-1"), "T-1 handoff: the same thing");
-        r.shape(2, "agent", Some("codex"), None, "the same thing, said by the agent");
-        r.shape(3, "distill", Some("claude-code"), Some("distill:c"), "short twin");
+        r.shape(
+            1,
+            "agent",
+            None,
+            Some("handoff:alula:T-1"),
+            "T-1 handoff: the same thing",
+        );
+        r.shape(
+            2,
+            "agent",
+            Some("codex"),
+            None,
+            "the same thing, said by the agent",
+        );
+        r.shape(
+            3,
+            "distill",
+            Some("claude-code"),
+            Some("distill:c"),
+            "short twin",
+        );
         r.shape(4, "distill", Some("claude-code"), Some("distill:d"), long);
         *r.judge.says.p.lock() = 0.95;
         r.sched
@@ -3260,15 +3335,27 @@ mod tests {
             ("g", at([0.0, 0.9999, 0.0141])),
         ]);
         for (n, text) in ["one", "one again", "two", "two again"].iter().enumerate() {
-            r.shape(n, "distill", Some("claude-code"), Some(&format!("distill:{n}")), text);
+            r.shape(
+                n,
+                "distill",
+                Some("claude-code"),
+                Some(&format!("distill:{n}")),
+                text,
+            );
         }
         *r.judge.says.p.lock() = 0.95;
         r.sched
             .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
-        assert_eq!(r.count("SELECT count(*) FROM memories WHERE status = 'trashed'"), 1);
+        assert_eq!(
+            r.count("SELECT count(*) FROM memories WHERE status = 'trashed'"),
+            1
+        );
         r.sched
             .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
-        assert_eq!(r.count("SELECT count(*) FROM memories WHERE status = 'trashed'"), 2);
+        assert_eq!(
+            r.count("SELECT count(*) FROM memories WHERE status = 'trashed'"),
+            2
+        );
     }
 
     #[test]

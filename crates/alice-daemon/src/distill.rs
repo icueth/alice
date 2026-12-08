@@ -930,7 +930,8 @@ impl DistillCtl {
                     }
                 }
             }
-            let mine = distill::number_set(&format!("{}\n{}", m.title, distill::passage_of(&m.body)));
+            let mine =
+                distill::number_set(&format!("{}\n{}", m.title, distill::passage_of(&m.body)));
             let hit = recent[&project]
                 .iter()
                 .filter(|r| {
