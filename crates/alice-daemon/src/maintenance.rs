@@ -309,6 +309,13 @@ const MERGE_CURSOR: &str = "maint.merge.cursor";
 const MERGE_MERGED: &str = "maint.merge.merged";
 const MERGE_JUDGED: &str = "maint.merge.judged";
 const MERGE_NOT_DUP: &str = "maint.merge.not_dup";
+/// The ids the cycle's merges of distilled memories touched, survivors and folded ones, one per
+/// line (T-29): none of them is merged again in the same cycle, across the pauses of its runs.
+/// Reset with the cursor.
+const MERGE_DONE: &str = "maint.merge.done";
+/// The most ids [`MERGE_DONE`] holds: `judge.distill_merge_per_run` (at most 1000) folded
+/// memories and as many survivors. A cycle that fills it merges nothing more.
+const MERGE_DONE_MAX: usize = 2048;
 
 /// The key of a pair the judge called no duplicate: the two content hashes' prefixes, in order,
 /// so either text changing makes it a new pair.
@@ -477,8 +484,18 @@ fn merge_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MergeRow> {
 /// Which member of a merged group survives (T-24), lowest first: the curated one, that is an
 /// agent's or a person's own memory (or an import) before one Alula's board wrote (no author,
 /// or a `handoff:alula` / `lesson:alula` key) before a distilled one; then the fuller passage
-/// (without distillation's `Context:` line); then the newer.
-fn survivor_rank(r: &MergeRow) -> (u8, std::cmp::Reverse<usize>, std::cmp::Reverse<String>) {
+/// (without distillation's `Context:` line); then the newer. Within a tier, a memory that is
+/// already a survivor (`past`: memories were folded into it) comes first (T-29), since it is
+/// never folded itself.
+fn survivor_rank(
+    r: &MergeRow,
+    past: bool,
+) -> (
+    u8,
+    bool,
+    std::cmp::Reverse<usize>,
+    std::cmp::Reverse<String>,
+) {
     let alula = r.author_agent.is_none()
         || r.idempotency_key
             .as_deref()
@@ -491,8 +508,19 @@ fn survivor_rank(r: &MergeRow) -> (u8, std::cmp::Reverse<usize>, std::cmp::Rever
     let fuller = alice_core::distill::passage_of(&r.body).chars().count();
     (
         tier,
+        !past,
         std::cmp::Reverse(fuller),
         std::cmp::Reverse(r.created_at.clone()),
+    )
+}
+
+/// The memory is already a merge survivor: a trashed memory has a `duplicate_of` link to it.
+fn has_folded_members(c: &rusqlite::Connection, id: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM links l JOIN memories m ON m.id = l.from_id
+           WHERE l.to_id = ?1 AND l.type = 'duplicate_of' AND m.status = 'trashed')",
+        [id],
+        |r| r.get(0),
     )
 }
 
@@ -1213,8 +1241,11 @@ impl Scheduler {
     ///   `judge.auto_apply_threshold` are merged into the curated member ([`survivor_rank`])
     ///   without asking, one undoable merge each. Such a group holds at most one memory that is
     ///   not distilled: two explicit memories are a person's call (the item above), never the
-    ///   judge's alone. A cycle (the walk from the first memory to the last, across the pauses
-    ///   of its runs) folds at most `judge.distill_merge_per_run` memories and makes at most
+    ///   judge's alone. No chains (T-29): a memory such a merge touched (survivor or folded) is
+    ///   not merged again in the same cycle ([`MERGE_DONE`]), and a memory that already has
+    ///   folded members is only ever a survivor, never folded. A cycle (the walk from the first
+    ///   memory to the last, across the pauses of its runs) folds at most
+    ///   `judge.distill_merge_per_run` memories and makes at most
     ///   `judge.distill_merge_judge_calls` judge calls, one per slice; a pair the judge called
     ///   no duplicate is not asked again while both texts stay the same. A stand-in judge, one
     ///   the cloud policy denies for the project, or one that fails merges nothing; the
@@ -1264,6 +1295,7 @@ impl Scheduler {
             self.set_meta(MERGE_CURSOR, "0");
             self.set_meta(MERGE_MERGED, "0");
             self.set_meta(MERGE_JUDGED, "0");
+            self.set_meta(MERGE_DONE, "");
             return Ok(Step::Finished(format!(
                 "merge suggestions done; {merged} distilled memories merged ({judged} judge calls)"
             )));
@@ -1297,6 +1329,13 @@ impl Scheduler {
             }
             Ok(ids)
         })?;
+        // Nor is a memory the cycle's merges already touched (T-29): a survivor of an earlier
+        // slice folded into another would leave its folded members pointing at the trash.
+        let mut done: Vec<String> = self
+            .meta(MERGE_DONE)
+            .map(|v| v.lines().map(str::to_string).collect())
+            .unwrap_or_default();
+        claimed.extend(done.iter().cloned());
         let floor = threshold.min(dthreshold);
         let mut made = 0;
         let mut last = cursor;
@@ -1368,7 +1407,11 @@ impl Scheduler {
                     }
                 }
             }
-            if merged < per_run && judged < calls && !claimed.contains(&seed.id) {
+            if merged < per_run
+                && judged < calls
+                && done.len() + MERGE_GROUP_MAX <= MERGE_DONE_MAX
+                && !claimed.contains(&seed.id)
+            {
                 let pairs: Vec<&(MergeRow, Vec<f32>)> = candidates
                     .iter()
                     .filter(|(r, _)| {
@@ -1401,6 +1444,8 @@ impl Scheduler {
                     // The group's ids, survivor included: one fewer were folded.
                     merged += got.ids.len() - 1;
                     self.set_meta(MERGE_MERGED, &merged.to_string());
+                    done.extend(got.ids.iter().cloned());
+                    self.set_meta(MERGE_DONE, &done.join("\n"));
                     claimed.extend(got.ids);
                 }
             }
@@ -1592,7 +1637,31 @@ impl Scheduler {
         if group.len() < 2 {
             return Ok(out);
         }
-        let mut ids: Vec<String> = group.iter().map(|r| r.id.clone()).collect();
+        // A memory that is already a survivor is never folded (T-29): its folded members would
+        // point at a trashed one. It survives its group, or stays out of it.
+        let past: Vec<bool> = self.ctx.readers.with(|c| {
+            group
+                .iter()
+                .map(|r| Ok(has_folded_members(c, &r.id)?))
+                .collect::<Result<_>>()
+        })?;
+        let (survivor_at, _) = group
+            .iter()
+            .zip(&past)
+            .enumerate()
+            .min_by_key(|(_, (r, p))| survivor_rank(r, **p))
+            .expect("a group has members");
+        let survivor = group[survivor_at].id.clone();
+        let mut ids: Vec<String> = group
+            .iter()
+            .zip(&past)
+            .enumerate()
+            .filter(|(i, (_, p))| *i == survivor_at || !**p)
+            .map(|(_, (r, _))| r.id.clone())
+            .collect();
+        if ids.len() < 2 {
+            return Ok(out);
+        }
         ids.sort();
         if self
             .ctx
@@ -1601,11 +1670,6 @@ impl Scheduler {
         {
             return Ok(out);
         }
-        let survivor = group
-            .iter()
-            .min_by_key(|r| survivor_rank(r))
-            .map(|r| r.id.clone())
-            .expect("a group has members");
         let others: Vec<String> = ids.iter().filter(|i| **i != survivor).cloned().collect();
         match self.ctx.writer.submit_blocking(WriteOp::Merge {
             survivor: survivor.clone(),
@@ -3526,6 +3590,120 @@ mod tests {
             r.count("SELECT count(*) FROM memories WHERE status = 'trashed'"),
             2
         );
+    }
+
+    /// Distilled D1 (fuller) and D2 at 0 and 14 degrees, Alula's handoff A at -16: D1~D2 and
+    /// D1~A are alike at 0.95, D2~A (30 degrees) are not.
+    fn a_chain_in_the_making(r: &Rig) {
+        let at = |deg: f32| {
+            let x = deg.to_radians();
+            [x.cos(), x.sin(), 0.0]
+        };
+        r.insert_memories_with_vectors(&[("g", at(0.0)), ("g", at(14.0)), ("g", at(-16.0))]);
+        r.shape(
+            0,
+            "distill",
+            Some("claude-code"),
+            Some("distill:a"),
+            "the fuller distilled passage of the decision, in many more words",
+        );
+        r.shape(
+            1,
+            "distill",
+            Some("claude-code"),
+            Some("distill:b"),
+            "short twin",
+        );
+        r.shape(2, "agent", None, Some("handoff:alula:T-1"), "T-1 handoff");
+    }
+
+    /// No `duplicate_of` link points at a trashed memory.
+    fn no_link_to_a_trashed_survivor(r: &Rig) {
+        assert_eq!(
+            r.count(
+                "SELECT count(*) FROM links l JOIN memories m ON m.id = l.to_id
+                 WHERE l.type = 'duplicate_of' AND m.status = 'trashed'"
+            ),
+            0,
+            "a duplicate_of link points at a trashed survivor"
+        );
+    }
+
+    /// T-29: D2 is folded into D1 in one slice; a later slice of the same cycle (after a pause)
+    /// must not fold D1, now a survivor, into A, which would leave D2 pointing at a trashed D1.
+    /// The next cycle must not either.
+    #[test]
+    fn a_survivor_is_never_folded_again() {
+        let r = busy_rig_with("");
+        a_chain_in_the_making(&r);
+        *r.judge.says.p.lock() = 0.95;
+        let mut paused = 0;
+        loop {
+            let rep = r
+                .sched
+                .run_job(Job::MergeSuggestions, chrono::Utc::now(), false);
+            match rep.outcome {
+                JobOutcome::Paused => paused += 1,
+                JobOutcome::Done => break,
+                other => panic!("{other:?}: {}", rep.detail),
+            }
+            assert!(paused < 50, "the cycle never ends");
+        }
+        assert!(paused >= 1, "the busy judge paused the run");
+        assert_eq!(r.ids_where("status = 'trashed'"), [mem_id(1)]);
+        no_link_to_a_trashed_survivor(&r);
+        assert_eq!(
+            r.sched.meta(MERGE_DONE).as_deref(),
+            Some(""),
+            "reset with the cursor"
+        );
+        // The next cycle: D1 has a folded member, so it is never folded itself.
+        r.sched
+            .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+        assert_eq!(r.ids_where("status = 'trashed'"), [mem_id(1)]);
+        no_link_to_a_trashed_survivor(&r);
+    }
+
+    /// T-29: a past survivor in a group of distilled memories stays the survivor and takes the
+    /// new duplicate, even when the new one is the fuller passage.
+    #[test]
+    fn a_past_survivor_takes_new_distilled_duplicates() {
+        let r = rig();
+        r.insert_memories_with_vectors(&fan(3, 0.5));
+        r.shape(
+            0,
+            "distill",
+            Some("claude-code"),
+            Some("distill:a"),
+            "short",
+        );
+        r.shape(
+            1,
+            "distill",
+            Some("claude-code"),
+            Some("distill:b"),
+            "short too",
+        );
+        r.shape(
+            2,
+            "distill",
+            Some("claude-code"),
+            Some("distill:c"),
+            "the fuller distilled passage, in many more words",
+        );
+        // 1 was folded into 0 before.
+        r.writer
+            .submit_blocking(WriteOp::Merge {
+                survivor: mem_id(0),
+                others: vec![mem_id(1)],
+                actor: alice_core::store::events::Actor::User,
+            })
+            .unwrap();
+        *r.judge.says.p.lock() = 0.95;
+        r.sched
+            .run_job(Job::MergeSuggestions, chrono::Utc::now(), true);
+        assert_eq!(r.ids_where("status = 'active'"), [mem_id(0)]);
+        no_link_to_a_trashed_survivor(&r);
     }
 
     /// Review S2 (T-26): judge calls are bounded per cycle too.
